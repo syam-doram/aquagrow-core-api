@@ -218,6 +218,34 @@ router.get('/:id/batches', requirePermission('products:view'), async (req, res) 
   }
 });
 
+// ── GET /:id/dosage-sheet — stable PDF-ready usage & dosage instructions contract ─
+router.get('/:id/dosage-sheet', requirePermission('products:view'), async (req, res) => {
+  try {
+    const product: any = await Product.findById(req.params.id)
+      .select('name code company brand category subcategory packSize unit baseStockUnit usageInstructions')
+      .lean();
+    if (!product) return res.status(404).json({ error: 'Product not found' });
+
+    res.json({
+      documentType: 'PRODUCT_DOSAGE_SHEET',
+      generatedAt: new Date().toISOString(),
+      productId: product._id,
+      code: product.code,
+      name: product.name,
+      company: product.company,
+      brand: product.brand,
+      category: product.category,
+      subcategory: product.subcategory,
+      packSize: product.packSize,
+      unit: product.unit || product.baseStockUnit,
+      baseStockUnit: product.baseStockUnit,
+      usageInstructions: product.usageInstructions || {},
+    });
+  } catch (err) {
+    sendErpError(res, err, '[products dosage-sheet GET]');
+  }
+});
+
 // ── POST /:id/batches — transactionally add batch & StockMovement IN ──────────
 router.post('/:id/batches', requireAnyAdmin, requirePermission('products:create'), async (req: any, res) => {
   try {

@@ -693,14 +693,28 @@ const InvoiceSchema = new mongoose.Schema({
   tenantId: { type: String, default: 'shop', index: true },
   invoiceNumber: { type: String, sparse: true, unique: true },
   customerType: { type: String, enum: ['shop_farmer', 'walk_in'], default: 'shop_farmer' },
-  farmerId: { type: String, required: true, index: true }, // ShopFarmer._id
+  farmerId: { type: String, required: true, index: true }, // ShopFarmer._id or 'WALK_IN'
+  walkInCustomer: {
+    name: { type: String, trim: true },
+    phoneNumber: { type: String, trim: true },
+    village: { type: String, trim: true },
+  },
   cultureId: { type: mongoose.Schema.Types.ObjectId, ref: 'ShopCulture' },
   pondId: { type: String }, // Optional: not mandatory for Shop ERP
   items: [{
     productId: { type: mongoose.Schema.Types.ObjectId, ref: 'Product', required: true },
     productName: { type: String },
     productCode: { type: String },
+    hsnCode: { type: String },
     unit: { type: String },
+    usageInstructions: {
+      purpose: { type: String },
+      dosage: { type: String },
+      timing: { type: String },
+      applicationMethod: { type: String },
+      mixingInstructions: { type: String },
+      precautions: { type: String },
+    },
     batchId: { type: mongoose.Schema.Types.ObjectId, ref: 'Batch' },
     batchNumber: { type: String },
     batchAllocations: [{
@@ -738,6 +752,13 @@ const InvoiceSchema = new mongoose.Schema({
   paymentMode: { type: String, enum: ['Cash', 'UPI', 'Bank', 'Credit', 'Mixed'] },
   paymentStatus: { type: String, enum: ['unpaid', 'partial', 'paid', 'refunded', 'cancelled'], default: 'unpaid' },
   status: { type: String, enum: ['draft', 'finalized', 'paid', 'cancelled'], default: 'draft' },
+  customerAcknowledgement: {
+    acknowledged: { type: Boolean, default: false },
+    reference: { type: String, trim: true },
+    acknowledgedBy: { type: String, trim: true },
+    acknowledgedAt: { type: Date },
+    notes: { type: String, trim: true },
+  },
   payloadHash: { type: String },
   idempotencyKey: { type: String, sparse: true, unique: true },
   createdBy: { type: String, required: true },
@@ -795,12 +816,34 @@ const DayCloseSchema = new mongoose.Schema({
   salesTotalPaise: { type: Number, default: 0, min: 0 },
   cashTotalPaise: { type: Number, default: 0, min: 0 },
   upiTotalPaise: { type: Number, default: 0, min: 0 },
+  bankTotalPaise: { type: Number, default: 0, min: 0 },
   creditTotalPaise: { type: Number, default: 0, min: 0 },
+  openingCashPaise: { type: Number, default: 0, min: 0 },
+  creditRecoveriesPaise: { type: Number, default: 0, min: 0 },
+  cashCreditRecoveriesPaise: { type: Number, default: 0, min: 0 },
+  cashRefundsPaise: { type: Number, default: 0, min: 0 },
+  authorizedExpensesPaise: { type: Number, default: 0, min: 0 },
+  dailyExpenses: [{
+    category: { type: String, trim: true },
+    description: { type: String, trim: true },
+    amountPaise: { type: Number, min: 0 },
+    paidFromCash: { type: Boolean, default: true },
+    authorizedBy: { type: String, trim: true },
+  }],
+  expectedCashBalancePaise: { type: Number, default: 0 },
+  actualCashBalancePaise: { type: Number, default: 0 },
+  cashVariancePaise: { type: Number, default: 0 },
+  status: { type: String, enum: ['pending', 'approved', 'rejected', 'reopened'], default: 'pending' },
   adjustmentApplied: { type: Boolean, default: false },
   adjustedAt: { type: Date },
   approvedBy: { type: String }, // owner admin id
   isApproved: { type: Boolean, default: false },
   isRejected: { type: Boolean, default: false },
+  reopenHistory: [{
+    reopenedBy: { type: String },
+    reopenedAt: { type: Date },
+    reason: { type: String },
+  }],
   staffNotes: { type: String },
   ownerNotes: { type: String },
   submittedBy: { type: String }, // staff user id
@@ -815,7 +858,7 @@ const LedgerEntrySchema = new mongoose.Schema({
   farmerId: { type: String, index: true }, // ShopFarmer._id
   cultureId: { type: mongoose.Schema.Types.ObjectId, ref: 'ShopCulture', required: false, index: true },
   entryDate: { type: Date, default: Date.now },
-  type: { type: String, enum: ['Purchase', 'Sale', 'Payment', 'Discount', 'Harvest', 'Adjustment', 'Return'], required: true },
+  type: { type: String, enum: ['Purchase', 'Sale', 'Payment', 'Discount', 'Harvest', 'Adjustment', 'Return', 'OpeningBalance'], required: true },
   direction: { type: String, enum: ['DEBIT', 'CREDIT'], default: 'DEBIT' },
   amount: { type: Number, required: true, min: 0 },
   amountPaise: { type: Number, min: 0 },
@@ -824,6 +867,7 @@ const LedgerEntrySchema = new mongoose.Schema({
   referenceType: { type: String, enum: ['Invoice', 'Payment', 'SaleReturn', 'PurchaseOrder', 'HarvestSettlement', 'DiscountNote', 'Adjustment', 'Other'] },
   referenceId: { type: mongoose.Schema.Types.ObjectId },
   relatedId: { type: mongoose.Schema.Types.ObjectId }, // backwards-compatible link
+  reason: { type: String },
   notes: { type: String },
   idempotencyKey: { type: String, sparse: true, unique: true },
   createdBy: { type: String },

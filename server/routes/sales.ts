@@ -9,11 +9,13 @@ import { authenticate, requireAnyAdmin, requirePermission } from '../middleware/
 import { serializeInvoice, serializeInvoices } from '../utils/serializer.js';
 import { fromPaise, toPaise } from '../utils/money.js';
 import {
+  buildInvoicePrintContract,
   cancelSaleInvoice,
   createSaleInvoice,
   createSaleReturn,
   recordPaymentOrCreditCollection,
 } from '../services/billingService.js';
+import { logAudit } from '../utils/auditLog.js';
 import { sendErpError } from '../services/erpErrors.js';
 
 const router = express.Router();
@@ -175,26 +177,125 @@ router.get('/daily/:date', requirePermission('sales:view'), async (req: any, res
   }
 });
 
-// ── GET / — list bills ────────────────────────────────────────────────────────
+// ── GET /returns & /returns/:returnId/credit-note — MUST precede /:id ─────────
+router.get('/returns', requirePermission('sales:view'), async (req, res) => {
+  try {
+    const filter: any = {};
+    if (req.query.invoiceId) filter.invoiceId = req.query.invoiceId;
+    if (req.query.farmerId) filter.farmerId = req.query.farmerId;
+    const returns = await SaleReturn.find(filter)
+      .populate('invoiceId', 'invoiceNumber createdAt')
+      .sort({ createdAt: -1 })
+      .limit(Math.min(500, Number(req.query.limit) || 100));
+    res.json(returns);
+  } catch (err) {
+    sendErpError(res, err, '[sales/returns GET]');
+  }
+});
+
+router.get('/returns/:returnId/credit-note', requirePermission('sales:view'), async (req, res) => {
+  try {
+    const ret: any = await SaleReturn.findById(req.params.returnId)
+      .populate('invoiceId', 'invoiceNumber createdAt totalAmountPaise')
+      .lean();
+    if (!ret) return res.status(404).json({ error: 'Sales return not found' });
+    res.json({
+      documentType: 'SALES_RETURN_CREDIT_NOTE',
+      generatedAt: new Date().toISOString(),
+      returnNumber: ret.returnNumber,
+      creditNoteNumber: ret.creditNoteNumber || `CN-${ret.returnNumber}`,
+      invoiceNumber: ret.invoiceId?.invoiceNumber,
+      farmerId: ret.farmerId,
+      refundMethod: ret.refundMethod,
+      refundStatus: ret.refundStatus || 'processed',
+      subtotalRefundPaise: ret.subtotalRefundPaise ?? ret.totalRefundPaise,
+      gstAdjustmentPaise: ret.gstAdjustmentPaise ?? 0,
+      totalRefundPaise: ret.totalRefundPaise,
+      totalRefund: ret.totalRefund,
+      items: ret.items,
+      reason: ret.reason,
+      createdAt: ret.createdAt,
+    });
+  } catch (err) {
+    sendErpError(res, err, '[sales/returns credit-note GET]');
+  }
+});
+
+// ── GET / — list bills (with pagination & filtering) ─────────────────────────
 router.get('/', requirePermission('sales:view'), async (req: any, res) => {
   try {
     const filter: any = {};
     if (req.query.farmerId) filter.farmerId = req.query.farmerId;
     if (req.query.cultureId) filter.cultureId = req.query.cultureId;
     if (req.query.status) filter.status = req.query.status;
+    if (req.query.customerType) filter.customerType = req.query.customerType;
+    if (req.query.paymentMode) filter.paymentMode = req.query.paymentMode;
     if (req.query.from || req.query.to) {
       filter.createdAt = {};
       if (req.query.from) filter.createdAt.$gte = new Date(req.query.from as string);
       if (req.query.to) filter.createdAt.$lte = new Date(req.query.to as string);
     }
 
-    const invoices = await Invoice.find(filter)
-      .populate('items.productId', 'name code unit baseStockUnit category company')
-      .sort({ createdAt: -1 });
+    const paginate = req.query.paginate === 'true' || req.query.page !== undefined;
+    const page = Math.max(1, Number(req.query.page) || 1);
+    const limit = Math.min(500, Math.max(1, Number(req.query.limit) || (paginate ? 50 : 250)));
 
-    res.json(serializeInvoices(invoices, req.user?.role));
+    const [invoices, total] = await Promise.all([
+      Invoice.find(filter)
+        .populate('items.productId', 'name code hsnCode unit baseStockUnit category company usageInstructions')
+        .sort({ createdAt: -1 })
+        .skip(paginate ? (page - 1) * limit : 0)
+        .limit(limit),
+      Invoice.countDocuments(filter),
+    ]);
+
+    const safe = serializeInvoices(invoices, req.user?.role);
+    res.setHeader('X-Total-Count', String(total));
+    if (paginate) {
+      return res.json({ items: safe, total, page, limit, totalPages: Math.max(1, Math.ceil(total / limit)) });
+    }
+    res.json(safe);
   } catch (err) {
     sendErpError(res, err, '[sales GET]');
+  }
+});
+
+// ── GET /:id/print — PDF-ready invoice contract (costs stripped for staff) ────
+router.get('/:id/print', requirePermission('sales:view'), async (req: any, res) => {
+  try {
+    const contract = await buildInvoicePrintContract(req.params.id, req.user?.role);
+    res.json(contract);
+  } catch (err) {
+    sendErpError(res, err, '[sales print GET]');
+  }
+});
+
+// ── POST /:id/acknowledge — record customer receipt/acknowledgement ref ───────
+router.post('/:id/acknowledge', requirePermission('sales:create'), async (req: any, res) => {
+  try {
+    const inv: any = await Invoice.findById(req.params.id);
+    if (!inv) return res.status(404).json({ error: 'Invoice not found' });
+    const before = inv.toObject();
+    inv.customerAcknowledgement = {
+      acknowledged: true,
+      reference: req.body?.reference ? String(req.body.reference).trim() : undefined,
+      acknowledgedBy: req.body?.acknowledgedBy ? String(req.body.acknowledgedBy).trim() : req.user.name,
+      acknowledgedAt: new Date(),
+      notes: req.body?.notes ? String(req.body.notes).trim() : undefined,
+    };
+    await inv.save();
+    await logAudit({
+      tenantId: req.user.tenantId || 'shop',
+      action: 'BILL_ACKNOWLEDGE',
+      userId: req.user.id,
+      collection: 'invoices',
+      documentId: inv._id,
+      before,
+      after: inv.toObject(),
+    });
+    res.json(serializeInvoice(inv, req.user?.role));
+  } catch (err) {
+    sendErpError(res, err, '[sales acknowledge POST]');
   }
 });
 
@@ -219,10 +320,23 @@ router.get('/:id', requirePermission('sales:view'), async (req: any, res) => {
 // ── POST / — create bill atomically (FEFO + paise + idempotency + ledger) ─────
 router.post('/', requirePermission('sales:create'), async (req: any, res) => {
   try {
-    const { farmerId, cultureId, pondId, items, payment, idempotencyKey } = req.body;
+    const {
+      customerType,
+      farmerId,
+      walkInCustomer,
+      customerAcknowledgement,
+      cultureId,
+      pondId,
+      items,
+      payment,
+      idempotencyKey,
+    } = req.body;
     const { invoice, payments, _idempotent } = await createSaleInvoice({
       tenantId: req.user.tenantId || 'shop',
+      customerType,
       farmerId,
+      walkInCustomer,
+      customerAcknowledgement,
       cultureId,
       pondId,
       items,

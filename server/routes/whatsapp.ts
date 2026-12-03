@@ -222,4 +222,118 @@ router.put('/alert-settings', requireAnyAdmin, requirePermission('whatsapp:manag
   } catch { res.status(500).json({ error: 'Server error' }); }
 });
 
+// ── POST /prepare/invoice/:id — stable non-sending WhatsApp invoice share contract ─
+router.post('/prepare/invoice/:id', requirePermission('sales:create'), async (req: any, res) => {
+  try {
+    const invoice: any = await Invoice.findById(req.params.id)
+      .populate('items.productId', 'name unit baseStockUnit usageInstructions')
+      .lean();
+    if (!invoice) return res.status(404).json({ error: 'Invoice not found' });
+
+    let farmerName = invoice.walkInCustomer?.name || req.body?.farmerName || 'Customer';
+    let phoneNumber = invoice.walkInCustomer?.phoneNumber || req.body?.phoneNumber || '';
+    let outstandingPaise = 0;
+
+    if (invoice.farmerId && invoice.farmerId !== 'WALK_IN') {
+      const farmer: any = await ShopFarmer.findById(invoice.farmerId).select('name phoneNumber totalCreditPaise totalCredit').lean();
+      if (farmer) {
+        farmerName = farmer.name;
+        phoneNumber = phoneNumber || farmer.phoneNumber;
+        outstandingPaise = farmer.totalCreditPaise ?? Math.round((farmer.totalCredit || 0) * 100);
+      }
+    }
+
+    const totalRupees = Number((invoice.totalAmountPaise != null ? invoice.totalAmountPaise / 100 : invoice.totalAmount) || 0);
+    const itemsLines = (invoice.items || [])
+      .map((it: any) => `- ${it.productName || it.productId?.name}: ${it.quantity} ${it.unit || 'unit'} = Rs.${Number((it.totalPaise ?? 0) / 100)}`)
+      .join('\n');
+
+    res.json({
+      channel: 'whatsapp',
+      dispatchMode: 'PREPARED_NO_SEND',
+      messageType: 'invoice',
+      invoiceId: invoice._id,
+      invoiceNumber: invoice.invoiceNumber,
+      recipient: { farmerId: invoice.farmerId, farmerName, phoneNumber },
+      outstandingCreditPaise: outstandingPaise,
+      messageText: `*KAKATIYA AQUA NEEDS*\nInvoice: ${invoice.invoiceNumber}\nCustomer: ${farmerName}\nTotal: Rs.${totalRupees}\nPaid: Rs.${Number((invoice.paidAmountPaise ?? 0) / 100)}\nCredit Due: Rs.${Number((invoice.creditAmountPaise ?? 0) / 100)}\n\nItems:\n${itemsLines}`,
+    });
+  } catch (e: any) {
+    res.status(500).json({ error: e.message || 'Server error' });
+  }
+});
+
+// ── POST /prepare/thank-you — stable non-sending Thank-You SMS/WhatsApp payload ─
+router.post('/prepare/thank-you', requirePermission('sales:create'), async (req: any, res) => {
+  try {
+    const { farmerId, invoiceId, phoneNumber, farmerName, amountPaid } = req.body;
+    let name = farmerName || 'Customer';
+    let phone = phoneNumber || '';
+    let invoiceNumber = '';
+    let paidRs = Number(amountPaid || 0);
+
+    if (invoiceId) {
+      const inv: any = await Invoice.findById(invoiceId).lean();
+      if (inv) {
+        invoiceNumber = inv.invoiceNumber || '';
+        if (!paidRs) paidRs = Number((inv.paidAmountPaise ?? 0) / 100);
+        if (inv.walkInCustomer) {
+          name = inv.walkInCustomer.name || name;
+          phone = phone || inv.walkInCustomer.phoneNumber || '';
+        }
+      }
+    }
+    if (farmerId && farmerId !== 'WALK_IN') {
+      const f: any = await ShopFarmer.findById(farmerId).select('name phoneNumber').lean();
+      if (f) {
+        name = f.name;
+        phone = phone || f.phoneNumber;
+      }
+    }
+
+    res.json({
+      channel: 'sms_and_whatsapp',
+      dispatchMode: 'PREPARED_NO_SEND',
+      messageType: 'thank_you',
+      recipient: { farmerId: farmerId || null, farmerName: name, phoneNumber: phone },
+      smsText: `Thank you ${name} for visiting Kakatiya Aqua Needs!${invoiceNumber ? ` Bill ${invoiceNumber}` : ''} Amount Rs.${paidRs}.`,
+      whatsappText: `Namaste *${name}*, thank you for shopping at *Kakatiya Aqua Needs*!${invoiceNumber ? `\nBill: ${invoiceNumber}` : ''}\nReceived: Rs.${paidRs}.`,
+    });
+  } catch (e: any) {
+    res.status(500).json({ error: e.message || 'Server error' });
+  }
+});
+
+// ── POST /prepare/credit-reminder — stable non-sending credit reminder payload ─
+router.post('/prepare/credit-reminder', requireAnyAdmin, requirePermission('whatsapp:manage'), async (req: any, res) => {
+  try {
+    const { farmerId } = req.body;
+    if (!farmerId) return res.status(400).json({ error: 'farmerId is required' });
+    const f: any = await ShopFarmer.findById(farmerId)
+      .select('name farmerCode phoneNumber totalCreditPaise totalCredit creditLimitPaise creditStatus creditDueDays')
+      .lean();
+    if (!f) return res.status(404).json({ error: 'Farmer not found' });
+
+    const outP = f.totalCreditPaise ?? Math.round((f.totalCredit || 0) * 100);
+    const outRs = outP / 100;
+    res.json({
+      channel: 'whatsapp_and_sms',
+      dispatchMode: 'PREPARED_NO_SEND',
+      messageType: 'payment_reminder',
+      recipient: {
+        farmerId: f._id,
+        farmerCode: f.farmerCode,
+        farmerName: f.name,
+        phoneNumber: f.phoneNumber,
+      },
+      outstandingCreditPaise: outP,
+      creditDueDays: f.creditDueDays ?? 30,
+      smsText: `Reminder from Kakatiya Aqua Needs: ${f.name}, your outstanding balance is Rs.${outRs}. Kindly settle at your convenience.`,
+      whatsappText: `Namaste *${f.name}* (${f.farmerCode || ''}), gentle payment reminder from *Kakatiya Aqua Needs*.\nOutstanding Balance: *Rs.${outRs}*.\nThank you!`,
+    });
+  } catch (e: any) {
+    res.status(500).json({ error: e.message || 'Server error' });
+  }
+});
+
 export default router;

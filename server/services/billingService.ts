@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import mongoose from 'mongoose';
 import { Invoice, Payment, LedgerEntry, Product } from '../db.js';
+import { CompanyMaster } from '../models/companyMaster.js';
 import { ShopFarmer } from '../models/shopFarmer.js';
 import { ShopCulture } from '../models/culture.js';
 import { SaleReturn } from '../models/saleReturn.js';
@@ -12,6 +13,7 @@ import {
   toPaiseOptional,
 } from '../utils/money.js';
 import { evaluateProductBillingReadiness } from '../utils/productReadiness.js';
+import { serializeCompanyMaster, serializeInvoice } from '../utils/serializer.js';
 import { withTransaction } from '../utils/transaction.js';
 import { logAudit } from '../utils/auditLog.js';
 import { deductStockFEFO, restoreStockToBatches } from './inventoryService.js';
@@ -134,9 +136,10 @@ export function normalizeSalePaymentInput(paymentInput: any, totalAmountPaise: n
   return { paidAmountPaise, creditAmountPaise, paymentMode, allocations };
 }
 
-function hashSalePayload(input: { farmerId: string; cultureId?: string; items: any[]; payment?: any }): string {
+function hashSalePayload(input: { farmerId?: string; customerType?: string; cultureId?: string; items: any[]; payment?: any }): string {
   const canonical = JSON.stringify({
-    farmerId: String(input.farmerId),
+    farmerId: input.farmerId ? String(input.farmerId) : 'WALK_IN',
+    customerType: input.customerType || 'shop_farmer',
     cultureId: input.cultureId ? String(input.cultureId) : null,
     items: (input.items || []).map((it) => ({
       productId: String(it.productId),
@@ -150,7 +153,10 @@ function hashSalePayload(input: { farmerId: string; cultureId?: string; items: a
 
 export interface CreateSaleInvoiceParams {
   tenantId?: string;
-  farmerId: string;
+  customerType?: 'shop_farmer' | 'walk_in';
+  farmerId?: string;
+  walkInCustomer?: { name?: string; phoneNumber?: string; village?: string };
+  customerAcknowledgement?: { acknowledged?: boolean; reference?: string; acknowledgedBy?: string; notes?: string };
   cultureId?: string;
   pondId?: string;
   items: Array<{
@@ -169,7 +175,10 @@ export interface CreateSaleInvoiceParams {
 export async function createSaleInvoice(params: CreateSaleInvoiceParams) {
   const {
     tenantId = 'shop',
+    customerType,
     farmerId,
+    walkInCustomer,
+    customerAcknowledgement,
     cultureId,
     pondId,
     items,
@@ -179,12 +188,22 @@ export async function createSaleInvoice(params: CreateSaleInvoiceParams) {
     createdBy,
   } = params;
 
-  if (!farmerId || !Array.isArray(items) || items.length === 0) {
-    throw new ErpError(400, 'INVALID_INVOICE_PAYLOAD', 'farmerId and non-empty items array are required.');
+  const isWalkIn = customerType === 'walk_in' || (!farmerId && Boolean(walkInCustomer));
+  if ((!farmerId && !isWalkIn) || !Array.isArray(items) || items.length === 0) {
+    throw new ErpError(400, 'INVALID_INVOICE_PAYLOAD', 'farmerId (or walk_in customerType) and non-empty items array are required.');
+  }
+  if (isWalkIn && cultureId) {
+    throw new ErpError(400, 'WALKIN_CULTURE_INVALID', 'Walk-in cash invoices cannot be linked to a culture cycle.');
   }
 
   const cleanIdempotencyKey = idempotencyKey ? String(idempotencyKey).trim() : undefined;
-  const payloadHash = hashSalePayload({ farmerId, cultureId, items, payment });
+  const payloadHash = hashSalePayload({
+    farmerId: isWalkIn ? 'WALK_IN' : farmerId,
+    customerType: isWalkIn ? 'walk_in' : 'shop_farmer',
+    cultureId,
+    items,
+    payment,
+  });
 
   return withTransaction(async (session) => {
     if (cleanIdempotencyKey) {
@@ -198,15 +217,18 @@ export async function createSaleInvoice(params: CreateSaleInvoiceParams) {
           );
         }
         const populatedExisting = await Invoice.findById(existing._id)
-          .populate('items.productId', 'name code unit baseStockUnit')
+          .populate('items.productId', 'name code hsnCode unit baseStockUnit usageInstructions')
           .session(session);
         const existingPayments = await Payment.find({ invoiceId: existing._id }).session(session);
         return { invoice: populatedExisting || existing, payments: existingPayments, _idempotent: true };
       }
     }
 
-    // 1. Validate ShopFarmer strictly (never mobile User)
-    await requireShopFarmer(farmerId, session);
+    // 1. Validate ShopFarmer for registered customers; walk-in requires zero farmer credit approval
+    let registeredFarmer: any = null;
+    if (!isWalkIn) {
+      registeredFarmer = await requireShopFarmer(farmerId!, session);
+    }
 
     // 2. Validate optional ShopCulture cycle
     let linkedCulture: any = null;
@@ -221,8 +243,8 @@ export async function createSaleInvoice(params: CreateSaleInvoiceParams) {
       if (String(linkedCulture.farmerId) !== String(farmerId)) {
         throw new ErpError(400, 'CULTURE_FARMER_MISMATCH', 'Culture cycle does not belong to selected farmer.');
       }
-      if (linkedCulture.status === 'closed') {
-        throw new ErpError(409, 'CULTURE_CLOSED', `Culture cycle ${linkedCulture.cultureId} is closed.`);
+      if (['closed', 'completed', 'cancelled'].includes(linkedCulture.status)) {
+        throw new ErpError(409, 'CULTURE_CLOSED', `Culture cycle ${linkedCulture.cultureId} is ${linkedCulture.status}.`);
       }
     }
 
@@ -311,7 +333,18 @@ export async function createSaleInvoice(params: CreateSaleInvoiceParams) {
         productId: prod._id,
         productName: prod.name,
         productCode: prod.code,
+        hsnCode: prod.hsnCode,
         unit: clientItem.unit || prod.baseStockUnit,
+        usageInstructions: prod.usageInstructions
+          ? {
+              purpose: prod.usageInstructions.purpose,
+              dosage: prod.usageInstructions.dosage,
+              timing: prod.usageInstructions.timing,
+              applicationMethod: prod.usageInstructions.applicationMethod,
+              mixingInstructions: prod.usageInstructions.mixingInstructions,
+              precautions: prod.usageInstructions.precautions,
+            }
+          : undefined,
         batchId: primaryAlloc?.batchId || clientItem.batchId,
         batchNumber: primaryAlloc?.batchNumber,
         batchAllocations: deduction.allocations,
@@ -336,12 +369,27 @@ export async function createSaleInvoice(params: CreateSaleInvoiceParams) {
       totalAmountPaise
     );
 
-    const { farmer } = await validateFarmerCreditEligibility({
-      farmerId,
-      tenantId,
-      additionalCreditPaise: creditAmountPaise,
-      session,
-    });
+    if (isWalkIn && creditAmountPaise > 0) {
+      throw new ErpError(
+        422,
+        'WALKIN_CREDIT_NOT_ALLOWED',
+        'Walk-in cash customers must pay 100% upfront via Cash, UPI, or Bank.'
+      );
+    }
+
+    let creditEval: { approvedLimitPaise: number; currentCreditPaise: number } | null = null;
+    if (!isWalkIn) {
+      const resEval = await validateFarmerCreditEligibility({
+        farmerId: farmerId!,
+        tenantId,
+        additionalCreditPaise: creditAmountPaise,
+        session,
+      });
+      registeredFarmer = resEval.farmer;
+      creditEval = resEval.evaluation;
+    }
+
+    const effectiveFarmerKey = isWalkIn ? 'WALK_IN' : String(registeredFarmer._id);
 
     const invoiceStatus =
       creditAmountPaise === 0
@@ -365,8 +413,17 @@ export async function createSaleInvoice(params: CreateSaleInvoiceParams) {
           _id: invoiceId,
           tenantId,
           invoiceNumber,
-          customerType: 'shop_farmer',
-          farmerId: String(farmer._id),
+          customerType: isWalkIn ? 'walk_in' : 'shop_farmer',
+          farmerId: effectiveFarmerKey,
+          ...(isWalkIn && walkInCustomer
+            ? {
+                walkInCustomer: {
+                  name: walkInCustomer.name?.trim() || 'Walk-in Customer',
+                  phoneNumber: walkInCustomer.phoneNumber?.trim(),
+                  village: walkInCustomer.village?.trim(),
+                },
+              }
+            : {}),
           cultureId: linkedCulture?._id,
           pondId: pondId || linkedCulture?.pondId,
           items: resolvedItems,
@@ -384,6 +441,17 @@ export async function createSaleInvoice(params: CreateSaleInvoiceParams) {
           paymentMode,
           paymentStatus,
           status: invoiceStatus,
+          ...(customerAcknowledgement
+            ? {
+                customerAcknowledgement: {
+                  acknowledged: customerAcknowledgement.acknowledged ?? true,
+                  reference: customerAcknowledgement.reference?.trim(),
+                  acknowledgedBy: customerAcknowledgement.acknowledgedBy?.trim(),
+                  acknowledgedAt: new Date(),
+                  notes: customerAcknowledgement.notes?.trim(),
+                },
+              }
+            : {}),
           payloadHash,
           ...(cleanIdempotencyKey ? { idempotencyKey: cleanIdempotencyKey } : {}),
           createdBy,
@@ -392,29 +460,31 @@ export async function createSaleInvoice(params: CreateSaleInvoiceParams) {
       { session }
     );
 
-    let runningBalancePaise = getFarmerOutstandingPaise(farmer) + totalAmountPaise;
-    await LedgerEntry.create(
-      [
-        {
-          tenantId,
-          farmerId: String(farmer._id),
-          cultureId: linkedCulture?._id,
-          entryDate: new Date(),
-          type: 'Sale',
-          direction: 'DEBIT',
-          amount: fromPaise(totalAmountPaise),
-          amountPaise: totalAmountPaise,
-          balanceAfter: fromPaise(runningBalancePaise),
-          balanceAfterPaise: runningBalancePaise,
-          referenceType: 'Invoice',
-          referenceId: invoice._id,
-          relatedId: invoice._id,
-          notes: `Sale Invoice ${invoiceNumber}`,
-          createdBy,
-        },
-      ],
-      { session }
-    );
+    let runningBalancePaise = registeredFarmer ? getFarmerOutstandingPaise(registeredFarmer) + totalAmountPaise : 0;
+    if (!isWalkIn) {
+      await LedgerEntry.create(
+        [
+          {
+            tenantId,
+            farmerId: effectiveFarmerKey,
+            cultureId: linkedCulture?._id,
+            entryDate: new Date(),
+            type: 'Sale',
+            direction: 'DEBIT',
+            amount: fromPaise(totalAmountPaise),
+            amountPaise: totalAmountPaise,
+            balanceAfter: fromPaise(runningBalancePaise),
+            balanceAfterPaise: runningBalancePaise,
+            referenceType: 'Invoice',
+            referenceId: invoice._id,
+            relatedId: invoice._id,
+            notes: `Sale Invoice ${invoiceNumber}`,
+            createdBy,
+          },
+        ],
+        { session }
+      );
+    }
 
     const createdPayments: any[] = [];
     if (paidAmountPaise > 0) {
@@ -425,7 +495,7 @@ export async function createSaleInvoice(params: CreateSaleInvoiceParams) {
             tenantId,
             paymentNumber,
             invoiceId: invoice._id,
-            farmerId: String(farmer._id),
+            farmerId: effectiveFarmerKey,
             cultureId: linkedCulture?._id,
             paymentType: allocations.length > 1 ? 'mixed_split' : 'invoice_payment',
             amount: fromPaise(paidAmountPaise),
@@ -447,37 +517,70 @@ export async function createSaleInvoice(params: CreateSaleInvoiceParams) {
       );
       createdPayments.push(pmt);
 
-      runningBalancePaise -= paidAmountPaise;
-      await LedgerEntry.create(
-        [
-          {
-            tenantId,
-            farmerId: String(farmer._id),
-            cultureId: linkedCulture?._id,
-            entryDate: new Date(),
-            type: 'Payment',
-            direction: 'CREDIT',
-            amount: fromPaise(paidAmountPaise),
-            amountPaise: paidAmountPaise,
-            balanceAfter: fromPaise(runningBalancePaise),
-            balanceAfterPaise: runningBalancePaise,
-            referenceType: 'Payment',
-            referenceId: pmt._id,
-            relatedId: invoice._id,
-            notes: `Payment ${paymentNumber} (${pmt.method})`,
-            createdBy,
-          },
-        ],
-        { session }
-      );
+      if (!isWalkIn) {
+        runningBalancePaise -= paidAmountPaise;
+        await LedgerEntry.create(
+          [
+            {
+              tenantId,
+              farmerId: effectiveFarmerKey,
+              cultureId: linkedCulture?._id,
+              entryDate: new Date(),
+              type: 'Payment',
+              direction: 'CREDIT',
+              amount: fromPaise(paidAmountPaise),
+              amountPaise: paidAmountPaise,
+              balanceAfter: fromPaise(runningBalancePaise),
+              balanceAfterPaise: runningBalancePaise,
+              referenceType: 'Payment',
+              referenceId: pmt._id,
+              relatedId: invoice._id,
+              notes: `Payment ${paymentNumber} (${pmt.method})`,
+              createdBy,
+            },
+          ],
+          { session }
+        );
+      }
     }
 
-    // Atomically update ShopFarmer outstanding credit balance
-    if (creditAmountPaise > 0) {
-      const nextFarmerCreditPaise = getFarmerOutstandingPaise(farmer) + creditAmountPaise;
-      farmer.totalCreditPaise = nextFarmerCreditPaise;
-      farmer.totalCredit = fromPaise(nextFarmerCreditPaise);
-      await farmer.save({ session });
+    // Atomically update ShopFarmer outstanding credit with conditional limit guard against concurrent credit races
+    if (!isWalkIn && creditAmountPaise > 0 && registeredFarmer) {
+      const limitPaise = creditEval?.approvedLimitPaise ?? 0;
+      const condFilter: any = {
+        _id: registeredFarmer._id,
+        ...(limitPaise > 0
+          ? {
+              $or: [
+                { totalCreditPaise: { $lte: Math.max(0, limitPaise - creditAmountPaise) } },
+                { totalCreditPaise: { $exists: false } },
+              ],
+            }
+          : {}),
+      };
+
+      const updatedFarmer: any = await ShopFarmer.findOneAndUpdate(
+        condFilter,
+        { $inc: { totalCreditPaise: creditAmountPaise } },
+        { session, new: true }
+      );
+      if (!updatedFarmer) {
+        throw new ErpError(
+          409,
+          'CONCURRENT_CREDIT_LIMIT_EXCEEDED',
+          `Concurrent credit limit conflict on "${registeredFarmer.name}". Transaction aborted cleanly.`
+        );
+      }
+      const nextFarmerCreditPaise = Number(updatedFarmer.totalCreditPaise ?? getFarmerOutstandingPaise(registeredFarmer) + creditAmountPaise);
+      if (limitPaise > 0 && nextFarmerCreditPaise > limitPaise) {
+        throw new ErpError(
+          422,
+          'CREDIT_LIMIT_EXCEEDED',
+          `Credit limit exceeded for "${registeredFarmer.name}".`
+        );
+      }
+      updatedFarmer.totalCredit = fromPaise(nextFarmerCreditPaise);
+      await updatedFarmer.save({ session });
     }
 
     if (linkedCulture) {
@@ -755,13 +858,14 @@ export async function recordPaymentOrCreditCollection(params: RecordPaymentParam
 export async function createSaleReturn(params: {
   tenantId?: string;
   invoiceId: string;
-  items: Array<{ productId: string; quantity: number; condition?: 'resalable' | 'damaged'; batchId?: string }>;
-  refundMethod?: 'Cash' | 'Credit Adjustment' | 'UPI';
+  items: Array<{ productId: string; quantity: number; condition?: 'resalable' | 'damaged' | 'expired'; batchId?: string }>;
+  refundMethod?: 'Cash' | 'Credit Adjustment' | 'UPI' | 'Bank';
   reason?: string;
+  approvedBy?: string;
   idempotencyKey?: string;
   createdBy: string;
 }) {
-  const { tenantId = 'shop', invoiceId, items, refundMethod = 'Credit Adjustment', reason, idempotencyKey, createdBy } = params;
+  const { tenantId = 'shop', invoiceId, items, refundMethod = 'Credit Adjustment', reason, approvedBy, idempotencyKey, createdBy } = params;
   if (!Array.isArray(items) || items.length === 0) {
     throw new ErpError(400, 'INVALID_RETURN', 'Return items array is required.');
   }
@@ -779,6 +883,9 @@ export async function createSaleReturn(params: {
     if (invoice.status === 'cancelled') {
       throw new ErpError(400, 'INVOICE_CANCELLED', 'Cannot create return against a cancelled invoice.');
     }
+    if (invoice.customerType === 'walk_in' && refundMethod === 'Credit Adjustment') {
+      throw new ErpError(400, 'WALKIN_CREDIT_REFUND_INVALID', 'Walk-in cash invoices require Cash, UPI, or Bank refund.');
+    }
 
     // Track prior returned qty per productId to block duplicate over-returns
     const priorReturns: any[] = await SaleReturn.find({ invoiceId: invoice._id }).session(session);
@@ -792,7 +899,10 @@ export async function createSaleReturn(params: {
 
     const returnId = new mongoose.Types.ObjectId();
     const returnNumber = await nextSequenceNumber('RET', { tenantId, dateScope: 'day', session });
+    const creditNoteNumber = await nextSequenceNumber('CN', { tenantId, dateScope: 'day', session });
     const returnItems: any[] = [];
+    let subtotalRefundPaise = 0;
+    let gstAdjustmentPaise = 0;
     let totalRefundPaise = 0;
 
     for (const item of items) {
@@ -804,6 +914,11 @@ export async function createSaleReturn(params: {
       const invItem = invoice.items.find((i: any) => String(i.productId) === String(item.productId));
       if (!invItem) {
         throw new ErpError(400, 'PRODUCT_NOT_ON_INVOICE', `Product ${item.productId} is not present on invoice.`);
+      }
+
+      const prod: any = await Product.findById(invItem.productId).session(session);
+      if (prod && prod.isReturnable === false) {
+        throw new ErpError(422, 'PRODUCT_NOT_RETURNABLE', `Product "${prod.name}" is marked non-returnable.`);
       }
 
       const previouslyReturned = alreadyReturnedByProduct.get(String(invItem.productId)) || 0;
@@ -825,9 +940,12 @@ export async function createSaleReturn(params: {
         gstInclusive: true,
       });
 
+      subtotalRefundPaise += effectiveLinePricing.taxablePaise;
+      gstAdjustmentPaise += effectiveLinePricing.gstPaise;
       totalRefundPaise += effectiveLinePricing.totalPaise;
 
-      const condition: 'resalable' | 'damaged' = item.condition === 'damaged' ? 'damaged' : 'resalable';
+      const rawCondition = item.condition === 'expired' ? 'expired' : item.condition === 'damaged' ? 'damaged' : 'resalable';
+      const stockCondition: 'resalable' | 'damaged' = rawCondition === 'resalable' ? 'resalable' : 'damaged';
       const baseFactor = invItem.baseQuantity && invItem.quantity ? invItem.baseQuantity / invItem.quantity : 1;
       const baseReturnQty = Math.round(qty * baseFactor * 1_000_000) / 1_000_000;
 
@@ -837,12 +955,12 @@ export async function createSaleReturn(params: {
         quantityBase: baseReturnQty,
         batchAllocations: invItem.batchAllocations || [],
         fallbackBatchId: item.batchId || invItem.batchId,
-        condition,
+        condition: stockCondition,
         referenceType: 'SaleReturn',
         referenceId: returnId,
         reason: 'sale_return',
         createdBy,
-        notes: `Return ${returnNumber}`,
+        notes: `Return ${returnNumber} (${rawCondition})`,
         session,
       });
 
@@ -850,20 +968,25 @@ export async function createSaleReturn(params: {
 
       returnItems.push({
         productId: invItem.productId,
-        productName: invItem.productName || 'Product',
+        productName: invItem.productName || prod?.name || 'Product',
+        hsnCode: invItem.hsnCode || prod?.hsnCode,
         quantity: qty,
         baseQuantity: baseReturnQty,
-        unit: invItem.unit || 'kg',
+        unit: invItem.unit || prod?.baseStockUnit || 'kg',
         rate: fromPaise(ratePaise),
         ratePaise,
+        taxableAdjustmentPaise: effectiveLinePricing.taxablePaise,
+        gstPercent: invItem.gstPercent || 0,
+        gstAdjustmentPaise: effectiveLinePricing.gstPaise,
         refundAmount: fromPaise(effectiveLinePricing.totalPaise),
         refundAmountPaise: effectiveLinePricing.totalPaise,
         batchId: item.batchId || invItem.batchId,
-        condition,
+        condition: rawCondition,
       });
     }
 
-    const farmer: any = await ShopFarmer.findById(invoice.farmerId).session(session);
+    const isWalkInInv = invoice.customerType === 'walk_in' || invoice.farmerId === 'WALK_IN';
+    const farmer: any = !isWalkInInv ? await ShopFarmer.findById(invoice.farmerId).session(session) : null;
     let nextBalancePaise = farmer ? getFarmerOutstandingPaise(farmer) : 0;
 
     if (refundMethod === 'Credit Adjustment' && farmer) {
@@ -882,28 +1005,40 @@ export async function createSaleReturn(params: {
       await invoice.save({ session });
     }
 
-    const [ledgerDoc] = await LedgerEntry.create(
-      [
-        {
-          tenantId,
-          farmerId: String(invoice.farmerId),
-          cultureId: invoice.cultureId,
-          entryDate: new Date(),
-          type: 'Return',
-          direction: 'CREDIT',
-          amount: fromPaise(totalRefundPaise),
-          amountPaise: totalRefundPaise,
-          balanceAfter: fromPaise(nextBalancePaise),
-          balanceAfterPaise: nextBalancePaise,
-          referenceType: 'SaleReturn',
-          referenceId: returnId,
-          relatedId: invoice._id,
-          notes: `Sales Return ${returnNumber} (${refundMethod})`,
-          createdBy,
-        },
-      ],
-      { session }
-    );
+    if (invoice.cultureId && refundMethod === 'Credit Adjustment') {
+      const culture: any = await ShopCulture.findById(invoice.cultureId).session(session);
+      if (culture) {
+        culture.totalReturnsPaise = (culture.totalReturnsPaise ?? 0) + totalRefundPaise;
+        await culture.save({ session });
+      }
+    }
+
+    let ledgerEntryId: mongoose.Types.ObjectId | undefined;
+    if (!isWalkInInv) {
+      const [ledgerDoc] = await LedgerEntry.create(
+        [
+          {
+            tenantId,
+            farmerId: String(invoice.farmerId),
+            cultureId: invoice.cultureId,
+            entryDate: new Date(),
+            type: 'Return',
+            direction: 'CREDIT',
+            amount: fromPaise(totalRefundPaise),
+            amountPaise: totalRefundPaise,
+            balanceAfter: fromPaise(nextBalancePaise),
+            balanceAfterPaise: nextBalancePaise,
+            referenceType: 'SaleReturn',
+            referenceId: returnId,
+            relatedId: invoice._id,
+            notes: `Sales Return ${returnNumber} / ${creditNoteNumber} (${refundMethod})`,
+            createdBy,
+          },
+        ],
+        { session }
+      );
+      ledgerEntryId = ledgerDoc._id;
+    }
 
     const [saleReturn] = await SaleReturn.create(
       [
@@ -914,12 +1049,18 @@ export async function createSaleReturn(params: {
           farmerId: invoice.farmerId,
           cultureId: invoice.cultureId,
           returnNumber,
+          creditNoteNumber,
           items: returnItems,
+          subtotalRefundPaise,
+          gstAdjustmentPaise,
           totalRefund: fromPaise(totalRefundPaise),
           totalRefundPaise,
           refundMethod,
+          refundStatus: 'processed',
+          approvedBy: approvedBy || createdBy,
+          approvedAt: new Date(),
           reason,
-          ledgerEntryId: ledgerDoc._id,
+          ...(ledgerEntryId ? { ledgerEntryId } : {}),
           ...(cleanKey ? { idempotencyKey: cleanKey } : {}),
           createdBy,
         },
@@ -1042,4 +1183,67 @@ export async function cancelSaleInvoice(params: {
 
     return invoice;
   });
+}
+
+/** Shared stable PDF print payload builder for Invoices (guarantees staff cost/profit redaction). */
+export async function buildInvoicePrintContract(invoiceId: string, userRole?: string) {
+  const invoice: any = await Invoice.findById(invoiceId)
+    .populate('items.productId', 'name code hsnCode unit baseStockUnit usageInstructions')
+    .lean();
+  if (!invoice) throw new ErpError(404, 'INVOICE_NOT_FOUND', 'Invoice not found.');
+
+  const isWalkInInv = invoice.customerType === 'walk_in' || invoice.farmerId === 'WALK_IN';
+  const [company, farmer, culture, payments] = await Promise.all([
+    CompanyMaster.findOne({ recordType: 'shop_entity', isActive: true }).lean(),
+    !isWalkInInv && mongoose.Types.ObjectId.isValid(String(invoice.farmerId))
+      ? ShopFarmer.findById(invoice.farmerId).select('name farmerCode phoneNumber village address').lean()
+      : Promise.resolve(null),
+    invoice.cultureId
+      ? ShopCulture.findById(invoice.cultureId).select('cultureId cropType startDate').lean()
+      : Promise.resolve(null),
+    Payment.find({ invoiceId: invoice._id }).sort({ createdAt: 1 }).lean(),
+  ]);
+
+  const safeInvoice = serializeInvoice(invoice, userRole);
+  const safeCompany = serializeCompanyMaster(company, userRole);
+
+  // HSN + GST slab summary
+  const hsnGroups = new Map<string, { hsnCode: string; gstPercent: number; taxablePaise: number; gstPaise: number; cgstPaise: number; sgstPaise: number; totalPaise: number }>();
+  for (const item of safeInvoice.items || []) {
+    const hsn = item.hsnCode || item.productId?.hsnCode || 'UNSPECIFIED';
+    const gstPct = Number(item.gstPercent || 0);
+    const key = `${hsn}|${gstPct}`;
+    const g = hsnGroups.get(key) || { hsnCode: hsn, gstPercent: gstPct, taxablePaise: 0, gstPaise: 0, cgstPaise: 0, sgstPaise: 0, totalPaise: 0 };
+    const taxP = Number(item.taxableAmountPaise || 0);
+    const gstP = Number(item.gstAmountPaise || 0);
+    const halfGst = Math.floor(gstP / 2);
+    g.taxablePaise += taxP;
+    g.gstPaise += gstP;
+    g.cgstPaise += halfGst;
+    g.sgstPaise += gstP - halfGst;
+    g.totalPaise += Number(item.totalPaise || 0);
+    hsnGroups.set(key, g);
+  }
+
+  return {
+    documentType: 'TAX_INVOICE',
+    generatedAt: new Date().toISOString(),
+    company: safeCompany,
+    customer: isWalkInInv
+      ? { customerType: 'walk_in', ...(safeInvoice.walkInCustomer || { name: 'Walk-in Customer' }) }
+      : { customerType: 'shop_farmer', ...(farmer || { _id: invoice.farmerId }) },
+    culture,
+    invoice: safeInvoice,
+    hsnTaxSummary: [...hsnGroups.values()],
+    payments,
+    dosageSummary: (safeInvoice.items || [])
+      .map((i: any) => ({
+        productName: i.productName || i.productId?.name,
+        dosage: i.usageInstructions?.dosage || i.productId?.usageInstructions?.dosage,
+        timing: i.usageInstructions?.timing || i.productId?.usageInstructions?.timing,
+        applicationMethod: i.usageInstructions?.applicationMethod || i.productId?.usageInstructions?.applicationMethod,
+        precautions: i.usageInstructions?.precautions || i.productId?.usageInstructions?.precautions,
+      }))
+      .filter((d: any) => d.dosage || d.timing || d.applicationMethod || d.precautions),
+  };
 }

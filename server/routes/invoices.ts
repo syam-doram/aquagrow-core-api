@@ -8,6 +8,7 @@ import { authenticate, requireAnyAdmin, requirePermission } from '../middleware/
 import { serializeInvoice, serializeInvoices } from '../utils/serializer.js';
 import { fromPaise, toPaise } from '../utils/money.js';
 import {
+  buildInvoicePrintContract,
   cancelSaleInvoice,
   createSaleInvoice,
   recordPaymentOrCreditCollection,
@@ -91,6 +92,15 @@ router.get('/', requirePermission('sales:view'), async (req: any, res) => {
   }
 });
 
+router.get('/:id/print', requirePermission('sales:view'), async (req: any, res) => {
+  try {
+    const contract = await buildInvoicePrintContract(req.params.id, req.user?.role);
+    res.json(contract);
+  } catch (err) {
+    sendErpError(res, err, '[invoices print GET]');
+  }
+});
+
 router.get('/:id', requirePermission('sales:view'), async (req: any, res) => {
   try {
     const invoice = await Invoice.findById(req.params.id)
@@ -106,10 +116,13 @@ router.get('/:id', requirePermission('sales:view'), async (req: any, res) => {
 
 router.post('/', requirePermission('sales:create'), async (req: any, res) => {
   try {
-    const { farmerId, cultureId, pondId, items, payment, idempotencyKey } = req.body;
+    const { customerType, farmerId, walkInCustomer, customerAcknowledgement, cultureId, pondId, items, payment, idempotencyKey } = req.body;
     const { invoice, payments, _idempotent } = await createSaleInvoice({
       tenantId: req.user.tenantId || 'shop',
+      customerType,
       farmerId,
+      walkInCustomer,
+      customerAcknowledgement,
       cultureId,
       pondId,
       items,

@@ -365,6 +365,7 @@ function createTransactionalHarness(t: any) {
     q.sort = () => q;
     q.select = () => q;
     q.populate = () => q;
+    q.lean = () => q;
     return q;
   };
 
@@ -413,6 +414,28 @@ function createTransactionalHarness(t: any) {
   t.mock.method(ShopFarmer, 'findById', (id: string) => {
     const doc = store.farmers.get(String(id));
     return wrapQuery(doc ? attachSave(store.farmers, doc) : null);
+  });
+
+  t.mock.method(ShopFarmer, 'findOneAndUpdate', (filter: any, update: any) => {
+    const f = store.farmers.get(String(filter._id));
+    if (!f) return wrapQuery(null);
+    if (filter.totalCreditPaise?.$gte != null && (f.totalCreditPaise ?? 0) < filter.totalCreditPaise.$gte) {
+      return wrapQuery(null);
+    }
+    if (filter.$or && Array.isArray(filter.$or)) {
+      const pass = filter.$or.some((clause: any) => {
+        if (clause.totalCreditPaise?.$lte != null) return (f.totalCreditPaise ?? 0) <= clause.totalCreditPaise.$lte;
+        if (clause.totalCreditPaise?.$exists === false) return f.totalCreditPaise === undefined;
+        return false;
+      });
+      if (!pass) return wrapQuery(null);
+    }
+    if (update.$inc?.totalCreditPaise != null) {
+      f.totalCreditPaise = (f.totalCreditPaise ?? 0) + update.$inc.totalCreditPaise;
+      f.totalCredit = Math.round(f.totalCreditPaise) / 100;
+    }
+    store.farmers.set(String(f._id), f);
+    return wrapQuery(attachSave(store.farmers, f));
   });
 
   t.mock.method(ShopCulture, 'findById', (id: string) => {

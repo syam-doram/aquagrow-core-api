@@ -3,10 +3,14 @@
  * Mounted at /api/shop/reports and /api/reports
  */
 import express from 'express';
-import { Batch, Invoice, Product } from '../db.js';
+import { AdminUser, Batch, Invoice, Payment, Product } from '../db.js';
+import { AdminUser as StaffUser } from '../models/adminUser.js';
 import { PurchaseOrder } from '../models/purchaseOrder.js';
 import { PurchaseExpense } from '../models/purchaseExpense.js';
 import { ShopFarmer } from '../models/shopFarmer.js';
+import { ShopCulture } from '../models/culture.js';
+import { SaleReturn } from '../models/saleReturn.js';
+import { HarvestSettlement } from '../models/harvestSettlement.js';
 import {
   authenticate,
   requireAnyAdmin,
@@ -15,8 +19,34 @@ import {
 } from '../middleware/auth.js';
 import { isFinancialAuthorized, serializePurchaseOrders } from '../utils/serializer.js';
 import { fromPaise, multiplyRatePaiseByQty, toPaise } from '../utils/money.js';
-import { getFarmerOutstandingPaise } from '../services/farmerCreditService.js';
+import { getFarmerApprovedLimitPaise, getFarmerOutstandingPaise } from '../services/farmerCreditService.js';
 import { sendErpError } from '../services/erpErrors.js';
+
+function parseDateWindow(query: any, defaultDays = 30) {
+  const fromStr = (query.from as string) || new Date(Date.now() - defaultDays * 24 * 3600 * 1000).toISOString().slice(0, 10);
+  const toStr = (query.to as string) || new Date().toISOString().slice(0, 10);
+  const from = new Date(`${fromStr}T00:00:00.000Z`);
+  const to = new Date(`${toStr}T23:59:59.999Z`);
+  return { fromStr, toStr, from, to };
+}
+
+function paginateRows<T>(rows: T[], query: any) {
+  const total = rows.length;
+  const paginate = query.paginate === 'true' || query.page !== undefined;
+  const page = Math.max(1, Number(query.page) || 1);
+  const limit = Math.min(1000, Math.max(1, Number(query.limit) || 100));
+  const items = paginate ? rows.slice((page - 1) * limit, page * limit) : rows;
+  return { items, total, page, limit, totalPages: Math.max(1, Math.ceil(total / limit)) };
+}
+
+function getIsoWeekKey(date: Date): string {
+  const d = new Date(Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), date.getUTCDate()));
+  const dayNum = d.getUTCDay() || 7;
+  d.setUTCDate(d.getUTCDate() + 4 - dayNum);
+  const yearStart = new Date(Date.UTC(d.getUTCFullYear(), 0, 1));
+  const weekNo = Math.ceil((((d.getTime() - yearStart.getTime()) / 86400000) + 1) / 7);
+  return `${d.getUTCFullYear()}-W${String(weekNo).padStart(2, '0')}`;
+}
 
 const router = express.Router();
 router.use(authenticate, requireAnyAdmin);
@@ -314,6 +344,433 @@ router.get('/profit', requireAnyAdmin, requireFinancialAccess, requirePermission
     });
   } catch (err) {
     sendErpError(res, err, '[reports/profit]');
+  }
+});
+
+// ── Phase 2C Extended Reporting APIs (Pagination, Date Filtering & Export Contracts) ─
+
+router.get('/sales-periods', requirePermission('finance:reports:view'), async (req, res) => {
+  try {
+    const period = req.query.period === 'monthly' ? 'monthly' : req.query.period === 'weekly' ? 'weekly' : 'daily';
+    const { fromStr, toStr, from, to } = parseDateWindow(req.query, 90);
+    const invFilter: any = { createdAt: { $gte: from, $lte: to }, status: { $ne: 'cancelled' } };
+    if (req.query.farmerId) invFilter.farmerId = req.query.farmerId;
+
+    const [invoices, returns] = await Promise.all([
+      Invoice.find(invFilter).lean(),
+      SaleReturn.find({ createdAt: { $gte: from, $lte: to }, refundStatus: { $ne: 'rejected' } }).lean(),
+    ]);
+
+    const keyFor = (dt: Date) =>
+      period === 'monthly' ? dt.toISOString().slice(0, 7) : period === 'weekly' ? getIsoWeekKey(dt) : dt.toISOString().slice(0, 10);
+
+    const map = new Map<string, any>();
+    const ensure = (key: string) => {
+      if (!map.has(key)) {
+        map.set(key, { periodKey: key, billCount: 0, grossSalesPaise: 0, gstTotalPaise: 0, cashPaidPaise: 0, creditExtendedPaise: 0, returnsPaise: 0, netSalesPaise: 0 });
+      }
+      return map.get(key);
+    };
+
+    for (const inv of invoices as any[]) {
+      const b = ensure(keyFor(new Date(inv.createdAt)));
+      b.billCount += 1;
+      b.grossSalesPaise += Number(inv.totalAmountPaise ?? toPaise(inv.totalAmount || 0));
+      b.gstTotalPaise += Number(inv.gstTotalPaise || 0);
+      b.cashPaidPaise += Number(inv.paidAmountPaise ?? toPaise(inv.paidAmount || 0));
+      b.creditExtendedPaise += Number(inv.creditAmountPaise ?? toPaise(inv.creditAmount || 0));
+    }
+    for (const ret of returns as any[]) {
+      const b = ensure(keyFor(new Date(ret.createdAt)));
+      b.returnsPaise += Number(ret.totalRefundPaise ?? toPaise(ret.totalRefund || 0));
+    }
+
+    const rows = [...map.values()]
+      .map((r) => ({ ...r, netSalesPaise: r.grossSalesPaise - r.returnsPaise, netSales: fromPaise(r.grossSalesPaise - r.returnsPaise) }))
+      .sort((a, b) => a.periodKey.localeCompare(b.periodKey));
+
+    const paged = paginateRows(rows, req.query);
+    res.setHeader('X-Total-Count', String(paged.total));
+    res.json({ from: fromStr, to: toStr, period, exportReady: true, ...paged });
+  } catch (err) {
+    sendErpError(res, err, '[reports/sales-periods]');
+  }
+});
+
+router.get('/farmer-credit', requirePermission('finance:reports:view'), async (req, res) => {
+  try {
+    const filter: any = { isActive: true };
+    if (req.query.creditStatus) filter.creditStatus = req.query.creditStatus;
+    const farmers: any[] = await ShopFarmer.find(filter)
+      .select('name farmerCode phoneNumber village creditStatus creditDueDays totalCredit totalCreditPaise creditLimit creditLimitPaise creditApproval')
+      .lean();
+
+    const rows: any[] = [];
+    for (const f of farmers) {
+      const outstandingPaise = getFarmerOutstandingPaise(f);
+      if (req.query.onlyOutstanding === 'true' && outstandingPaise <= 0) continue;
+      const invs: any[] = await Invoice.find({ farmerId: String(f._id), status: { $ne: 'cancelled' } })
+        .select('totalAmountPaise totalAmount paidAmountPaise paidAmount createdAt')
+        .lean();
+      const totalPurchasedPaise = invs.reduce((s, i) => s + Number(i.totalAmountPaise ?? toPaise(i.totalAmount || 0)), 0);
+      const totalPaidPaise = invs.reduce((s, i) => s + Number(i.paidAmountPaise ?? toPaise(i.paidAmount || 0)), 0);
+      const limitPaise = getFarmerApprovedLimitPaise(f);
+      rows.push({
+        farmerId: f._id,
+        farmerCode: f.farmerCode,
+        name: f.name,
+        phoneNumber: f.phoneNumber,
+        village: f.village,
+        creditStatus: f.creditStatus || 'none',
+        billCount: invs.length,
+        totalPurchasedPaise,
+        totalPaidPaise,
+        outstandingPaise,
+        outstanding: fromPaise(outstandingPaise),
+        approvedLimitPaise: limitPaise,
+        limitUtilizationPercent: limitPaise > 0 ? Math.round((outstandingPaise / limitPaise) * 10000) / 100 : 0,
+      });
+    }
+
+    rows.sort((a, b) => b.outstandingPaise - a.outstandingPaise);
+    const paged = paginateRows(rows, req.query);
+    res.setHeader('X-Total-Count', String(paged.total));
+    res.json({ exportReady: true, ...paged });
+  } catch (err) {
+    sendErpError(res, err, '[reports/farmer-credit]');
+  }
+});
+
+router.get('/culture-outstanding', requirePermission('finance:reports:view'), async (req, res) => {
+  try {
+    const filter: any = {};
+    if (req.query.farmerId) filter.farmerId = req.query.farmerId;
+    if (req.query.status) filter.status = req.query.status;
+
+    const cultures: any[] = await ShopCulture.find(filter)
+      .populate('farmerId', 'name farmerCode phoneNumber village')
+      .sort({ startDate: -1 })
+      .lean();
+
+    const rows: any[] = [];
+    for (const c of cultures) {
+      const invs: any[] = await Invoice.find({ cultureId: c._id, status: { $ne: 'cancelled' } }).lean();
+      const totalPurchasedPaise = invs.reduce((s, i) => s + Number(i.totalAmountPaise ?? toPaise(i.totalAmount || 0)), 0);
+      const totalPaidPaise = invs.reduce((s, i) => s + Number(i.paidAmountPaise ?? toPaise(i.paidAmount || 0)), 0);
+      const outstandingCreditPaise = invs.reduce(
+        (s, i) => s + Number(i.creditAmountPaise ?? Math.max(0, (i.totalAmountPaise ?? 0) - (i.paidAmountPaise ?? 0))),
+        0
+      );
+      rows.push({
+        _id: c._id,
+        cultureId: c.cultureId,
+        farmer: c.farmerId,
+        cropType: c.cropType,
+        status: c.status,
+        startDate: c.startDate,
+        expectedHarvestDate: c.expectedHarvestDate,
+        actualCompletionDate: c.actualCompletionDate || c.endDate,
+        billCount: invs.length,
+        totalPurchasedPaise,
+        totalPaidPaise,
+        totalReturnsPaise: c.totalReturnsPaise || 0,
+        totalHarvestSettledPaise: c.totalHarvestSettledPaise || 0,
+        outstandingCreditPaise,
+        outstandingCredit: fromPaise(outstandingCreditPaise),
+      });
+    }
+
+    const paged = paginateRows(rows, req.query);
+    res.setHeader('X-Total-Count', String(paged.total));
+    res.json({ exportReady: true, ...paged });
+  } catch (err) {
+    sendErpError(res, err, '[reports/culture-outstanding]');
+  }
+});
+
+router.get('/product-sales', requirePermission('finance:reports:view'), async (req, res) => {
+  try {
+    const { fromStr, toStr, from, to } = parseDateWindow(req.query, 30);
+    const groupBy = req.query.groupBy === 'brand' || req.query.groupBy === 'company' ? req.query.groupBy : 'product';
+
+    const invoices: any[] = await Invoice.find({ createdAt: { $gte: from, $lte: to }, status: { $ne: 'cancelled' } })
+      .populate('items.productId', 'name code company brand category baseStockUnit')
+      .lean();
+
+    const buckets = new Map<string, any>();
+    for (const inv of invoices) {
+      for (const it of inv.items || []) {
+        const prod = it.productId || {};
+        if (req.query.company && String(prod.company || '').toLowerCase() !== String(req.query.company).toLowerCase()) {
+          continue;
+        }
+        const key =
+          groupBy === 'company'
+            ? String(prod.company || 'Unknown')
+            : groupBy === 'brand'
+              ? String(prod.brand || prod.company || 'Unbranded')
+              : String(prod._id || it.productId || it.productName);
+        const cur = buckets.get(key) || {
+          key,
+          name: groupBy === 'product' ? (it.productName || prod.name) : key,
+          code: groupBy === 'product' ? (it.productCode || prod.code) : undefined,
+          company: prod.company,
+          brand: prod.brand,
+          category: prod.category,
+          unit: prod.baseStockUnit || it.unit,
+          quantitySold: 0,
+          taxablePaise: 0,
+          gstPaise: 0,
+          grossRevenuePaise: 0,
+          billCount: 0,
+        };
+        cur.quantitySold += Number(it.baseQuantity ?? it.quantity ?? 0);
+        cur.taxablePaise += Number(it.taxableAmountPaise ?? 0);
+        cur.gstPaise += Number(it.gstAmountPaise ?? 0);
+        cur.grossRevenuePaise += Number(it.totalPaise ?? toPaise(it.total || 0));
+        cur.billCount += 1;
+        buckets.set(key, cur);
+      }
+    }
+
+    const rows = [...buckets.values()].sort((a, b) => b.grossRevenuePaise - a.grossRevenuePaise);
+    const paged = paginateRows(rows, req.query);
+    res.setHeader('X-Total-Count', String(paged.total));
+    res.json({ from: fromStr, to: toStr, groupBy, exportReady: true, ...paged });
+  } catch (err) {
+    sendErpError(res, err, '[reports/product-sales]');
+  }
+});
+
+router.get('/payment-mix', requirePermission('finance:reports:view'), async (req, res) => {
+  try {
+    const { fromStr, toStr, from, to } = parseDateWindow(req.query, 30);
+    const [invoices, payments] = await Promise.all([
+      Invoice.find({ createdAt: { $gte: from, $lte: to }, status: { $ne: 'cancelled' } }).lean(),
+      Payment.find({ createdAt: { $gte: from, $lte: to } }).lean(),
+    ]);
+
+    const totalSalesPaise = invoices.reduce((s, i: any) => s + Number(i.totalAmountPaise ?? toPaise(i.totalAmount || 0)), 0);
+    const creditSalesPaise = invoices.reduce((s, i: any) => s + Number(i.creditAmountPaise ?? toPaise(i.creditAmount || 0)), 0);
+    const salePayments = { Cash: 0, UPI: 0, Bank: 0 };
+    const creditRecoveries = { Cash: 0, UPI: 0, Bank: 0 };
+
+    for (const p of payments as any[]) {
+      const target = p.paymentType === 'credit_recovery' || !p.invoiceId ? creditRecoveries : salePayments;
+      const slices =
+        Array.isArray(p.allocations) && p.allocations.length > 0
+          ? p.allocations
+          : [{ method: p.method, amountPaise: p.amountPaise ?? toPaise(p.amount || 0) }];
+      for (const s of slices) {
+        if (s.method === 'Cash' || s.method === 'UPI' || s.method === 'Bank') {
+          target[s.method] += Number(s.amountPaise ?? toPaise(s.amount || 0));
+        }
+      }
+    }
+
+    res.json({
+      from: fromStr,
+      to: toStr,
+      billCount: invoices.length,
+      totalSalesPaise,
+      creditSalesPaise,
+      immediateSalesCollectedPaise: {
+        cashPaise: salePayments.Cash,
+        upiPaise: salePayments.UPI,
+        bankPaise: salePayments.Bank,
+        totalPaise: salePayments.Cash + salePayments.UPI + salePayments.Bank,
+      },
+      creditRecoveriesPaise: {
+        cashPaise: creditRecoveries.Cash,
+        upiPaise: creditRecoveries.UPI,
+        bankPaise: creditRecoveries.Bank,
+        totalPaise: creditRecoveries.Cash + creditRecoveries.UPI + creditRecoveries.Bank,
+      },
+    });
+  } catch (err) {
+    sendErpError(res, err, '[reports/payment-mix]');
+  }
+});
+
+router.get('/credit-recoveries', requirePermission('finance:reports:view'), async (req, res) => {
+  try {
+    const { fromStr, toStr, from, to } = parseDateWindow(req.query, 30);
+    const filter: any = {
+      createdAt: { $gte: from, $lte: to },
+      $or: [{ paymentType: 'credit_recovery' }, { invoiceId: { $exists: false } }, { invoiceId: null }],
+    };
+    if (req.query.farmerId) filter.farmerId = req.query.farmerId;
+
+    const payments: any[] = await Payment.find(filter).sort({ createdAt: -1 }).lean();
+    const totalRecoveredPaise = payments.reduce((s, p) => s + Number(p.amountPaise ?? toPaise(p.amount || 0)), 0);
+    const paged = paginateRows(payments, req.query);
+    res.setHeader('X-Total-Count', String(paged.total));
+    res.json({ from: fromStr, to: toStr, totalRecoveredPaise, totalRecovered: fromPaise(totalRecoveredPaise), exportReady: true, ...paged });
+  } catch (err) {
+    sendErpError(res, err, '[reports/credit-recoveries]');
+  }
+});
+
+router.get('/returns', requirePermission('finance:reports:view'), async (req, res) => {
+  try {
+    const { fromStr, toStr, from, to } = parseDateWindow(req.query, 30);
+    const filter: any = { createdAt: { $gte: from, $lte: to } };
+    if (req.query.farmerId) filter.farmerId = req.query.farmerId;
+
+    const returns: any[] = await SaleReturn.find(filter).populate('invoiceId', 'invoiceNumber').sort({ createdAt: -1 }).lean();
+    let totalRefundPaise = 0;
+    let totalGstAdjustmentPaise = 0;
+    let resalableUnits = 0;
+    let damagedOrExpiredUnits = 0;
+
+    for (const r of returns) {
+      totalRefundPaise += Number(r.totalRefundPaise ?? toPaise(r.totalRefund || 0));
+      totalGstAdjustmentPaise += Number(r.gstAdjustmentPaise || 0);
+      for (const it of r.items || []) {
+        if (it.condition === 'resalable') resalableUnits += Number(it.quantity || 0);
+        else damagedOrExpiredUnits += Number(it.quantity || 0);
+      }
+    }
+
+    const paged = paginateRows(returns, req.query);
+    res.setHeader('X-Total-Count', String(paged.total));
+    res.json({
+      from: fromStr,
+      to: toStr,
+      totalRefundPaise,
+      totalRefund: fromPaise(totalRefundPaise),
+      totalGstAdjustmentPaise,
+      resalableUnits,
+      damagedOrExpiredUnits,
+      exportReady: true,
+      ...paged,
+    });
+  } catch (err) {
+    sendErpError(res, err, '[reports/returns]');
+  }
+});
+
+router.get('/harvest-settlements', requirePermission('finance:reports:view'), async (req, res) => {
+  try {
+    const { fromStr, toStr, from, to } = parseDateWindow(req.query, 90);
+    const filter: any = { harvestDate: { $gte: from, $lte: to } };
+    if (req.query.farmerId) filter.farmerId = req.query.farmerId;
+    if (req.query.status) filter.status = req.query.status;
+
+    const rows: any[] = await HarvestSettlement.find(filter)
+      .populate('farmerId', 'name farmerCode phoneNumber')
+      .populate('cultureId', 'cultureId status')
+      .sort({ harvestDate: -1 })
+      .lean();
+
+    const totals = rows.reduce(
+      (acc, r) => {
+        acc.grossValuePaise += Number(r.grossValuePaise || 0);
+        acc.commissionAmountPaise += Number(r.commissionAmountPaise || 0);
+        acc.totalExpensesPaise += Number(r.totalExpensesPaise || 0);
+        acc.creditDeductedPaise += Number(r.creditDeductedPaise || 0);
+        acc.netPayableToFarmerPaise += Number(r.netPayableToFarmerPaise || 0);
+        return acc;
+      },
+      { grossValuePaise: 0, commissionAmountPaise: 0, totalExpensesPaise: 0, creditDeductedPaise: 0, netPayableToFarmerPaise: 0 }
+    );
+
+    const paged = paginateRows(rows, req.query);
+    res.setHeader('X-Total-Count', String(paged.total));
+    res.json({ from: fromStr, to: toStr, totals, exportReady: true, ...paged });
+  } catch (err) {
+    sendErpError(res, err, '[reports/harvest-settlements]');
+  }
+});
+
+router.get('/staff-performance', requirePermission('finance:reports:view'), async (req, res) => {
+  try {
+    const { fromStr, toStr, from, to } = parseDateWindow(req.query, 30);
+    const [invoices, staffUsers, adminUsers] = await Promise.all([
+      Invoice.find({ createdAt: { $gte: from, $lte: to }, status: { $ne: 'cancelled' } }).lean(),
+      StaffUser.find({}).select('name email role').lean(),
+      AdminUser.find({}).select('name email role').lean(),
+    ]);
+
+    const userLookup = new Map<string, any>();
+    for (const u of [...(staffUsers as any[]), ...(adminUsers as any[])]) {
+      userLookup.set(String(u._id), { name: u.name, role: u.role });
+    }
+
+    const byStaff = new Map<string, any>();
+    for (const inv of invoices as any[]) {
+      const uid = String(inv.createdBy || 'unknown');
+      const profile = userLookup.get(uid) || { name: uid, role: 'unknown' };
+      const cur = byStaff.get(uid) || {
+        userId: uid,
+        staffName: profile.name,
+        role: profile.role,
+        billCount: 0,
+        totalSalesPaise: 0,
+        collectedPaise: 0,
+        creditExtendedPaise: 0,
+      };
+      cur.billCount += 1;
+      cur.totalSalesPaise += Number(inv.totalAmountPaise ?? toPaise(inv.totalAmount || 0));
+      cur.collectedPaise += Number(inv.paidAmountPaise ?? toPaise(inv.paidAmount || 0));
+      cur.creditExtendedPaise += Number(inv.creditAmountPaise ?? toPaise(inv.creditAmount || 0));
+      byStaff.set(uid, cur);
+    }
+
+    const rows = [...byStaff.values()].sort((a, b) => b.totalSalesPaise - a.totalSalesPaise);
+    const paged = paginateRows(rows, req.query);
+    res.setHeader('X-Total-Count', String(paged.total));
+    res.json({ from: fromStr, to: toStr, exportReady: true, ...paged });
+  } catch (err) {
+    sendErpError(res, err, '[reports/staff-performance]');
+  }
+});
+
+router.get('/profit-by-product', requireAnyAdmin, requireFinancialAccess, requirePermission('finance:profit:view'), async (req, res) => {
+  try {
+    const { fromStr, toStr, from, to } = parseDateWindow(req.query, 30);
+    const invoices: any[] = await Invoice.find({ createdAt: { $gte: from, $lte: to }, status: { $ne: 'cancelled' } })
+      .populate('items.productId', 'name code company category purchaseRatePaise landedCostPerUnitPaise')
+      .lean();
+
+    const byProd = new Map<string, any>();
+    for (const inv of invoices) {
+      for (const it of inv.items || []) {
+        const prod = it.productId || {};
+        const pid = String(prod._id || it.productId);
+        const revP = Number(it.totalPaise ?? toPaise(it.total || 0));
+        const unitCostP = prod?.landedCostPerUnitPaise ?? prod?.purchaseRatePaise ?? 0;
+        const cogsP = it.costSnapshotPaise != null ? Number(it.costSnapshotPaise) : multiplyRatePaiseByQty(unitCostP, Number(it.quantity || 0));
+        const cur = byProd.get(pid) || {
+          productId: pid,
+          code: it.productCode || prod.code,
+          name: it.productName || prod.name,
+          company: prod.company,
+          quantitySold: 0,
+          revenuePaise: 0,
+          costOfGoodsPaise: 0,
+          grossProfitPaise: 0,
+        };
+        cur.quantitySold += Number(it.baseQuantity ?? it.quantity ?? 0);
+        cur.revenuePaise += revP;
+        cur.costOfGoodsPaise += cogsP;
+        cur.grossProfitPaise = cur.revenuePaise - cur.costOfGoodsPaise;
+        byProd.set(pid, cur);
+      }
+    }
+
+    const rows = [...byProd.values()]
+      .map((r) => ({
+        ...r,
+        grossMarginPercent: r.revenuePaise > 0 ? Math.round((r.grossProfitPaise / r.revenuePaise) * 10000) / 100 : 0,
+      }))
+      .sort((a, b) => b.grossProfitPaise - a.grossProfitPaise);
+
+    const paged = paginateRows(rows, req.query);
+    res.setHeader('X-Total-Count', String(paged.total));
+    res.json({ from: fromStr, to: toStr, exportReady: true, ...paged });
+  } catch (err) {
+    sendErpError(res, err, '[reports/profit-by-product]');
   }
 });
 

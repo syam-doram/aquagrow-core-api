@@ -34,12 +34,72 @@ router.get('/settlements', requireAnyAdmin, requirePermission('harvests:review')
 router.get('/settlements/:id', requireAnyAdmin, requirePermission('harvests:review'), async (req, res) => {
   try {
     const doc = await HarvestSettlement.findById(req.params.id)
-      .populate('farmerId', 'name phoneNumber village')
-      .populate('cultureId', 'cultureId status');
+      .populate('farmerId', 'name farmerCode phoneNumber village address')
+      .populate('cultureId', 'cultureId status startDate expectedHarvestDate actualCompletionDate');
     if (!doc) return res.status(404).json({ error: 'Harvest settlement not found' });
     res.json(doc);
   } catch (err) {
     sendErpError(res, err, '[harvests/settlements GET/:id]');
+  }
+});
+
+// ── GET /settlements/:id/statement — printable harvest settlement statement ───
+router.get('/settlements/:id/statement', requireAnyAdmin, requirePermission('harvests:review'), async (req, res) => {
+  try {
+    const doc: any = await HarvestSettlement.findById(req.params.id)
+      .populate('farmerId', 'name farmerCode phoneNumber village address creditDueDays')
+      .populate('cultureId', 'cultureId cropType status startDate expectedHarvestDate actualCompletionDate')
+      .lean();
+    if (!doc) return res.status(404).json({ error: 'Harvest settlement not found' });
+
+    res.json({
+      documentType: 'HARVEST_SETTLEMENT_STATEMENT',
+      generatedAt: new Date().toISOString(),
+      settlementNumber: doc.settlementNumber,
+      settlementType: doc.settlementType || 'partial',
+      status: doc.status,
+      harvestDate: doc.harvestDate,
+      shopAuthorizedToHandleProceeds: doc.shopAuthorizedToHandleProceeds !== false,
+      farmer: doc.farmerId,
+      culture: doc.cultureId || null,
+      buyer: {
+        buyerName: doc.buyerName,
+        buyerPhone: doc.buyerPhone,
+        buyerReference: doc.buyerReference,
+      },
+      produce: {
+        species: doc.species,
+        countPerKg: doc.countPerKg,
+        weightKg: doc.weightKg,
+        ratePerKgPaise: doc.ratePerKgPaise,
+        grossValuePaise: doc.grossValuePaise,
+      },
+      creditContext: {
+        medicineTotalPaise: doc.medicineTotalPaise || 0,
+        feedTotalPaise: doc.feedTotalPaise || 0,
+        otherCategoryTotalPaise: doc.otherCategoryTotalPaise || 0,
+        totalPurchasedPaise: doc.totalPurchasedPaise || 0,
+        previousRepaymentsPaise: doc.previousRepaymentsPaise || 0,
+        approvedReturnsPaise: doc.approvedReturnsPaise || 0,
+      },
+      deductions: {
+        commissionPercent: doc.commissionPercent || 0,
+        commissionAmountPaise: doc.commissionAmountPaise || 0,
+        authorizedExpenses: doc.authorizedExpenses || [],
+        totalExpensesPaise: doc.totalExpensesPaise || 0,
+        creditDeductedPaise: doc.creditDeductedPaise || 0,
+      },
+      totals: {
+        netProceedsAfterChargesPaise: doc.netProceedsAfterChargesPaise ?? doc.grossValuePaise,
+        netPayableToFarmerPaise: doc.netPayableToFarmerPaise,
+        remainingRecoverableCreditPaise: doc.remainingRecoverableCreditPaise || 0,
+        payoutMethod: doc.payoutMethod,
+        settlementPaymentStatus: doc.settlementPaymentStatus || 'paid',
+        payoutReference: doc.payoutReference,
+      },
+    });
+  } catch (err) {
+    sendErpError(res, err, '[harvests/settlements statement]');
   }
 });
 
@@ -64,6 +124,7 @@ router.put('/settlements/:id/approve', requireAnyAdmin, requirePermission('harve
       settlementId: req.params.id,
       payoutMethod: req.body?.payoutMethod,
       payoutReference: req.body?.payoutReference,
+      closeCulture: Boolean(req.body?.closeCulture),
       approvedBy: req.user.id,
     });
     res.json(result.settlement);

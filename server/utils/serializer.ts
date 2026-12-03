@@ -262,15 +262,22 @@ export function serializeShopFarmer(farmer: any, userRole?: string, allowCreditV
   if (!farmer) return null;
   const doc = toPlainObject(farmer);
 
-  // Strict confidentiality: agreement documents and private notes are restricted to authorized Admins only
+  // Strict confidentiality: agreement documents, notes, and private identifiers are restricted to authorized Admins only;
+  // cheque security references are restricted strictly to Financial-Authorized Admin roles.
   const canSeeExtendedProfile =
     isFinancialAuthorized(userRole) ||
     ['sales_admin', 'operations_admin'].includes(userRole || '');
+
+  if (!isFinancialAuthorized(userRole)) {
+    delete doc.chequeReferences;
+  }
 
   if (!canSeeExtendedProfile) {
     delete doc.notes;
     delete doc.email;
     delete doc.agreementDocs;
+    delete doc.creditSuspendedReason;
+    delete doc.linkedMobileUserId;
     if (doc.creditApproval) {
       doc.creditApproval = {
         status: doc.creditApproval.status,
