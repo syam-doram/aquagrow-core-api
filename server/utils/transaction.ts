@@ -1,9 +1,8 @@
 import mongoose from 'mongoose';
 
 /**
- * Execute a callback inside a MongoDB transaction session.
- * The callback receives the session and should perform all DB ops using it.
- * If the callback throws, the transaction is aborted and the error propagated.
+ * Execute a callback inside an atomic MongoDB transaction session.
+ * Guarantees cleanup (`endSession`) and aborts cleanly if the callback throws.
  */
 export async function withTransaction<T>(fn: (session: mongoose.ClientSession) => Promise<T>): Promise<T> {
   const session = await mongoose.startSession();
@@ -11,8 +10,10 @@ export async function withTransaction<T>(fn: (session: mongoose.ClientSession) =
     let result: T;
     await session.withTransaction(async () => {
       result = await fn(session);
+    }, {
+      readConcern: { level: 'majority' },
+      writeConcern: { w: 'majority' },
     });
-    // @ts-ignore - result is assigned inside transaction closure
     return result!;
   } finally {
     await session.endSession();

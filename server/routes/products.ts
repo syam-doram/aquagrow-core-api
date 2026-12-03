@@ -1,8 +1,9 @@
 /**
- * Products Route
+ * Products Route — Paise-synced catalog & transactional batch additions
  * Mounted at /api/products and /api/shop/products
  */
 import express from 'express';
+import mongoose from 'mongoose';
 import { Product, Batch } from '../db.js';
 import {
   authenticate,
@@ -17,20 +18,48 @@ import {
   isFinancialAuthorized,
 } from '../utils/serializer.js';
 import { logAudit } from '../utils/auditLog.js';
+import { fromPaise, toPaise, toPaiseOptional } from '../utils/money.js';
+import { withTransaction } from '../utils/transaction.js';
+import { receiveStockIntoBatch } from '../services/inventoryService.js';
+import { sendErpError } from '../services/erpErrors.js';
+import { evaluateProductBillingReadiness } from '../utils/productReadiness.js';
 
 const router = express.Router();
 router.use(authenticate);
+
+// ── GET /admin-review — non-mutating pricing & tax completeness review ─────────
+router.get('/admin-review', requireAnyAdmin, requirePermission('products:view'), async (req, res) => {
+  try {
+    const products = await Product.find({ isActive: true }).select('-__v').sort({ code: 1 });
+    const items = products.map((p) => {
+      const readiness = evaluateProductBillingReadiness(p);
+      return {
+        ...serializeProduct(p, req.user?.role),
+        billingErrors: readiness.billingErrors,
+      };
+    });
+    res.json({
+      totalProducts: items.length,
+      billingEligibleCount: items.filter((i) => i.billingEligible).length,
+      billingBlockedCount: items.filter((i) => !i.billingEligible).length,
+      reviewRequiredCount: items.filter((i) => i.adminReviewRequired).length,
+      items,
+    });
+  } catch (err) {
+    sendErpError(res, err, '[products admin-review]');
+  }
+});
 
 // ── GET /inventory/stock — MUST be before /:id ────────────────────────────────
 router.get('/inventory/stock', requirePermission('products:view'), async (req, res) => {
   try {
     const products = await Product.find({ isActive: true })
-      .select('name code category unit packSize stockQuantity mrp approvedSellingRate purchaseRate')
+      .select('name code category unit baseStockUnit packSize stockQuantity minStockAlert mrp mrpPaise approvedSellingRate approvedSellingRatePaise purchaseRate purchaseRatePaise')
       .sort({ name: 1 });
 
     res.json(serializeProducts(products, req.user?.role));
-  } catch {
-    res.status(500).json({ error: 'Server error' });
+  } catch (err) {
+    sendErpError(res, err, '[products inventory/stock]');
   }
 });
 
@@ -42,14 +71,15 @@ router.get('/inventory/expiry', requirePermission('products:view'), async (req, 
 
     const batches = await Batch.find({
       expiryDate: { $lte: cutoff, $gte: new Date() },
-      quantity: { $gt: 0 },
+      availableQuantity: { $gt: 0 },
+      status: 'active',
     })
-      .populate('productId', 'name code unit')
+      .populate('productId', 'name code unit baseStockUnit')
       .sort({ expiryDate: 1 });
 
     res.json(serializeBatches(batches, req.user?.role));
-  } catch {
-    res.status(500).json({ error: 'Server error' });
+  } catch (err) {
+    sendErpError(res, err, '[products inventory/expiry]');
   }
 });
 
@@ -70,9 +100,8 @@ router.get('/', requirePermission('products:view'), async (req, res) => {
       .sort({ category: 1, name: 1 });
 
     res.json(serializeProducts(products, req.user?.role));
-  } catch (e: any) {
-    console.error('[products GET]', e);
-    res.status(500).json({ error: 'Server error' });
+  } catch (err) {
+    sendErpError(res, err, '[products GET]');
   }
 });
 
@@ -83,8 +112,8 @@ router.get('/:id', requirePermission('products:view'), async (req, res) => {
     if (!product) return res.status(404).json({ error: 'Product not found' });
 
     res.json(serializeProduct(product, req.user?.role));
-  } catch {
-    res.status(500).json({ error: 'Server error' });
+  } catch (err) {
+    sendErpError(res, err, '[products GET/:id]');
   }
 });
 
@@ -93,15 +122,15 @@ router.get('/:id/batches', requirePermission('products:view'), async (req, res) 
   try {
     const batches = await Batch.find({ productId: req.params.id })
       .populate('supplierId', 'name')
-      .sort({ expiryDate: 1 });
+      .sort({ expiryDate: 1, createdAt: 1 });
 
     res.json(serializeBatches(batches, req.user?.role));
-  } catch {
-    res.status(500).json({ error: 'Server error' });
+  } catch (err) {
+    sendErpError(res, err, '[products batches GET]');
   }
 });
 
-// ── POST /:id/batches — create batch for a product ────────────────────────────
+// ── POST /:id/batches — transactionally add batch & StockMovement IN ──────────
 router.post('/:id/batches', requireAnyAdmin, requirePermission('products:create'), async (req: any, res) => {
   try {
     const {
@@ -113,53 +142,53 @@ router.post('/:id/batches', requireAnyAdmin, requirePermission('products:create'
       purchaseRate,
       gst,
       landedCost,
-      status,
     } = req.body;
 
-    if (!batchNumber || quantity == null) {
-      return res.status(400).json({ error: 'batchNumber and quantity are required' });
+    if (!batchNumber || quantity == null || Number(quantity) <= 0) {
+      return res.status(400).json({ error: 'batchNumber and positive quantity are required' });
     }
-
-    const product = await Product.findById(req.params.id);
-    if (!product) return res.status(404).json({ error: 'Product not found' });
 
     const numQty = Number(quantity);
     const isFinancial = isFinancialAuthorized(req.user?.role);
 
-    const batch = await Batch.create({
-      productId: product._id,
-      batchNumber,
-      supplierId: isFinancial ? supplierId : undefined,
-      purchaseDate: purchaseDate ? new Date(purchaseDate) : undefined,
-      expiryDate: expiryDate ? new Date(expiryDate) : undefined,
-      quantity: numQty,
-      purchasedQuantity: numQty,
-      receivedQuantity: numQty,
-      availableQuantity: numQty,
-      purchaseRate: isFinancial && purchaseRate != null ? Number(purchaseRate) : undefined,
-      unitCost: isFinancial && purchaseRate != null ? Number(purchaseRate) : undefined,
-      gst: isFinancial && gst != null ? Number(gst) : undefined,
-      landedCost: isFinancial && landedCost != null ? Number(landedCost) : undefined,
-      status: status || 'active',
-    });
+    const { batch } = await withTransaction(async (session) => {
+      const refId = new mongoose.Types.ObjectId();
+      const result = await receiveStockIntoBatch({
+        tenantId: req.user.tenantId || 'shop',
+        productId: req.params.id,
+        supplierId: isFinancial && supplierId ? supplierId : undefined,
+        batchNumber,
+        expiryDate,
+        purchaseDate,
+        acceptedQtyBase: numQty,
+        purchaseRatePaise: isFinancial && purchaseRate != null ? toPaise(purchaseRate) : undefined,
+        gstPaise: isFinancial && gst != null ? toPaise(gst) : undefined,
+        landedCostPaise: isFinancial && landedCost != null ? toPaise(landedCost) : undefined,
+        referenceType: 'Batch',
+        referenceId: refId,
+        reason: 'opening_stock',
+        createdBy: req.user.id,
+        notes: `Direct batch addition ${batchNumber}`,
+        session,
+      });
 
-    product.stockQuantity = (product.stockQuantity || 0) + numQty;
-    await product.save();
+      await logAudit({
+        tenantId: req.user.tenantId || 'shop',
+        action: 'BATCH_CREATE',
+        userId: req.user.id,
+        collection: 'batches',
+        documentId: result.batch._id,
+        before: null,
+        after: result.batch.toObject(),
+        session,
+      });
 
-    await logAudit({
-      tenantId: req.user.tenantId || 'shop',
-      action: 'BATCH_CREATE',
-      userId: req.user.id,
-      collection: 'batches',
-      documentId: batch._id,
-      before: null,
-      after: batch.toObject(),
+      return result;
     });
 
     res.status(201).json(serializeBatch(batch, req.user?.role));
-  } catch (e: any) {
-    if (e.code === 11000) return res.status(409).json({ error: 'Batch number already exists for this product' });
-    res.status(500).json({ error: 'Server error' });
+  } catch (err) {
+    sendErpError(res, err, '[products batches POST]');
   }
 });
 
@@ -168,6 +197,7 @@ router.post('/', requireAnyAdmin, requirePermission('products:create'), async (r
   try {
     const {
       company,
+      companyId,
       brand,
       name,
       code,
@@ -179,6 +209,7 @@ router.post('/', requireAnyAdmin, requirePermission('products:create'), async (r
       baseStockUnit,
       batchTracking,
       expiryTracking,
+      minStockAlert,
       mrp,
       purchaseRate,
       rateTaxBasis,
@@ -189,7 +220,6 @@ router.post('/', requireAnyAdmin, requirePermission('products:create'), async (r
       gstAmount,
       totalPurchaseCost,
       landedCostPerUnit,
-      stockQuantity,
       image,
       usageInstructions,
       approvedSellingRate,
@@ -200,16 +230,27 @@ router.post('/', requireAnyAdmin, requirePermission('products:create'), async (r
       return res.status(400).json({ error: 'company, name, code, category, baseStockUnit are required' });
     }
 
-    const existing = await Product.findOne({ code });
+    const existing = await Product.findOne({ code: String(code).trim() });
     if (existing) return res.status(409).json({ error: 'Product code already exists' });
 
     const isFinancial = isFinancialAuthorized(req.user?.role);
 
+    const mrpPaise = toPaiseOptional(mrp);
+    const purchaseRatePaise = isFinancial ? toPaiseOptional(purchaseRate) : undefined;
+    const discountAmountPaise = isFinancial ? toPaiseOptional(discountAmount) ?? 0 : 0;
+    const gstAmountPaise = isFinancial ? toPaiseOptional(gstAmount) ?? 0 : 0;
+    const totalPurchaseCostPaise = isFinancial ? toPaiseOptional(totalPurchaseCost) : undefined;
+    const landedCostPerUnitPaise = isFinancial ? toPaiseOptional(landedCostPerUnit) : undefined;
+    const approvedSellingRatePaise = toPaiseOptional(approvedSellingRate);
+
+    // Note: Opening stock must be initialized via explicit approved Batch/DayClose workflow, not arbitrary field overwrite.
     const product = await Product.create({
-      company,
-      brand,
-      name,
-      code,
+      tenantId: req.user.tenantId || 'shop',
+      companyId: companyId && mongoose.Types.ObjectId.isValid(companyId) ? companyId : undefined,
+      company: String(company).trim(),
+      brand: brand ? String(brand).trim() : undefined,
+      name: String(name).trim(),
+      code: String(code).trim(),
       category,
       productType,
       hsnCode,
@@ -218,20 +259,28 @@ router.post('/', requireAnyAdmin, requirePermission('products:create'), async (r
       baseStockUnit,
       batchTracking: batchTracking ?? false,
       expiryTracking: expiryTracking ?? false,
-      mrp: mrp != null ? Number(mrp) : undefined,
-      purchaseRate: isFinancial && purchaseRate != null ? Number(purchaseRate) : undefined,
+      minStockAlert: minStockAlert != null ? Number(minStockAlert) : 0,
+      mrp: mrpPaise != null ? fromPaise(mrpPaise) : undefined,
+      mrpPaise,
+      purchaseRate: purchaseRatePaise != null ? fromPaise(purchaseRatePaise) : undefined,
+      purchaseRatePaise,
       rateTaxBasis: isFinancial && rateTaxBasis ? rateTaxBasis : 'inclusive',
       gstRate: gstRate != null ? Number(gstRate) : 0,
       gstInclusive: gstInclusive ?? true,
-      discountAmount: isFinancial && discountAmount != null ? Number(discountAmount) : 0,
+      discountAmount: fromPaise(discountAmountPaise),
+      discountAmountPaise,
       discountPercentage: isFinancial && discountPercentage != null ? Number(discountPercentage) : 0,
-      gstAmount: isFinancial && gstAmount != null ? Number(gstAmount) : 0,
-      totalPurchaseCost: isFinancial && totalPurchaseCost != null ? Number(totalPurchaseCost) : undefined,
-      landedCostPerUnit: isFinancial && landedCostPerUnit != null ? Number(landedCostPerUnit) : undefined,
-      stockQuantity: stockQuantity != null ? Number(stockQuantity) : 0,
+      gstAmount: fromPaise(gstAmountPaise),
+      gstAmountPaise,
+      totalPurchaseCost: totalPurchaseCostPaise != null ? fromPaise(totalPurchaseCostPaise) : undefined,
+      totalPurchaseCostPaise,
+      landedCostPerUnit: landedCostPerUnitPaise != null ? fromPaise(landedCostPerUnitPaise) : undefined,
+      landedCostPerUnitPaise,
+      stockQuantity: 0,
       image,
       usageInstructions: usageInstructions || {},
-      approvedSellingRate: approvedSellingRate != null ? Number(approvedSellingRate) : undefined,
+      approvedSellingRate: approvedSellingRatePaise != null ? fromPaise(approvedSellingRatePaise) : undefined,
+      approvedSellingRatePaise,
       sellingDiscountPercent: sellingDiscountPercent != null ? Number(sellingDiscountPercent) : 0,
       isActive: true,
     });
@@ -247,38 +296,58 @@ router.post('/', requireAnyAdmin, requirePermission('products:create'), async (r
     });
 
     res.status(201).json(serializeProduct(product, req.user?.role));
-  } catch (e: any) {
-    console.error('[products POST]', e);
-    if (e.code === 11000) return res.status(409).json({ error: 'Product code already in use' });
-    res.status(500).json({ error: 'Server error' });
+  } catch (err) {
+    sendErpError(res, err, '[products POST]');
   }
 });
 
-// ── PUT /:id — update product (validated allowlist, no mass assignment) ───────
+// ── PUT /:id — update product (validated allowlist + integer paise sync) ───────
 router.put('/:id', requireAnyAdmin, requirePermission('products:edit'), async (req: any, res) => {
   try {
     const before = await Product.findById(req.params.id);
     if (!before) return res.status(404).json({ error: 'Product not found' });
 
     const allowedCatalogFields = [
-      'company', 'brand', 'name', 'code', 'category', 'productType', 'hsnCode',
-      'packSize', 'unit', 'baseStockUnit', 'batchTracking', 'expiryTracking',
-      'mrp', 'gstRate', 'gstInclusive', 'image', 'usageInstructions',
-      'approvedSellingRate', 'sellingDiscountPercent', 'isActive',
-    ] as const;
-
-    const allowedFinancialFields = [
-      'purchaseRate', 'rateTaxBasis', 'totalPurchaseCost', 'landedCostPerUnit',
-      'discountAmount', 'discountPercentage', 'gstAmount',
+      'company', 'companyId', 'brand', 'name', 'code', 'category', 'productType', 'hsnCode',
+      'packSize', 'unit', 'baseStockUnit', 'batchTracking', 'expiryTracking', 'minStockAlert',
+      'gstRate', 'gstInclusive', 'image', 'usageInstructions',
+      'sellingDiscountPercent', 'isActive',
     ] as const;
 
     const updates: Record<string, any> = {};
     for (const field of allowedCatalogFields) {
       if (req.body[field] !== undefined) updates[field] = req.body[field];
     }
+
+    if (req.body.mrp !== undefined) {
+      const p = toPaiseOptional(req.body.mrp);
+      updates.mrpPaise = p;
+      updates.mrp = p != null ? fromPaise(p) : undefined;
+    }
+    if (req.body.approvedSellingRate !== undefined) {
+      const p = toPaiseOptional(req.body.approvedSellingRate);
+      updates.approvedSellingRatePaise = p;
+      updates.approvedSellingRate = p != null ? fromPaise(p) : undefined;
+    }
+
     if (isFinancialAuthorized(req.user?.role)) {
-      for (const field of allowedFinancialFields) {
-        if (req.body[field] !== undefined) updates[field] = req.body[field];
+      if (req.body.rateTaxBasis !== undefined) updates.rateTaxBasis = req.body.rateTaxBasis;
+      if (req.body.discountPercentage !== undefined) updates.discountPercentage = req.body.discountPercentage;
+
+      const paiseSyncMap = [
+        ['purchaseRate', 'purchaseRatePaise'],
+        ['totalPurchaseCost', 'totalPurchaseCostPaise'],
+        ['landedCostPerUnit', 'landedCostPerUnitPaise'],
+        ['discountAmount', 'discountAmountPaise'],
+        ['gstAmount', 'gstAmountPaise'],
+      ] as const;
+
+      for (const [rupeeField, paiseField] of paiseSyncMap) {
+        if (req.body[rupeeField] !== undefined) {
+          const p = toPaiseOptional(req.body[rupeeField]);
+          updates[paiseField] = p;
+          updates[rupeeField] = p != null ? fromPaise(p) : undefined;
+        }
       }
     }
 
@@ -299,9 +368,8 @@ router.put('/:id', requireAnyAdmin, requirePermission('products:edit'), async (r
     });
 
     res.json(serializeProduct(product, req.user?.role));
-  } catch (e: any) {
-    if (e.code === 11000) return res.status(409).json({ error: 'Product code already in use' });
-    res.status(500).json({ error: 'Server error' });
+  } catch (err) {
+    sendErpError(res, err, '[products PUT]');
   }
 });
 
@@ -312,21 +380,55 @@ router.put('/:id/selling-price', requireAnyAdmin, requirePermission('products:pr
     if (approvedSellingRate == null) {
       return res.status(400).json({ error: 'approvedSellingRate is required' });
     }
-    if (Number(approvedSellingRate) <= 0) {
+    const sellingPaise = toPaise(approvedSellingRate);
+    if (sellingPaise <= 0) {
       return res.status(400).json({ error: 'approvedSellingRate must be positive' });
     }
 
-    const updates: any = { approvedSellingRate: Number(approvedSellingRate) };
-    if (sellingDiscountPercent != null) updates.sellingDiscountPercent = Number(sellingDiscountPercent);
-    if (mrp != null) updates.mrp = Number(mrp);
+    const existing: any = await Product.findById(req.params.id);
+    if (!existing) return res.status(404).json({ error: 'Product not found' });
 
+    const effectiveMrpPaise =
+      mrp != null
+        ? toPaise(mrp)
+        : (existing.mrpPaise ?? toPaiseOptional(existing.mrp) ?? 0);
+
+    if (!effectiveMrpPaise || effectiveMrpPaise <= 0) {
+      return res.status(400).json({ error: 'A positive MRP is required before approving selling price' });
+    }
+    if (sellingPaise > effectiveMrpPaise) {
+      return res.status(400).json({
+        error: 'approvedSellingRate cannot exceed MRP',
+        code: 'SELLING_RATE_EXCEEDS_MRP',
+      });
+    }
+
+    const updates: any = {
+      approvedSellingRate: fromPaise(sellingPaise),
+      approvedSellingRatePaise: sellingPaise,
+    };
+    if (sellingDiscountPercent != null) updates.sellingDiscountPercent = Number(sellingDiscountPercent);
+    if (mrp != null) {
+      updates.mrp = fromPaise(effectiveMrpPaise);
+      updates.mrpPaise = effectiveMrpPaise;
+    }
+
+    const before = existing.toObject();
     const product = await Product.findByIdAndUpdate(req.params.id, { $set: updates }, { new: true });
-    if (!product) return res.status(404).json({ error: 'Product not found' });
+
+    await logAudit({
+      tenantId: req.user.tenantId || 'shop',
+      action: 'PRODUCT_PRICE_UPDATE',
+      userId: req.user.id,
+      collection: 'products',
+      documentId: product!._id,
+      before,
+      after: product!.toObject(),
+    });
 
     res.json(serializeProduct(product, req.user?.role));
-  } catch (e: any) {
-    console.error('[products selling-price]', e);
-    res.status(500).json({ error: 'Server error' });
+  } catch (err) {
+    sendErpError(res, err, '[products selling-price]');
   }
 });
 

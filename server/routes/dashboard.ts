@@ -1,10 +1,6 @@
 /**
  * Shop Dashboard Route
  * Mounted at /api/shop/dashboard and /api/dashboard
- *
- * GET /api/shop/dashboard               — owner/admin full KPIs
- * GET /api/shop/dashboard/summary       — owner/admin alias
- * GET /api/shop/dashboard/staff-summary — safe shop-floor KPIs (no confidential costs/profit)
  */
 import express from 'express';
 import { Invoice, Payment, Receipt, Product, Batch } from '../db.js';
@@ -17,7 +13,8 @@ import {
   requireAnyAdmin,
   requireErpAccess,
 } from '../middleware/auth.js';
-import { isFinancialAuthorized, serializePurchaseOrders } from '../utils/serializer.js';
+import { isFinancialAuthorized, serializeInvoices, serializePurchaseOrders } from '../utils/serializer.js';
+import { fromPaise, toPaise } from '../utils/money.js';
 
 const router = express.Router();
 router.use(authenticate);
@@ -48,21 +45,21 @@ const getDashboardSummary = async (req: any, res: any) => {
     ] = await Promise.all([
       Invoice.find({ createdAt: { $gte: todayStart, $lte: todayEnd }, status: { $ne: 'cancelled' } }),
       Payment.find({ createdAt: { $gte: todayStart, $lte: todayEnd } }),
-      Invoice.find({ status: { $ne: 'cancelled' } }).select('totalAmount'),
-      Payment.find().select('amount'),
+      Invoice.find({ status: { $ne: 'cancelled' } }).select('totalAmount totalAmountPaise'),
+      Payment.find().select('amount amountPaise'),
       Receipt.countDocuments({ purchaseCostPending: true }),
       ShopErpOrder.countDocuments({ status: { $in: ['Pending', 'Confirmed', 'Partially Delivered'] } }),
       PurchaseOrder.countDocuments({ status: { $in: ['sent', 'partially_received'] } }),
       Product.find({ isActive: true, stockQuantity: { $lt: 10 } })
-        .select('name code category unit stockQuantity')
+        .select('name code category unit baseStockUnit stockQuantity')
         .limit(10),
-      Batch.find({ expiryDate: { $lte: thirtyDaysAhead, $gte: new Date() }, quantity: { $gt: 0 } })
-        .populate('productId', 'name code unit')
-        .select('-purchaseRate -unitCost -landedCost -gst -supplierId')
+      Batch.find({ expiryDate: { $lte: thirtyDaysAhead, $gte: new Date() }, availableQuantity: { $gt: 0 }, status: 'active' })
+        .populate('productId', 'name code unit baseStockUnit')
+        .select('-purchaseRate -purchaseRatePaise -unitCost -unitCostPaise -landedCost -landedCostPaise -gst -gstPaise -supplierId')
         .sort({ expiryDate: 1 })
         .limit(10),
       Invoice.find()
-        .populate('items.productId', 'name unit')
+        .populate('items.productId', 'name unit baseStockUnit')
         .sort({ createdAt: -1 })
         .limit(5),
       PurchaseOrder.find()
@@ -73,32 +70,47 @@ const getDashboardSummary = async (req: any, res: any) => {
       WhatsAppMessage.countDocuments({ status: 'failed' }),
     ]);
 
-    const todaySales = todayInvoices.reduce((s, i) => s + (i.totalAmount || 0), 0);
-    const todayCash = todayPayments.filter(p => p.method === 'Cash').reduce((s, p) => s + (p.amount || 0), 0);
-    const todayUPI = todayPayments.filter(p => p.method === 'UPI').reduce((s, p) => s + (p.amount || 0), 0);
-    const todayTotalCollected = todayPayments.reduce((s, p) => s + (p.amount || 0), 0);
-    const todayCreditSales = Math.max(0, todaySales - (todayCash + todayUPI));
+    const todaySalesPaise = todayInvoices.reduce((s, i: any) => s + (i.totalAmountPaise ?? toPaise(i.totalAmount || 0)), 0);
+    let todayCashPaise = 0;
+    let todayUpiPaise = 0;
+    let todayCollectedPaise = 0;
 
-    const totalBilled = allInvoices.reduce((s, i) => s + (i.totalAmount || 0), 0);
-    const totalPaid = allPayments.reduce((s, p) => s + (p.amount || 0), 0);
-    const outstandingFarmerBalance = Math.max(0, Math.round((totalBilled - totalPaid) * 100) / 100);
+    for (const p of todayPayments as any[]) {
+      const pPaise = p.amountPaise ?? toPaise(p.amount || 0);
+      todayCollectedPaise += pPaise;
+      if (Array.isArray(p.allocations) && p.allocations.length > 0) {
+        for (const a of p.allocations) {
+          const ap = a.amountPaise ?? toPaise(a.amount || 0);
+          if (a.method === 'Cash') todayCashPaise += ap;
+          else if (a.method === 'UPI') todayUpiPaise += ap;
+        }
+      } else {
+        if (p.method === 'Cash') todayCashPaise += pPaise;
+        else if (p.method === 'UPI') todayUpiPaise += pPaise;
+      }
+    }
 
-    const totalTodayExpenses = todayExpenses.reduce((s, e) => s + (e.amount || 0), 0);
+    const todayCreditSalesPaise = Math.max(0, todaySalesPaise - (todayCashPaise + todayUpiPaise));
+    const totalBilledPaise = allInvoices.reduce((s, i: any) => s + (i.totalAmountPaise ?? toPaise(i.totalAmount || 0)), 0);
+    const totalPaidPaise = allPayments.reduce((s, p: any) => s + (p.amountPaise ?? toPaise(p.amount || 0)), 0);
+    const outstandingFarmerBalancePaise = Math.max(0, totalBilledPaise - totalPaidPaise);
+    const todayExpensesPaise = todayExpenses.reduce((s, e: any) => s + (e.amountPaise ?? toPaise(e.amount || 0)), 0);
 
     const isFinancial = isFinancialAuthorized(req.user?.role);
 
     res.json({
       today: {
-        sales: todaySales,
-        cash: todayCash,
-        upi: todayUPI,
-        credit: todayCreditSales,
-        collected: todayTotalCollected,
+        sales: fromPaise(todaySalesPaise),
+        cash: fromPaise(todayCashPaise),
+        upi: fromPaise(todayUpiPaise),
+        credit: fromPaise(todayCreditSalesPaise),
+        collected: fromPaise(todayCollectedPaise),
         billCount: todayInvoices.length,
-        ...(isFinancial ? { expenses: totalTodayExpenses } : {}),
+        ...(isFinancial ? { expenses: fromPaise(todayExpensesPaise) } : {}),
       },
       kpis: {
-        outstandingFarmerBalance,
+        outstandingFarmerBalance: fromPaise(outstandingFarmerBalancePaise),
+        outstandingFarmerBalancePaise,
         pendingCostingCount,
         pendingOrdersCount,
         pendingGoodsInwardCount: pendingPOsCount,
@@ -106,20 +118,18 @@ const getDashboardSummary = async (req: any, res: any) => {
       },
       lowStock: lowStockProducts,
       expiringBatches,
-      recentBills,
+      recentBills: serializeInvoices(recentBills, req.user?.role),
       recentPOs: serializePurchaseOrders(recentPOs, req.user?.role),
     });
-  } catch (e: any) {
-    console.error('[shop dashboard GET]', e);
-    res.status(500).json({ error: 'Server error: ' + e.message });
+  } catch (err: any) {
+    console.error('[shop dashboard GET]', err);
+    res.status(500).json({ error: 'Server error: ' + err.message });
   }
 };
 
-// GET / & GET /summary — admin overview (confidential financial figures redacted unless financial role)
 router.get('/', requireAnyAdmin, getDashboardSummary);
 router.get('/summary', requireAnyAdmin, getDashboardSummary);
 
-// GET /staff-summary — safe operational summary for shop staff (no costs, margins, or expenses)
 router.get('/staff-summary', requireErpAccess, async (_req: any, res: any) => {
   try {
     const todayStart = new Date();
@@ -128,21 +138,28 @@ router.get('/staff-summary', requireErpAccess, async (_req: any, res: any) => {
     todayEnd.setHours(23, 59, 59, 999);
 
     const [todayInvoices, lowStockCount, pendingOrdersCount] = await Promise.all([
-      Invoice.find({ createdAt: { $gte: todayStart, $lte: todayEnd }, status: { $ne: 'cancelled' } }).select('totalAmount status'),
+      Invoice.find({ createdAt: { $gte: todayStart, $lte: todayEnd }, status: { $ne: 'cancelled' } })
+        .select('totalAmount totalAmountPaise status'),
       Product.countDocuments({ isActive: true, stockQuantity: { $lt: 10 } }),
       ShopErpOrder.countDocuments({ status: { $in: ['Pending', 'Confirmed', 'Partially Delivered'] } }),
     ]);
 
+    const todaySalesPaise = todayInvoices.reduce(
+      (s, i: any) => s + (i.totalAmountPaise ?? toPaise(i.totalAmount || 0)),
+      0
+    );
+
     res.json({
       today: {
         billCount: todayInvoices.length,
-        sales: todayInvoices.reduce((s, i) => s + (i.totalAmount || 0), 0),
+        sales: fromPaise(todaySalesPaise),
+        salesPaise: todaySalesPaise,
       },
       lowStockCount,
       pendingOrdersCount,
     });
-  } catch (e: any) {
-    console.error('[shop dashboard staff-summary GET]', e);
+  } catch (err) {
+    console.error('[shop dashboard staff-summary GET]', err);
     res.status(500).json({ error: 'Server error' });
   }
 });

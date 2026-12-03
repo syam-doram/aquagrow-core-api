@@ -1,34 +1,48 @@
-// goodsReceipt.ts — ERP goods receipt note
-// receiptNumber format: GR-YYYYMMDD-XXX
+// goodsReceipt.ts — ERP goods receipt note (updates batch + stock atomically via service)
+// receiptNumber format: GR-YYYYMMDD-XXXX
 import mongoose from 'mongoose';
 
 const GoodsReceiptItemSchema = new mongoose.Schema(
   {
-    purchaseItemId: { type: mongoose.Schema.Types.ObjectId },
-    productId:      { type: mongoose.Schema.Types.ObjectId, ref: 'Product', required: true },
-    productName:    { type: String },
-    acceptedQty:    { type: Number, required: true },
-    damagedQty:     { type: Number, default: 0 },
-    missingQty:     { type: Number, default: 0 },
-    pendingQty:     { type: Number, default: 0 },
-    batchNumber:    { type: String },
-    expiryDate:     { type: Date },
-    inwardDate:     { type: Date, default: Date.now },
+    purchaseItemId:    { type: mongoose.Schema.Types.ObjectId },
+    productId:         { type: mongoose.Schema.Types.ObjectId, ref: 'Product', required: true },
+    productName:       { type: String },
+    batchId:           { type: mongoose.Schema.Types.ObjectId, ref: 'Batch' },
+    acceptedQty:       { type: Number, required: true, min: 0 },
+    acceptedBaseQty:   { type: Number, min: 0 },
+    damagedQty:        { type: Number, default: 0, min: 0 },
+    missingQty:        { type: Number, default: 0, min: 0 },
+    pendingQty:        { type: Number, default: 0, min: 0 },
+    unit:              { type: String },
+    batchNumber:       { type: String },
+    expiryDate:        { type: Date },
+    purchaseRatePaise: { type: Number, min: 0 },
+    unitCostPaise:     { type: Number, min: 0 },
+    landedCostPaise:   { type: Number, min: 0 },
+    inwardDate:        { type: Date, default: Date.now },
   },
   { _id: true }
 );
 
 const GoodsReceiptSchema = new mongoose.Schema(
   {
-    purchaseOrderId: { type: mongoose.Schema.Types.ObjectId, ref: 'PurchaseOrder', required: true },
-    receiptNumber:   { type: String, unique: true, required: true },
-    receiptDate:     { type: Date, default: Date.now },
-    receivedBy:      { type: String, required: true },
-    items:           [GoodsReceiptItemSchema],
-    notes:           { type: String },
+    tenantId:              { type: String, default: 'shop', index: true },
+    purchaseOrderId:       { type: mongoose.Schema.Types.ObjectId, ref: 'PurchaseOrder', required: true, index: true },
+    supplierId:            { type: mongoose.Schema.Types.ObjectId, ref: 'Supplier', index: true },
+    supplierInvoiceNumber: { type: String },
+    receiptNumber:         { type: String, unique: true, required: true },
+    receiptDate:           { type: Date, default: Date.now },
+    receivedBy:            { type: String, required: true },
+    items:                 [GoodsReceiptItemSchema],
+    totalAcceptedQty:      { type: Number, default: 0, min: 0 },
+    totalExpectedCostPaise:{ type: Number, default: 0, min: 0 },
+    notes:                 { type: String },
+    idempotencyKey:        { type: String, sparse: true, unique: true },
   },
   { timestamps: true, collection: 'goodsreceipts' }
 );
+
+GoodsReceiptSchema.index({ purchaseOrderId: 1, receiptDate: -1 });
 
 export const GoodsReceipt =
   mongoose.models['GoodsReceipt'] ?? mongoose.model('GoodsReceipt', GoodsReceiptSchema);

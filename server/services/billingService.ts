@@ -1,0 +1,1045 @@
+import crypto from 'node:crypto';
+import mongoose from 'mongoose';
+import { Invoice, Payment, LedgerEntry, Product } from '../db.js';
+import { ShopFarmer } from '../models/shopFarmer.js';
+import { ShopCulture } from '../models/culture.js';
+import { SaleReturn } from '../models/saleReturn.js';
+import {
+  computeLinePricingPaise,
+  fromPaise,
+  multiplyRatePaiseByQty,
+  toPaise,
+  toPaiseOptional,
+} from '../utils/money.js';
+import { evaluateProductBillingReadiness } from '../utils/productReadiness.js';
+import { withTransaction } from '../utils/transaction.js';
+import { logAudit } from '../utils/auditLog.js';
+import { deductStockFEFO, restoreStockToBatches } from './inventoryService.js';
+import {
+  getFarmerOutstandingPaise,
+  requireShopFarmer,
+  validateFarmerCreditEligibility,
+} from './farmerCreditService.js';
+import { nextSequenceNumber } from './sequenceService.js';
+import { ErpError } from './erpErrors.js';
+
+export interface PaymentAllocationSlice {
+  method: 'Cash' | 'UPI' | 'Bank';
+  amountPaise: number;
+  amount: number;
+  transactionId?: string;
+  notes?: string;
+}
+
+export interface NormalizedPaymentResult {
+  paidAmountPaise: number;
+  creditAmountPaise: number;
+  paymentMode: 'Cash' | 'UPI' | 'Bank' | 'Credit' | 'Mixed';
+  allocations: PaymentAllocationSlice[];
+}
+
+/**
+ * Normalizes Cash, UPI, Bank, Credit, and Mixed split payment payloads using integer paise.
+ */
+export function normalizeSalePaymentInput(paymentInput: any, totalAmountPaise: number): NormalizedPaymentResult {
+  if (!paymentInput || totalAmountPaise === 0) {
+    return {
+      paidAmountPaise: 0,
+      creditAmountPaise: totalAmountPaise,
+      paymentMode: 'Credit',
+      allocations: [],
+    };
+  }
+
+  const allocations: PaymentAllocationSlice[] = [];
+  if (Array.isArray(paymentInput.allocations) && paymentInput.allocations.length > 0) {
+    for (const rawSlice of paymentInput.allocations) {
+      const mode = rawSlice?.method;
+      if (!['Cash', 'UPI', 'Bank'].includes(mode)) {
+        throw new ErpError(400, 'INVALID_PAYMENT_METHOD', `Split allocation method must be Cash, UPI, or Bank (got ${mode})`);
+      }
+      const amtPaise =
+        rawSlice.amountPaise != null
+          ? Math.round(Number(rawSlice.amountPaise))
+          : toPaise(rawSlice.amount ?? 0);
+      if (!Number.isSafeInteger(amtPaise) || amtPaise <= 0) {
+        throw new ErpError(400, 'INVALID_PAYMENT_AMOUNT', 'Each payment allocation amount must be positive.');
+      }
+      allocations.push({
+        method: mode,
+        amountPaise: amtPaise,
+        amount: fromPaise(amtPaise),
+        transactionId: rawSlice.transactionId ? String(rawSlice.transactionId).trim() : undefined,
+        notes: rawSlice.notes ? String(rawSlice.notes).trim() : undefined,
+      });
+    }
+  } else {
+    const cashPaise = paymentInput.cashAmountPaise != null
+      ? Math.round(Number(paymentInput.cashAmountPaise))
+      : toPaiseOptional(paymentInput.cashAmount) ?? 0;
+    const upiPaise = paymentInput.upiAmountPaise != null
+      ? Math.round(Number(paymentInput.upiAmountPaise))
+      : toPaiseOptional(paymentInput.upiAmount) ?? 0;
+    const bankPaise = paymentInput.bankAmountPaise != null
+      ? Math.round(Number(paymentInput.bankAmountPaise))
+      : toPaiseOptional(paymentInput.bankAmount) ?? 0;
+
+    if (cashPaise > 0) allocations.push({ method: 'Cash', amountPaise: cashPaise, amount: fromPaise(cashPaise) });
+    if (upiPaise > 0) allocations.push({ method: 'UPI', amountPaise: upiPaise, amount: fromPaise(upiPaise) });
+    if (bankPaise > 0) allocations.push({ method: 'Bank', amountPaise: bankPaise, amount: fromPaise(bankPaise) });
+
+    if (allocations.length === 0) {
+      const method = paymentInput.method || 'Cash';
+      const paidPaise =
+        method === 'Credit'
+          ? 0
+          : paymentInput.amountPaise != null
+            ? Math.round(Number(paymentInput.amountPaise))
+            : toPaise(paymentInput.amount ?? 0);
+      if (paidPaise < 0) {
+        throw new ErpError(400, 'INVALID_PAYMENT_AMOUNT', 'Payment amount cannot be negative.');
+      }
+      if (paidPaise > 0) {
+        const effectiveMode = ['Cash', 'UPI', 'Bank'].includes(method) ? method : 'Cash';
+        allocations.push({
+          method: effectiveMode,
+          amountPaise: paidPaise,
+          amount: fromPaise(paidPaise),
+          transactionId: paymentInput.details?.transactionId ? String(paymentInput.details.transactionId) : undefined,
+        });
+      }
+    }
+  }
+
+  const paidAmountPaise = allocations.reduce((sum, s) => sum + s.amountPaise, 0);
+  if (paidAmountPaise > totalAmountPaise) {
+    throw new ErpError(
+      400,
+      'OVERPAYMENT_NOT_ALLOWED',
+      `Paid amount (₹${fromPaise(paidAmountPaise)}) cannot exceed invoice total (₹${fromPaise(totalAmountPaise)}).`
+    );
+  }
+
+  const creditAmountPaise = totalAmountPaise - paidAmountPaise;
+  const distinctModes = [...new Set(allocations.map((s) => s.method))];
+  let paymentMode: NormalizedPaymentResult['paymentMode'];
+  if (paidAmountPaise === 0) {
+    paymentMode = 'Credit';
+  } else if (distinctModes.length > 1 || (creditAmountPaise > 0 && paidAmountPaise > 0)) {
+    paymentMode = 'Mixed';
+  } else {
+    paymentMode = distinctModes[0];
+  }
+
+  return { paidAmountPaise, creditAmountPaise, paymentMode, allocations };
+}
+
+function hashSalePayload(input: { farmerId: string; cultureId?: string; items: any[]; payment?: any }): string {
+  const canonical = JSON.stringify({
+    farmerId: String(input.farmerId),
+    cultureId: input.cultureId ? String(input.cultureId) : null,
+    items: (input.items || []).map((it) => ({
+      productId: String(it.productId),
+      quantity: Number(it.quantity),
+      discountPercent: Number(it.discountPercent || 0),
+    })),
+    paymentAmount: input.payment?.amountPaise ?? input.payment?.amount ?? 0,
+  });
+  return crypto.createHash('sha256').update(canonical).digest('hex');
+}
+
+export interface CreateSaleInvoiceParams {
+  tenantId?: string;
+  farmerId: string;
+  cultureId?: string;
+  pondId?: string;
+  items: Array<{
+    productId: string;
+    batchId?: string;
+    quantity: number;
+    unit?: string;
+    discountPercent?: number;
+  }>;
+  payment?: any;
+  idempotencyKey?: string;
+  canOverrideDiscount?: boolean;
+  createdBy: string;
+}
+
+export async function createSaleInvoice(params: CreateSaleInvoiceParams) {
+  const {
+    tenantId = 'shop',
+    farmerId,
+    cultureId,
+    pondId,
+    items,
+    payment,
+    idempotencyKey,
+    canOverrideDiscount = false,
+    createdBy,
+  } = params;
+
+  if (!farmerId || !Array.isArray(items) || items.length === 0) {
+    throw new ErpError(400, 'INVALID_INVOICE_PAYLOAD', 'farmerId and non-empty items array are required.');
+  }
+
+  const cleanIdempotencyKey = idempotencyKey ? String(idempotencyKey).trim() : undefined;
+  const payloadHash = hashSalePayload({ farmerId, cultureId, items, payment });
+
+  return withTransaction(async (session) => {
+    if (cleanIdempotencyKey) {
+      const existing: any = await Invoice.findOne({ idempotencyKey: cleanIdempotencyKey }).session(session);
+      if (existing) {
+        if (existing.payloadHash && existing.payloadHash !== payloadHash) {
+          throw new ErpError(
+            409,
+            'IDEMPOTENCY_CONFLICT',
+            'Idempotency key already used with a different invoice payload.'
+          );
+        }
+        const populatedExisting = await Invoice.findById(existing._id)
+          .populate('items.productId', 'name code unit baseStockUnit')
+          .session(session);
+        const existingPayments = await Payment.find({ invoiceId: existing._id }).session(session);
+        return { invoice: populatedExisting || existing, payments: existingPayments, _idempotent: true };
+      }
+    }
+
+    // 1. Validate ShopFarmer strictly (never mobile User)
+    await requireShopFarmer(farmerId, session);
+
+    // 2. Validate optional ShopCulture cycle
+    let linkedCulture: any = null;
+    if (cultureId) {
+      if (!mongoose.Types.ObjectId.isValid(cultureId)) {
+        throw new ErpError(400, 'INVALID_CULTURE_ID', 'Invalid cultureId.');
+      }
+      linkedCulture = await ShopCulture.findById(cultureId).session(session);
+      if (!linkedCulture) {
+        throw new ErpError(404, 'CULTURE_NOT_FOUND', 'Shop culture cycle not found.');
+      }
+      if (String(linkedCulture.farmerId) !== String(farmerId)) {
+        throw new ErpError(400, 'CULTURE_FARMER_MISMATCH', 'Culture cycle does not belong to selected farmer.');
+      }
+      if (linkedCulture.status === 'closed') {
+        throw new ErpError(409, 'CULTURE_CLOSED', `Culture cycle ${linkedCulture.cultureId} is closed.`);
+      }
+    }
+
+    const invoiceId = new mongoose.Types.ObjectId();
+    const invoiceNumber = await nextSequenceNumber('INV', { tenantId, dateScope: 'day', session });
+
+    const resolvedItems: any[] = [];
+    let subtotalPaise = 0;
+    let discountTotalPaise = 0;
+    let gstTotalPaise = 0;
+    let totalAmountPaise = 0;
+    let costOfGoodsPaise = 0;
+
+    for (const clientItem of items) {
+      const qty = Number(clientItem.quantity);
+      if (!clientItem.productId || !Number.isFinite(qty) || qty <= 0) {
+        throw new ErpError(400, 'INVALID_LINE_ITEM', 'Each item needs a valid productId and positive quantity.');
+      }
+
+      const preCheckProd: any = await Product.findById(clientItem.productId).session(session);
+      if (!preCheckProd || !preCheckProd.isActive) {
+        throw new ErpError(404, 'PRODUCT_NOT_FOUND', `Product not found or inactive: ${clientItem.productId}`);
+      }
+      const preReadiness = evaluateProductBillingReadiness(preCheckProd);
+      if (!preReadiness.billingEligible) {
+        throw new ErpError(
+          422,
+          preReadiness.primaryErrorCode || 'INVALID_PRODUCT_PRICING',
+          preReadiness.primaryErrorMessage || `Product "${preCheckProd.name}" has incomplete or invalid pricing.`,
+          {
+            productId: String(preCheckProd._id),
+            code: preCheckProd.code,
+            billingErrors: preReadiness.billingErrors,
+            adminReviewFlags: preReadiness.adminReviewFlags,
+          }
+        );
+      }
+
+      const deduction = await deductStockFEFO({
+        tenantId,
+        productId: clientItem.productId,
+        requestedQuantity: qty,
+        requestedUnit: clientItem.unit,
+        preferredBatchId: clientItem.batchId,
+        referenceType: 'Invoice',
+        referenceId: invoiceId,
+        reason: 'sale_invoice',
+        createdBy,
+        notes: `Invoice ${invoiceNumber}`,
+        session,
+      });
+
+      const prod: any = deduction.product;
+      const readiness = evaluateProductBillingReadiness(prod);
+      if (!readiness.billingEligible || !readiness.approvedSellingRatePaise) {
+        throw new ErpError(
+          422,
+          readiness.primaryErrorCode || 'SELLING_RATE_NOT_APPROVED',
+          readiness.primaryErrorMessage || `Product "${prod.name}" has no approved selling rate. Owner approval required.`
+        );
+      }
+      const approvedRatePaise = readiness.approvedSellingRatePaise;
+
+      const requestedDiscount = Math.max(0, Number(clientItem.discountPercent) || 0);
+      const maxDiscount = Number(prod.sellingDiscountPercent || 0);
+      const effectiveDiscount = canOverrideDiscount
+        ? Math.min(100, requestedDiscount)
+        : Math.min(requestedDiscount, maxDiscount);
+
+      const linePricing = computeLinePricingPaise({
+        ratePaise: approvedRatePaise,
+        quantity: qty,
+        discountPercent: effectiveDiscount,
+        gstPercent: prod.gstRate ?? 0,
+        gstInclusive: prod.gstInclusive !== false,
+      });
+
+      subtotalPaise += linePricing.taxablePaise;
+      discountTotalPaise += linePricing.discountPaise;
+      gstTotalPaise += linePricing.gstPaise;
+      totalAmountPaise += linePricing.totalPaise;
+      costOfGoodsPaise += deduction.costSnapshotPaise;
+
+      const primaryAlloc = deduction.allocations[0];
+      resolvedItems.push({
+        productId: prod._id,
+        productName: prod.name,
+        productCode: prod.code,
+        unit: clientItem.unit || prod.baseStockUnit,
+        batchId: primaryAlloc?.batchId || clientItem.batchId,
+        batchNumber: primaryAlloc?.batchNumber,
+        batchAllocations: deduction.allocations,
+        quantity: qty,
+        baseQuantity: deduction.baseQuantity,
+        unitPrice: fromPaise(linePricing.unitPricePaise),
+        unitPricePaise: linePricing.unitPricePaise,
+        grossAmountPaise: linePricing.grossPaise,
+        discountPercent: effectiveDiscount,
+        discountAmountPaise: linePricing.discountPaise,
+        taxableAmountPaise: linePricing.taxablePaise,
+        gstPercent: prod.gstRate ?? 0,
+        gstAmountPaise: linePricing.gstPaise,
+        total: fromPaise(linePricing.totalPaise),
+        totalPaise: linePricing.totalPaise,
+        costSnapshotPaise: deduction.costSnapshotPaise,
+      });
+    }
+
+    const { paidAmountPaise, creditAmountPaise, paymentMode, allocations } = normalizeSalePaymentInput(
+      payment,
+      totalAmountPaise
+    );
+
+    const { farmer } = await validateFarmerCreditEligibility({
+      farmerId,
+      tenantId,
+      additionalCreditPaise: creditAmountPaise,
+      session,
+    });
+
+    const invoiceStatus =
+      creditAmountPaise === 0
+        ? 'paid'
+        : paidAmountPaise > 0
+          ? 'finalized'
+          : 'draft';
+
+    const paymentStatus =
+      paidAmountPaise === 0
+        ? 'unpaid'
+        : creditAmountPaise === 0
+          ? 'paid'
+          : 'partial';
+
+    const grossProfitPaise = totalAmountPaise - costOfGoodsPaise;
+
+    const [invoice] = await Invoice.create(
+      [
+        {
+          _id: invoiceId,
+          tenantId,
+          invoiceNumber,
+          customerType: 'shop_farmer',
+          farmerId: String(farmer._id),
+          cultureId: linkedCulture?._id,
+          pondId: pondId || linkedCulture?.pondId,
+          items: resolvedItems,
+          subtotalPaise,
+          discountTotalPaise,
+          gstTotalPaise,
+          totalAmount: fromPaise(totalAmountPaise),
+          totalAmountPaise,
+          paidAmount: fromPaise(paidAmountPaise),
+          paidAmountPaise,
+          creditAmount: fromPaise(creditAmountPaise),
+          creditAmountPaise,
+          costOfGoodsPaise,
+          grossProfitPaise,
+          paymentMode,
+          paymentStatus,
+          status: invoiceStatus,
+          payloadHash,
+          ...(cleanIdempotencyKey ? { idempotencyKey: cleanIdempotencyKey } : {}),
+          createdBy,
+        },
+      ],
+      { session }
+    );
+
+    let runningBalancePaise = getFarmerOutstandingPaise(farmer) + totalAmountPaise;
+    await LedgerEntry.create(
+      [
+        {
+          tenantId,
+          farmerId: String(farmer._id),
+          cultureId: linkedCulture?._id,
+          entryDate: new Date(),
+          type: 'Sale',
+          direction: 'DEBIT',
+          amount: fromPaise(totalAmountPaise),
+          amountPaise: totalAmountPaise,
+          balanceAfter: fromPaise(runningBalancePaise),
+          balanceAfterPaise: runningBalancePaise,
+          referenceType: 'Invoice',
+          referenceId: invoice._id,
+          relatedId: invoice._id,
+          notes: `Sale Invoice ${invoiceNumber}`,
+          createdBy,
+        },
+      ],
+      { session }
+    );
+
+    const createdPayments: any[] = [];
+    if (paidAmountPaise > 0) {
+      const paymentNumber = await nextSequenceNumber('PAY', { tenantId, dateScope: 'day', session });
+      const [pmt] = await Payment.create(
+        [
+          {
+            tenantId,
+            paymentNumber,
+            invoiceId: invoice._id,
+            farmerId: String(farmer._id),
+            cultureId: linkedCulture?._id,
+            paymentType: allocations.length > 1 ? 'mixed_split' : 'invoice_payment',
+            amount: fromPaise(paidAmountPaise),
+            amountPaise: paidAmountPaise,
+            method: allocations.length > 1 ? 'Mixed' : (allocations[0]?.method || 'Cash'),
+            allocations,
+            invoiceAllocations: [
+              {
+                invoiceId: invoice._id,
+                allocatedAmountPaise: paidAmountPaise,
+                allocatedAmount: fromPaise(paidAmountPaise),
+              },
+            ],
+            notes: `Payment on invoice ${invoiceNumber}`,
+            createdBy,
+          },
+        ],
+        { session }
+      );
+      createdPayments.push(pmt);
+
+      runningBalancePaise -= paidAmountPaise;
+      await LedgerEntry.create(
+        [
+          {
+            tenantId,
+            farmerId: String(farmer._id),
+            cultureId: linkedCulture?._id,
+            entryDate: new Date(),
+            type: 'Payment',
+            direction: 'CREDIT',
+            amount: fromPaise(paidAmountPaise),
+            amountPaise: paidAmountPaise,
+            balanceAfter: fromPaise(runningBalancePaise),
+            balanceAfterPaise: runningBalancePaise,
+            referenceType: 'Payment',
+            referenceId: pmt._id,
+            relatedId: invoice._id,
+            notes: `Payment ${paymentNumber} (${pmt.method})`,
+            createdBy,
+          },
+        ],
+        { session }
+      );
+    }
+
+    // Atomically update ShopFarmer outstanding credit balance
+    if (creditAmountPaise > 0) {
+      const nextFarmerCreditPaise = getFarmerOutstandingPaise(farmer) + creditAmountPaise;
+      farmer.totalCreditPaise = nextFarmerCreditPaise;
+      farmer.totalCredit = fromPaise(nextFarmerCreditPaise);
+      await farmer.save({ session });
+    }
+
+    if (linkedCulture) {
+      const nextPurchPaise = (linkedCulture.totalPurchasedPaise ?? toPaise(linkedCulture.totalPurchased ?? 0)) + totalAmountPaise;
+      const nextPaidPaise = (linkedCulture.totalPaidPaise ?? toPaise(linkedCulture.totalPaid ?? 0)) + paidAmountPaise;
+      linkedCulture.totalPurchasedPaise = nextPurchPaise;
+      linkedCulture.totalPurchased = fromPaise(nextPurchPaise);
+      linkedCulture.totalPaidPaise = nextPaidPaise;
+      linkedCulture.totalPaid = fromPaise(nextPaidPaise);
+      await linkedCulture.save({ session });
+    }
+
+    await logAudit({
+      tenantId,
+      action: 'BILL_CREATE',
+      userId: createdBy,
+      collection: 'invoices',
+      documentId: invoice._id,
+      before: null,
+      after: invoice.toObject(),
+      session,
+    });
+
+    const populated = await Invoice.findById(invoice._id)
+      .populate('items.productId', 'name code unit baseStockUnit')
+      .session(session);
+
+    return { invoice: populated || invoice, payments: createdPayments, _idempotent: false };
+  });
+}
+
+export interface RecordPaymentParams {
+  tenantId?: string;
+  farmerId?: string;
+  invoiceId?: string;
+  cultureId?: string;
+  amount?: number | string;
+  amountPaise?: number;
+  method?: string;
+  allocations?: any[];
+  details?: Record<string, string>;
+  notes?: string;
+  idempotencyKey?: string;
+  createdBy: string;
+}
+
+/**
+ * Records either a bill-specific payment or a standalone farmer credit recovery payment
+ * inside an atomic transaction, allocating FIFO across open invoices without orphan random IDs.
+ */
+export async function recordPaymentOrCreditCollection(params: RecordPaymentParams) {
+  const {
+    tenantId = 'shop',
+    invoiceId,
+    cultureId,
+    details,
+    notes,
+    idempotencyKey,
+    createdBy,
+  } = params;
+
+  const cleanKey = idempotencyKey ? String(idempotencyKey).trim() : undefined;
+
+  return withTransaction(async (session) => {
+    if (cleanKey) {
+      const existingPayment: any = await Payment.findOne({ idempotencyKey: cleanKey }).session(session);
+      if (existingPayment) {
+        const existingFarmer: any = existingPayment.farmerId
+          ? await ShopFarmer.findById(existingPayment.farmerId).session(session)
+          : null;
+        const existingInvoice: any = existingPayment.invoiceId
+          ? await Invoice.findById(existingPayment.invoiceId).session(session)
+          : null;
+        return {
+          payment: existingPayment,
+          invoice: existingInvoice,
+          updatedFarmerCredit: existingFarmer?.totalCredit,
+          updatedFarmerCreditPaise: existingFarmer ? getFarmerOutstandingPaise(existingFarmer) : undefined,
+          _idempotent: true,
+        };
+      }
+    }
+
+    let targetInvoice: any = null;
+    if (invoiceId) {
+      if (!mongoose.Types.ObjectId.isValid(invoiceId)) {
+        throw new ErpError(400, 'INVALID_INVOICE_ID', 'Invalid invoiceId.');
+      }
+      targetInvoice = await Invoice.findById(invoiceId).session(session);
+      if (!targetInvoice) {
+        throw new ErpError(404, 'INVOICE_NOT_FOUND', 'Invoice not found.');
+      }
+      if (targetInvoice.status === 'cancelled') {
+        throw new ErpError(400, 'INVOICE_CANCELLED', 'Cannot add payment to a cancelled invoice.');
+      }
+    }
+
+    const effectiveFarmerId = params.farmerId || targetInvoice?.farmerId;
+    if (!effectiveFarmerId) {
+      throw new ErpError(400, 'FARMER_ID_REQUIRED', 'farmerId or valid invoiceId is required.');
+    }
+
+    const farmer = await requireShopFarmer(String(effectiveFarmerId), session);
+
+    const paymentNormalized = normalizeSalePaymentInput(
+      {
+        amount: params.amount,
+        amountPaise: params.amountPaise,
+        method: params.method || 'Cash',
+        allocations: params.allocations,
+        details,
+      },
+      Number.MAX_SAFE_INTEGER // checked per invoice/outstanding below
+    );
+
+    const amtPaise = paymentNormalized.paidAmountPaise;
+    if (amtPaise <= 0) {
+      throw new ErpError(400, 'INVALID_PAYMENT_AMOUNT', 'Positive payment amount is required.');
+    }
+
+    const invoiceAllocations: Array<{ invoiceId: mongoose.Types.ObjectId; allocatedAmountPaise: number; allocatedAmount: number }> = [];
+
+    if (targetInvoice) {
+      const invTotalPaise = targetInvoice.totalAmountPaise ?? toPaise(targetInvoice.totalAmount || 0);
+      const invPaidPaise = targetInvoice.paidAmountPaise ?? toPaise(targetInvoice.paidAmount || 0);
+      const invRemainingPaise = Math.max(0, invTotalPaise - invPaidPaise);
+      if (amtPaise > invRemainingPaise) {
+        throw new ErpError(
+          400,
+          'OVERPAYMENT_NOT_ALLOWED',
+          `Payment ₹${fromPaise(amtPaise)} exceeds invoice balance due ₹${fromPaise(invRemainingPaise)}.`
+        );
+      }
+
+      const nextPaidPaise = invPaidPaise + amtPaise;
+      const nextCreditPaise = Math.max(0, invTotalPaise - nextPaidPaise);
+      targetInvoice.paidAmountPaise = nextPaidPaise;
+      targetInvoice.paidAmount = fromPaise(nextPaidPaise);
+      targetInvoice.creditAmountPaise = nextCreditPaise;
+      targetInvoice.creditAmount = fromPaise(nextCreditPaise);
+      targetInvoice.paymentStatus = nextCreditPaise === 0 ? 'paid' : 'partial';
+      targetInvoice.status = nextCreditPaise === 0 ? 'paid' : 'finalized';
+      await targetInvoice.save({ session });
+
+      invoiceAllocations.push({
+        invoiceId: targetInvoice._id,
+        allocatedAmountPaise: amtPaise,
+        allocatedAmount: fromPaise(amtPaise),
+      });
+    } else {
+      // Standalone farmer credit recovery: FIFO settle open credit invoices
+      const openInvoices: any[] = await Invoice.find({
+        farmerId: String(farmer._id),
+        status: { $ne: 'cancelled' },
+      })
+        .sort({ createdAt: 1 })
+        .session(session);
+
+      let remainingToAllocate = amtPaise;
+      for (const inv of openInvoices) {
+        if (remainingToAllocate <= 0) break;
+        const invTotalPaise = inv.totalAmountPaise ?? toPaise(inv.totalAmount || 0);
+        const invPaidPaise = inv.paidAmountPaise ?? toPaise(inv.paidAmount || 0);
+        const duePaise = Math.max(0, invTotalPaise - invPaidPaise);
+        if (duePaise <= 0) continue;
+
+        const allocPaise = Math.min(duePaise, remainingToAllocate);
+        const nextPaidPaise = invPaidPaise + allocPaise;
+        const nextCreditPaise = Math.max(0, invTotalPaise - nextPaidPaise);
+        inv.paidAmountPaise = nextPaidPaise;
+        inv.paidAmount = fromPaise(nextPaidPaise);
+        inv.creditAmountPaise = nextCreditPaise;
+        inv.creditAmount = fromPaise(nextCreditPaise);
+        inv.paymentStatus = nextCreditPaise === 0 ? 'paid' : 'partial';
+        inv.status = nextCreditPaise === 0 ? 'paid' : 'finalized';
+        await inv.save({ session });
+
+        invoiceAllocations.push({
+          invoiceId: inv._id,
+          allocatedAmountPaise: allocPaise,
+          allocatedAmount: fromPaise(allocPaise),
+        });
+        remainingToAllocate -= allocPaise;
+      }
+    }
+
+    const paymentNumber = await nextSequenceNumber('PAY', { tenantId, dateScope: 'day', session });
+    const [paymentDoc] = await Payment.create(
+      [
+        {
+          tenantId,
+          paymentNumber,
+          invoiceId: targetInvoice?._id ?? invoiceAllocations[0]?.invoiceId ?? undefined,
+          farmerId: String(farmer._id),
+          cultureId: cultureId || targetInvoice?.cultureId,
+          paymentType: targetInvoice ? 'invoice_payment' : 'credit_recovery',
+          amount: fromPaise(amtPaise),
+          amountPaise: amtPaise,
+          method:
+            paymentNormalized.allocations.length > 1
+              ? 'Mixed'
+              : (params.method || paymentNormalized.allocations[0]?.method || 'Cash'),
+          allocations: paymentNormalized.allocations,
+          invoiceAllocations,
+          details: details || (notes ? { notes } : {}),
+          notes: notes || (targetInvoice ? `Payment for ${targetInvoice.invoiceNumber || targetInvoice._id}` : 'Credit collection'),
+          ...(cleanKey ? { idempotencyKey: cleanKey } : {}),
+          createdBy,
+        },
+      ],
+      { session }
+    );
+
+    const prevCreditPaise = getFarmerOutstandingPaise(farmer);
+    const nextCreditPaise = Math.max(0, prevCreditPaise - amtPaise);
+    farmer.totalCreditPaise = nextCreditPaise;
+    farmer.totalCredit = fromPaise(nextCreditPaise);
+    await farmer.save({ session });
+
+    const effectiveCultureId = cultureId || targetInvoice?.cultureId;
+    if (effectiveCultureId) {
+      const culture: any = await ShopCulture.findById(effectiveCultureId).session(session);
+      if (culture) {
+        const nextPaid = (culture.totalPaidPaise ?? toPaise(culture.totalPaid ?? 0)) + amtPaise;
+        culture.totalPaidPaise = nextPaid;
+        culture.totalPaid = fromPaise(nextPaid);
+        await culture.save({ session });
+      }
+    }
+
+    await LedgerEntry.create(
+      [
+        {
+          tenantId,
+          farmerId: String(farmer._id),
+          cultureId: effectiveCultureId,
+          entryDate: new Date(),
+          type: 'Payment',
+          direction: 'CREDIT',
+          amount: fromPaise(amtPaise),
+          amountPaise: amtPaise,
+          balanceAfter: fromPaise(nextCreditPaise),
+          balanceAfterPaise: nextCreditPaise,
+          referenceType: 'Payment',
+          referenceId: paymentDoc._id,
+          relatedId: targetInvoice?._id ?? paymentDoc._id,
+          notes: notes || `Payment ${paymentNumber} (${paymentDoc.method})`,
+          createdBy,
+        },
+      ],
+      { session }
+    );
+
+    await logAudit({
+      tenantId,
+      action: targetInvoice ? 'INVOICE_PAYMENT' : 'CREDIT_COLLECTION',
+      userId: createdBy,
+      collection: 'payments',
+      documentId: paymentDoc._id,
+      before: null,
+      after: paymentDoc.toObject(),
+      session,
+    });
+
+    return {
+      payment: paymentDoc,
+      invoice: targetInvoice,
+      updatedFarmerCredit: farmer.totalCredit,
+      updatedFarmerCreditPaise: farmer.totalCreditPaise,
+      _idempotent: false,
+    };
+  });
+}
+
+export async function createSaleReturn(params: {
+  tenantId?: string;
+  invoiceId: string;
+  items: Array<{ productId: string; quantity: number; condition?: 'resalable' | 'damaged'; batchId?: string }>;
+  refundMethod?: 'Cash' | 'Credit Adjustment' | 'UPI';
+  reason?: string;
+  idempotencyKey?: string;
+  createdBy: string;
+}) {
+  const { tenantId = 'shop', invoiceId, items, refundMethod = 'Credit Adjustment', reason, idempotencyKey, createdBy } = params;
+  if (!Array.isArray(items) || items.length === 0) {
+    throw new ErpError(400, 'INVALID_RETURN', 'Return items array is required.');
+  }
+
+  const cleanKey = idempotencyKey ? String(idempotencyKey).trim() : undefined;
+
+  return withTransaction(async (session) => {
+    if (cleanKey) {
+      const existing: any = await SaleReturn.findOne({ idempotencyKey: cleanKey }).session(session);
+      if (existing) return { saleReturn: existing, _idempotent: true };
+    }
+
+    const invoice: any = await Invoice.findById(invoiceId).session(session);
+    if (!invoice) throw new ErpError(404, 'INVOICE_NOT_FOUND', 'Invoice not found.');
+    if (invoice.status === 'cancelled') {
+      throw new ErpError(400, 'INVOICE_CANCELLED', 'Cannot create return against a cancelled invoice.');
+    }
+
+    // Track prior returned qty per productId to block duplicate over-returns
+    const priorReturns: any[] = await SaleReturn.find({ invoiceId: invoice._id }).session(session);
+    const alreadyReturnedByProduct = new Map<string, number>();
+    for (const pr of priorReturns) {
+      for (const it of pr.items || []) {
+        const pid = String(it.productId);
+        alreadyReturnedByProduct.set(pid, (alreadyReturnedByProduct.get(pid) || 0) + Number(it.quantity || 0));
+      }
+    }
+
+    const returnId = new mongoose.Types.ObjectId();
+    const returnNumber = await nextSequenceNumber('RET', { tenantId, dateScope: 'day', session });
+    const returnItems: any[] = [];
+    let totalRefundPaise = 0;
+
+    for (const item of items) {
+      const qty = Number(item.quantity);
+      if (!item.productId || !Number.isFinite(qty) || qty <= 0) {
+        throw new ErpError(400, 'INVALID_RETURN_ITEM', 'Each return item must specify valid productId and positive quantity.');
+      }
+
+      const invItem = invoice.items.find((i: any) => String(i.productId) === String(item.productId));
+      if (!invItem) {
+        throw new ErpError(400, 'PRODUCT_NOT_ON_INVOICE', `Product ${item.productId} is not present on invoice.`);
+      }
+
+      const previouslyReturned = alreadyReturnedByProduct.get(String(invItem.productId)) || 0;
+      const returnableQty = Number(invItem.quantity || 0) - previouslyReturned;
+      if (qty > returnableQty + 1e-6) {
+        throw new ErpError(
+          409,
+          'RETURN_QUANTITY_EXCEEDED',
+          `Return quantity ${qty} exceeds remaining returnable quantity (${returnableQty}) for product ${invItem.productName || invItem.productId}.`
+        );
+      }
+
+      const ratePaise = invItem.unitPricePaise ?? toPaise(invItem.unitPrice || 0);
+      const effectiveLinePricing = computeLinePricingPaise({
+        ratePaise,
+        quantity: qty,
+        discountPercent: invItem.discountPercent || 0,
+        gstPercent: invItem.gstPercent || 0,
+        gstInclusive: true,
+      });
+
+      totalRefundPaise += effectiveLinePricing.totalPaise;
+
+      const condition: 'resalable' | 'damaged' = item.condition === 'damaged' ? 'damaged' : 'resalable';
+      const baseFactor = invItem.baseQuantity && invItem.quantity ? invItem.baseQuantity / invItem.quantity : 1;
+      const baseReturnQty = Math.round(qty * baseFactor * 1_000_000) / 1_000_000;
+
+      await restoreStockToBatches({
+        tenantId,
+        productId: invItem.productId,
+        quantityBase: baseReturnQty,
+        batchAllocations: invItem.batchAllocations || [],
+        fallbackBatchId: item.batchId || invItem.batchId,
+        condition,
+        referenceType: 'SaleReturn',
+        referenceId: returnId,
+        reason: 'sale_return',
+        createdBy,
+        notes: `Return ${returnNumber}`,
+        session,
+      });
+
+      alreadyReturnedByProduct.set(String(invItem.productId), previouslyReturned + qty);
+
+      returnItems.push({
+        productId: invItem.productId,
+        productName: invItem.productName || 'Product',
+        quantity: qty,
+        baseQuantity: baseReturnQty,
+        unit: invItem.unit || 'kg',
+        rate: fromPaise(ratePaise),
+        ratePaise,
+        refundAmount: fromPaise(effectiveLinePricing.totalPaise),
+        refundAmountPaise: effectiveLinePricing.totalPaise,
+        batchId: item.batchId || invItem.batchId,
+        condition,
+      });
+    }
+
+    const farmer: any = await ShopFarmer.findById(invoice.farmerId).session(session);
+    let nextBalancePaise = farmer ? getFarmerOutstandingPaise(farmer) : 0;
+
+    if (refundMethod === 'Credit Adjustment' && farmer) {
+      nextBalancePaise = Math.max(0, nextBalancePaise - totalRefundPaise);
+      farmer.totalCreditPaise = nextBalancePaise;
+      farmer.totalCredit = fromPaise(nextBalancePaise);
+      await farmer.save({ session });
+
+      const invCreditPaise = invoice.creditAmountPaise ?? toPaise(invoice.creditAmount ?? 0);
+      const nextInvCreditPaise = Math.max(0, invCreditPaise - totalRefundPaise);
+      invoice.creditAmountPaise = nextInvCreditPaise;
+      invoice.creditAmount = fromPaise(nextInvCreditPaise);
+      if (nextInvCreditPaise === 0 && invoice.status !== 'cancelled') {
+        invoice.paymentStatus = 'paid';
+      }
+      await invoice.save({ session });
+    }
+
+    const [ledgerDoc] = await LedgerEntry.create(
+      [
+        {
+          tenantId,
+          farmerId: String(invoice.farmerId),
+          cultureId: invoice.cultureId,
+          entryDate: new Date(),
+          type: 'Return',
+          direction: 'CREDIT',
+          amount: fromPaise(totalRefundPaise),
+          amountPaise: totalRefundPaise,
+          balanceAfter: fromPaise(nextBalancePaise),
+          balanceAfterPaise: nextBalancePaise,
+          referenceType: 'SaleReturn',
+          referenceId: returnId,
+          relatedId: invoice._id,
+          notes: `Sales Return ${returnNumber} (${refundMethod})`,
+          createdBy,
+        },
+      ],
+      { session }
+    );
+
+    const [saleReturn] = await SaleReturn.create(
+      [
+        {
+          _id: returnId,
+          tenantId,
+          invoiceId: invoice._id,
+          farmerId: invoice.farmerId,
+          cultureId: invoice.cultureId,
+          returnNumber,
+          items: returnItems,
+          totalRefund: fromPaise(totalRefundPaise),
+          totalRefundPaise,
+          refundMethod,
+          reason,
+          ledgerEntryId: ledgerDoc._id,
+          ...(cleanKey ? { idempotencyKey: cleanKey } : {}),
+          createdBy,
+        },
+      ],
+      { session }
+    );
+
+    await logAudit({
+      tenantId,
+      action: 'BILL_RETURN',
+      userId: createdBy,
+      collection: 'salereturns',
+      documentId: saleReturn._id,
+      before: null,
+      after: saleReturn.toObject(),
+      session,
+    });
+
+    return { saleReturn, _idempotent: false };
+  });
+}
+
+export async function cancelSaleInvoice(params: {
+  tenantId?: string;
+  invoiceId: string;
+  reason?: string;
+  cancelledBy: string;
+}) {
+  const { tenantId = 'shop', invoiceId, reason, cancelledBy } = params;
+
+  return withTransaction(async (session) => {
+    const invoice: any = await Invoice.findById(invoiceId).session(session);
+    if (!invoice) throw new ErpError(404, 'INVOICE_NOT_FOUND', 'Bill not found.');
+    if (invoice.status === 'cancelled') {
+      throw new ErpError(400, 'ALREADY_CANCELLED', 'Bill is already cancelled.');
+    }
+
+    const before = invoice.toObject();
+    invoice.status = 'cancelled';
+    invoice.paymentStatus = 'cancelled';
+    await invoice.save({ session });
+
+    for (const item of invoice.items || []) {
+      const qtyBase = Number(item.baseQuantity || item.quantity || 0);
+      if (qtyBase <= 0) continue;
+      await restoreStockToBatches({
+        tenantId,
+        productId: item.productId,
+        quantityBase: qtyBase,
+        batchAllocations: item.batchAllocations || [],
+        fallbackBatchId: item.batchId,
+        condition: 'resalable',
+        referenceType: 'Invoice',
+        referenceId: invoice._id,
+        reason: 'sale_cancel',
+        createdBy: cancelledBy,
+        notes: `Cancel Invoice ${invoice.invoiceNumber || invoice._id}`,
+        session,
+      });
+    }
+
+    const invTotalPaise = invoice.totalAmountPaise ?? toPaise(invoice.totalAmount || 0);
+    const invPaidPaise = invoice.paidAmountPaise ?? toPaise(invoice.paidAmount || 0);
+    const unpaidCreditPaise = invoice.creditAmountPaise ?? Math.max(0, invTotalPaise - invPaidPaise);
+
+    let nextBalancePaise = 0;
+    const farmer: any = await ShopFarmer.findById(invoice.farmerId).session(session);
+    if (farmer) {
+      const prevCreditPaise = getFarmerOutstandingPaise(farmer);
+      nextBalancePaise = Math.max(0, prevCreditPaise - unpaidCreditPaise);
+      farmer.totalCreditPaise = nextBalancePaise;
+      farmer.totalCredit = fromPaise(nextBalancePaise);
+      await farmer.save({ session });
+    }
+
+    if (invoice.cultureId) {
+      const culture: any = await ShopCulture.findById(invoice.cultureId).session(session);
+      if (culture) {
+        const nextPurch = Math.max(0, (culture.totalPurchasedPaise ?? toPaise(culture.totalPurchased ?? 0)) - invTotalPaise);
+        culture.totalPurchasedPaise = nextPurch;
+        culture.totalPurchased = fromPaise(nextPurch);
+        await culture.save({ session });
+      }
+    }
+
+    await LedgerEntry.create(
+      [
+        {
+          tenantId,
+          farmerId: String(invoice.farmerId),
+          cultureId: invoice.cultureId,
+          entryDate: new Date(),
+          type: 'Adjustment',
+          direction: 'CREDIT',
+          amount: fromPaise(invTotalPaise),
+          amountPaise: invTotalPaise,
+          balanceAfter: fromPaise(nextBalancePaise),
+          balanceAfterPaise: nextBalancePaise,
+          referenceType: 'Invoice',
+          referenceId: invoice._id,
+          relatedId: invoice._id,
+          notes: reason ? `Cancelled ${invoice.invoiceNumber || invoice._id}: ${reason}` : `Cancelled Invoice ${invoice.invoiceNumber || invoice._id}`,
+          createdBy: cancelledBy,
+        },
+      ],
+      { session }
+    );
+
+    await logAudit({
+      tenantId,
+      action: 'BILL_CANCEL',
+      userId: cancelledBy,
+      collection: 'invoices',
+      documentId: invoice._id,
+      before,
+      after: invoice.toObject(),
+      reason,
+      session,
+    });
+
+    return invoice;
+  });
+}

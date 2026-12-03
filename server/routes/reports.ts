@@ -1,5 +1,5 @@
 /**
- * Shop Reports Route
+ * Shop Reports Route — Admin & Financial Profit/Valuation Reporting (Integer Paise Math)
  * Mounted at /api/shop/reports and /api/reports
  */
 import express from 'express';
@@ -13,7 +13,10 @@ import {
   requireFinancialAccess,
   requirePermission,
 } from '../middleware/auth.js';
-import { isFinancialAuthorized } from '../utils/serializer.js';
+import { isFinancialAuthorized, serializePurchaseOrders } from '../utils/serializer.js';
+import { fromPaise, multiplyRatePaiseByQty, toPaise } from '../utils/money.js';
+import { getFarmerOutstandingPaise } from '../services/farmerCreditService.js';
+import { sendErpError } from '../services/erpErrors.js';
 
 const router = express.Router();
 router.use(authenticate, requireAnyAdmin);
@@ -31,29 +34,37 @@ router.get('/sales', requirePermission('finance:reports:view'), async (req, res)
       status: { $ne: 'cancelled' },
     }).populate('items.productId', 'name category');
 
-    const totalSales = invoices.reduce((s, i) => s + (i.totalAmount || 0), 0);
-    const categoryTotals: Record<string, number> = {};
+    let totalSalesPaise = 0;
+    const categoryTotalsPaise: Record<string, number> = {};
 
     for (const inv of invoices) {
+      totalSalesPaise += (inv as any).totalAmountPaise ?? toPaise(inv.totalAmount || 0);
       for (const it of inv.items) {
         const cat = (it.productId as any)?.category || 'Other';
-        categoryTotals[cat] = (categoryTotals[cat] || 0) + (it.total || 0);
+        const linePaise = (it as any).totalPaise ?? toPaise(it.total || 0);
+        categoryTotalsPaise[cat] = (categoryTotalsPaise[cat] || 0) + linePaise;
       }
+    }
+
+    const categoryBreakdown: Record<string, number> = {};
+    for (const [k, v] of Object.entries(categoryTotalsPaise)) {
+      categoryBreakdown[k] = fromPaise(v);
     }
 
     res.json({
       from: fromStr,
       to: toStr,
       totalBills: invoices.length,
-      totalSales,
-      categoryBreakdown: categoryTotals,
+      totalSales: fromPaise(totalSalesPaise),
+      totalSalesPaise,
+      categoryBreakdown,
     });
-  } catch {
-    res.status(500).json({ error: 'Server error' });
+  } catch (err) {
+    sendErpError(res, err, '[reports/sales]');
   }
 });
 
-router.get('/purchases', requireAnyAdmin, requireFinancialAccess, requirePermission('purchases:rates:view'), async (req, res) => {
+router.get('/purchases', requireAnyAdmin, requireFinancialAccess, requirePermission('purchases:rates:view'), async (req: any, res) => {
   try {
     const fromStr = (req.query.from as string) || new Date(Date.now() - 90 * 24 * 3600 * 1000).toISOString().slice(0, 10);
     const toStr = (req.query.to as string) || new Date().toISOString().slice(0, 10);
@@ -66,41 +77,51 @@ router.get('/purchases', requireAnyAdmin, requireFinancialAccess, requirePermiss
       status: { $ne: 'cancelled' },
     }).populate('supplierId', 'name');
 
-    const totalOrderedAmount = pos.reduce((s, po) => s + (po.totalExpectedAmount || 0), 0);
-    const totalReceivedAmount = pos.reduce((s, po) => s + (po.totalReceivedAmount || 0), 0);
+    const totalOrderedPaise = pos.reduce(
+      (s, po: any) => s + (po.totalExpectedAmountPaise ?? toPaise(po.totalExpectedAmount || 0)),
+      0
+    );
+    const totalReceivedPaise = pos.reduce(
+      (s, po: any) => s + (po.totalReceivedAmountPaise ?? toPaise(po.totalReceivedAmount || 0)),
+      0
+    );
 
     res.json({
       from: fromStr,
       to: toStr,
       totalPOs: pos.length,
-      totalOrderedAmount,
-      totalReceivedAmount,
-      pos,
+      totalOrderedAmount: fromPaise(totalOrderedPaise),
+      totalReceivedAmount: fromPaise(totalReceivedPaise),
+      totalOrderedAmountPaise: totalOrderedPaise,
+      totalReceivedAmountPaise: totalReceivedPaise,
+      pos: serializePurchaseOrders(pos, req.user?.role),
     });
-  } catch {
-    res.status(500).json({ error: 'Server error' });
+  } catch (err) {
+    sendErpError(res, err, '[reports/purchases]');
   }
 });
 
 router.get('/stock', requirePermission('finance:reports:view'), async (req, res) => {
   try {
     const products = await Product.find({ isActive: true })
-      .select('name code category unit packSize stockQuantity mrp approvedSellingRate purchaseRate');
+      .select('name code category unit baseStockUnit packSize stockQuantity mrp approvedSellingRate approvedSellingRatePaise purchaseRate purchaseRatePaise');
 
     const isFinancial = isFinancialAuthorized(req.user?.role);
 
-    let totalValuationSelling = 0;
-    let totalValuationPurchase = 0;
+    let totalValuationSellingPaise = 0;
+    let totalValuationPurchasePaise = 0;
 
-    const inventory = products.map(p => {
+    const inventory = products.map((p: any) => {
       const stock = p.stockQuantity || 0;
-      const sellingVal = Math.round(stock * (p.approvedSellingRate || 0) * 100) / 100;
-      totalValuationSelling += sellingVal;
+      const sellingRatePaise = p.approvedSellingRatePaise ?? toPaise(p.approvedSellingRate || 0);
+      const sellingValPaise = multiplyRatePaiseByQty(sellingRatePaise, stock);
+      totalValuationSellingPaise += sellingValPaise;
 
-      let purchaseVal = 0;
-      if (isFinancial && p.purchaseRate) {
-        purchaseVal = Math.round(stock * p.purchaseRate * 100) / 100;
-        totalValuationPurchase += purchaseVal;
+      let purchaseValPaise = 0;
+      const purchaseRatePaise = p.purchaseRatePaise ?? (p.purchaseRate ? toPaise(p.purchaseRate) : 0);
+      if (isFinancial && purchaseRatePaise > 0) {
+        purchaseValPaise = multiplyRatePaiseByQty(purchaseRatePaise, stock);
+        totalValuationPurchasePaise += purchaseValPaise;
       }
 
       return {
@@ -108,22 +129,35 @@ router.get('/stock', requirePermission('finance:reports:view'), async (req, res)
         name: p.name,
         code: p.code,
         category: p.category,
-        unit: p.unit,
+        unit: p.baseStockUnit || p.unit,
         stockQuantity: stock,
         approvedSellingRate: p.approvedSellingRate,
-        sellingValuation: sellingVal,
-        ...(isFinancial ? { purchaseRate: p.purchaseRate, purchaseValuation: purchaseVal } : {}),
+        sellingValuation: fromPaise(sellingValPaise),
+        sellingValuationPaise: sellingValPaise,
+        ...(isFinancial
+          ? {
+              purchaseRate: p.purchaseRate,
+              purchaseValuation: fromPaise(purchaseValPaise),
+              purchaseValuationPaise: purchaseValPaise,
+            }
+          : {}),
       };
     });
 
     res.json({
       totalProducts: products.length,
-      totalValuationSelling,
-      ...(isFinancial ? { totalValuationPurchase } : {}),
+      totalValuationSelling: fromPaise(totalValuationSellingPaise),
+      totalValuationSellingPaise,
+      ...(isFinancial
+        ? {
+            totalValuationPurchase: fromPaise(totalValuationPurchasePaise),
+            totalValuationPurchasePaise,
+          }
+        : {}),
       inventory,
     });
-  } catch {
-    res.status(500).json({ error: 'Server error' });
+  } catch (err) {
+    sendErpError(res, err, '[reports/stock]');
   }
 });
 
@@ -139,44 +173,55 @@ router.get('/expenses', requireAnyAdmin, requireFinancialAccess, requirePermissi
       expenseDate: { $gte: from, $lte: to },
     }).populate('purchaseOrderId', 'poNumber supplierName');
 
-    const byCategory: Record<string, { total: number; count: number }> = {};
-    let totalAmount = 0;
+    const byCategoryPaise: Record<string, { totalPaise: number; count: number }> = {};
+    let totalAmountPaise = 0;
 
     for (const exp of expenses) {
       const cat = exp.category || 'other';
-      if (!byCategory[cat]) byCategory[cat] = { total: 0, count: 0 };
-      byCategory[cat].total += exp.amount;
-      byCategory[cat].count += 1;
-      totalAmount += exp.amount;
+      const amtPaise = (exp as any).amountPaise ?? toPaise(exp.amount || 0);
+      if (!byCategoryPaise[cat]) byCategoryPaise[cat] = { totalPaise: 0, count: 0 };
+      byCategoryPaise[cat].totalPaise += amtPaise;
+      byCategoryPaise[cat].count += 1;
+      totalAmountPaise += amtPaise;
+    }
+
+    const byCategory: Record<string, { total: number; totalPaise: number; count: number }> = {};
+    for (const [k, v] of Object.entries(byCategoryPaise)) {
+      byCategory[k] = { total: fromPaise(v.totalPaise), totalPaise: v.totalPaise, count: v.count };
     }
 
     res.json({
       from: fromStr,
       to: toStr,
-      totalExpenses: totalAmount,
+      totalExpenses: fromPaise(totalAmountPaise),
+      totalExpensesPaise: totalAmountPaise,
       byCategory,
       expenses,
     });
-  } catch {
-    res.status(500).json({ error: 'Server error' });
+  } catch (err) {
+    sendErpError(res, err, '[reports/expenses]');
   }
 });
 
 router.get('/credit', requirePermission('finance:reports:view'), async (_req, res) => {
   try {
-    const farmers = await ShopFarmer.find({ isActive: true, totalCredit: { $gt: 0 } })
-      .select('name phoneNumber village totalCredit updatedAt')
-      .sort({ totalCredit: -1 });
+    const farmers = await ShopFarmer.find({
+      isActive: true,
+      $or: [{ totalCreditPaise: { $gt: 0 } }, { totalCredit: { $gt: 0 } }],
+    })
+      .select('name phoneNumber village totalCredit totalCreditPaise creditStatus updatedAt')
+      .sort({ totalCreditPaise: -1, totalCredit: -1 });
 
-    const totalOutstanding = farmers.reduce((s, f) => s + (f.totalCredit || 0), 0);
+    const totalOutstandingPaise = farmers.reduce((s, f) => s + getFarmerOutstandingPaise(f), 0);
 
     res.json({
       totalFarmersWithCredit: farmers.length,
-      totalOutstanding,
+      totalOutstanding: fromPaise(totalOutstandingPaise),
+      totalOutstandingPaise,
       farmers,
     });
-  } catch {
-    res.status(500).json({ error: 'Server error' });
+  } catch (err) {
+    sendErpError(res, err, '[reports/credit]');
   }
 });
 
@@ -191,36 +236,46 @@ router.get('/profit', requireAnyAdmin, requireFinancialAccess, requirePermission
     const invoices = await Invoice.find({
       createdAt: { $gte: from, $lte: to },
       status: { $ne: 'cancelled' },
-    }).populate('items.productId', 'name purchaseRate approvedSellingRate');
+    }).populate('items.productId', 'name purchaseRate purchaseRatePaise landedCostPerUnitPaise approvedSellingRate');
 
-    let totalRevenue = 0;
-    let totalCostOfGoods = 0;
+    let totalRevenuePaise = 0;
+    let totalCostOfGoodsPaise = 0;
 
     for (const inv of invoices) {
-      for (const it of inv.items) {
-        const prod = it.productId as any;
-        const qty = it.quantity || 0;
-        const rev = it.total || 0;
-        const cost = qty * (prod?.purchaseRate || 0);
-
-        totalRevenue += rev;
-        totalCostOfGoods += cost;
+      totalRevenuePaise += (inv as any).totalAmountPaise ?? toPaise(inv.totalAmount || 0);
+      if ((inv as any).costOfGoodsPaise != null) {
+        totalCostOfGoodsPaise += (inv as any).costOfGoodsPaise;
+      } else {
+        for (const it of inv.items) {
+          const prod = it.productId as any;
+          if ((it as any).costSnapshotPaise != null) {
+            totalCostOfGoodsPaise += (it as any).costSnapshotPaise;
+          } else {
+            const qty = it.quantity || 0;
+            const unitCostPaise = prod?.landedCostPerUnitPaise ?? prod?.purchaseRatePaise ?? toPaise(prod?.purchaseRate || 0);
+            totalCostOfGoodsPaise += multiplyRatePaiseByQty(unitCostPaise, qty);
+          }
+        }
       }
     }
 
-    const grossProfit = Math.round((totalRevenue - totalCostOfGoods) * 100) / 100;
-    const grossMarginPercent = totalRevenue > 0 ? Math.round((grossProfit / totalRevenue) * 10000) / 100 : 0;
+    const grossProfitPaise = totalRevenuePaise - totalCostOfGoodsPaise;
+    const grossMarginPercent =
+      totalRevenuePaise > 0 ? Math.round((grossProfitPaise / totalRevenuePaise) * 10000) / 100 : 0;
 
     res.json({
       from: fromStr,
       to: toStr,
-      totalRevenue,
-      totalCostOfGoods,
-      grossProfit,
+      totalRevenue: fromPaise(totalRevenuePaise),
+      totalCostOfGoods: fromPaise(totalCostOfGoodsPaise),
+      grossProfit: fromPaise(grossProfitPaise),
+      totalRevenuePaise,
+      totalCostOfGoodsPaise,
+      grossProfitPaise,
       grossMarginPercent,
     });
-  } catch {
-    res.status(500).json({ error: 'Server error' });
+  } catch (err) {
+    sendErpError(res, err, '[reports/profit]');
   }
 });
 

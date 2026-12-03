@@ -1,3 +1,267 @@
-// money.ts – helper for paise conversion
-export const toPaise = (rupees: number): number => Math.round(rupees * 100);
-export const fromPaise = (paise: number): number => paise / 100;
+/**
+ * money.ts — Deterministic integer-paise currency math helpers.
+ * All Shop ERP financial calculations MUST run in integer paise (1 INR = 100 paise)
+ * to prevent IEEE-754 floating-point drift across GST, discounts, splits, and ledgers.
+ */
+
+const SCALE_TEN = 10n;
+
+function assertFiniteInput(value: number | string, label = 'amount'): string {
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value)) {
+      throw new RangeError(`Invalid ${label}: expected finite number`);
+    }
+    // Avoid scientific notation edge cases cleanly
+    return value.toString();
+  }
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (!trimmed || !/^[+-]?(\d+(\.\d*)?|\.\d+)$/.test(trimmed)) {
+      throw new RangeError(`Invalid ${label}: "${value}" is not a valid decimal number`);
+    }
+    return trimmed;
+  }
+  throw new TypeError(`Invalid ${label}: unsupported type ${typeof value}`);
+}
+
+/**
+ * Parse a decimal string/number into an exact { scaled: bigint, scalePow: number }.
+ */
+function parseDecimalToScaled(value: number | string, label = 'number'): { scaled: bigint; scalePow: number } {
+  const raw = assertFiniteInput(value, label);
+  const numCheck = Number(raw);
+  if (!Number.isFinite(numCheck)) {
+    throw new RangeError(`Invalid ${label}: overflow`);
+  }
+
+  // Handle exponential form like 1e-7 cleanly
+  const normalized = raw.includes('e') || raw.includes('E') ? numCheck.toFixed(10).replace(/0+$/, '').replace(/\.$/, '') : raw;
+  const negative = normalized.startsWith('-');
+  const unsigned = normalized.replace(/^[+-]/, '');
+  const [intPart = '0', fracPart = ''] = unsigned.split('.');
+  const cleanFrac = fracPart.replace(/0+$/, '');
+  const digits = `${intPart}${cleanFrac}` || '0';
+  const magnitude = BigInt(digits);
+  return {
+    scaled: negative ? -magnitude : magnitude,
+    scalePow: cleanFrac.length,
+  };
+}
+
+/** Round BigInt numerator / denominator half-away-from-zero to safe integer number. */
+function divideBigIntHalfAway(numerator: bigint, denominator: bigint): number {
+  if (denominator <= 0n) throw new RangeError('Denominator must be positive');
+  const negative = numerator < 0n;
+  const absNum = negative ? -numerator : numerator;
+  const q = absNum / denominator;
+  const r = absNum % denominator;
+  const rounded = r * 2n >= denominator ? q + 1n : q;
+  const signed = negative ? -rounded : rounded;
+  const asNum = Number(signed);
+  if (!Number.isSafeInteger(asNum)) {
+    throw new RangeError(`Integer paise overflow: ${signed.toString()}`);
+  }
+  return asNum;
+}
+
+/** Validate that a value is a safe integer paise amount. */
+export function assertSafeIntegerPaise(paise: number, label = 'amountPaise'): number {
+  if (typeof paise !== 'number' || !Number.isSafeInteger(paise)) {
+    throw new RangeError(`${label} must be a safe integer paise value (got ${String(paise)})`);
+  }
+  return paise;
+}
+
+export function assertNonNegativePaise(paise: number, label = 'amountPaise'): number {
+  assertSafeIntegerPaise(paise, label);
+  if (paise < 0) {
+    throw new RangeError(`${label} must be >= 0 (got ${paise})`);
+  }
+  return paise;
+}
+
+/** Convert rupees (number or decimal string) to exact integer paise (rounded half-away-from-zero). */
+export function toPaise(rupees: number | string): number {
+  const { scaled, scalePow } = parseDecimalToScaled(rupees, 'rupees');
+  if (scalePow <= 2) {
+    const factor = SCALE_TEN ** BigInt(2 - scalePow);
+    const val = Number(scaled * factor);
+    return assertSafeIntegerPaise(val, 'paise');
+  }
+  const divisor = SCALE_TEN ** BigInt(scalePow - 2);
+  return divideBigIntHalfAway(scaled, divisor);
+}
+
+export function toPaiseOptional(rupees: number | string | null | undefined): number | undefined {
+  if (rupees === null || rupees === undefined || rupees === '') return undefined;
+  return toPaise(rupees);
+}
+
+/** Convert integer paise back to rupee number for display / legacy mirror compatibility. */
+export function fromPaise(paise: number): number {
+  if (!Number.isFinite(paise)) return 0;
+  return Math.round(paise) / 100;
+}
+
+/** Sum integer paise values strictly. */
+export function sumPaise(values: ReadonlyArray<number>): number {
+  let total = 0;
+  for (const v of values) {
+    total += assertSafeIntegerPaise(v, 'sum item paise');
+    assertSafeIntegerPaise(total, 'sum total paise');
+  }
+  return total;
+}
+
+/**
+ * Exact multiplication: ratePaise * quantity (supports decimal quantities e.g. 30.01 kg or 0.5 kg).
+ */
+export function multiplyRatePaiseByQty(ratePaise: number, quantity: number | string): number {
+  assertNonNegativePaise(ratePaise, 'ratePaise');
+  const { scaled, scalePow } = parseDecimalToScaled(quantity, 'quantity');
+  if (scaled < 0n) throw new RangeError('quantity cannot be negative');
+  const divisor = SCALE_TEN ** BigInt(scalePow);
+  return divideBigIntHalfAway(BigInt(ratePaise) * scaled, divisor);
+}
+
+/**
+ * Percentage calculation in integer paise: returns discountPaise and netPaise summing exactly to amountPaise.
+ */
+export function applyDiscountPercentPaise(
+  amountPaise: number,
+  discountPercent: number | string = 0
+): { grossPaise: number; discountPaise: number; netPaise: number } {
+  assertNonNegativePaise(amountPaise, 'amountPaise');
+  const { scaled, scalePow } = parseDecimalToScaled(discountPercent, 'discountPercent');
+  if (scaled < 0n || Number(discountPercent) > 100) {
+    throw new RangeError(`discountPercent must be between 0 and 100 (got ${discountPercent})`);
+  }
+  const divisor = 100n * (SCALE_TEN ** BigInt(scalePow));
+  const discountPaise = divideBigIntHalfAway(BigInt(amountPaise) * scaled, divisor);
+  const clampedDiscount = Math.min(amountPaise, Math.max(0, discountPaise));
+  return {
+    grossPaise: amountPaise,
+    discountPaise: clampedDiscount,
+    netPaise: amountPaise - clampedDiscount,
+  };
+}
+
+export interface LinePricingPaiseInput {
+  ratePaise: number;
+  quantity: number | string;
+  discountPercent?: number | string;
+  gstPercent?: number | string;
+  gstInclusive?: boolean;
+}
+
+export interface LinePricingPaiseResult {
+  unitPricePaise: number;
+  grossPaise: number;
+  discountPaise: number;
+  netBeforeGstPaise: number;
+  taxablePaise: number;
+  gstPaise: number;
+  totalPaise: number;
+}
+
+/**
+ * Computes complete line-item pricing (gross, discount, GST inclusive/exclusive, taxable, total)
+ * exclusively using exact integer paise math.
+ */
+export function computeLinePricingPaise(input: LinePricingPaiseInput): LinePricingPaiseResult {
+  const unitPricePaise = assertNonNegativePaise(input.ratePaise, 'ratePaise');
+  const grossPaise = multiplyRatePaiseByQty(unitPricePaise, input.quantity);
+  const { discountPaise, netPaise } = applyDiscountPercentPaise(grossPaise, input.discountPercent ?? 0);
+
+  const gstPctNum = Number(input.gstPercent ?? 0);
+  if (!Number.isFinite(gstPctNum) || gstPctNum < 0 || gstPctNum > 100) {
+    throw new RangeError(`Invalid gstPercent: ${input.gstPercent}`);
+  }
+
+  if (gstPctNum === 0 || netPaise === 0) {
+    return {
+      unitPricePaise,
+      grossPaise,
+      discountPaise,
+      netBeforeGstPaise: netPaise,
+      taxablePaise: netPaise,
+      gstPaise: 0,
+      totalPaise: netPaise,
+    };
+  }
+
+  const { scaled: gstScaled, scalePow } = parseDecimalToScaled(gstPctNum, 'gstPercent');
+  const scaleFactor = SCALE_TEN ** BigInt(scalePow);
+  const hundredScaled = 100n * scaleFactor;
+  const inclusive = input.gstInclusive !== false;
+
+  if (inclusive) {
+    // taxable = net * 100 / (100 + gst)
+    const taxablePaise = divideBigIntHalfAway(BigInt(netPaise) * hundredScaled, hundredScaled + gstScaled);
+    const gstPaise = netPaise - taxablePaise;
+    return {
+      unitPricePaise,
+      grossPaise,
+      discountPaise,
+      netBeforeGstPaise: netPaise,
+      taxablePaise,
+      gstPaise,
+      totalPaise: netPaise,
+    };
+  }
+
+  // exclusive: gst = net * gst / 100; total = net + gst
+  const gstPaise = divideBigIntHalfAway(BigInt(netPaise) * gstScaled, hundredScaled);
+  return {
+    unitPricePaise,
+    grossPaise,
+    discountPaise,
+    netBeforeGstPaise: netPaise,
+    taxablePaise: netPaise,
+    gstPaise,
+    totalPaise: netPaise + gstPaise,
+  };
+}
+
+/**
+ * Proportionally allocate `totalPaise` across integer/numeric `weights` with zero remainder loss.
+ */
+export function allocateProRataPaise(totalPaise: number, weights: ReadonlyArray<number>): number[] {
+  assertNonNegativePaise(totalPaise, 'totalPaise');
+  if (!weights.length) return [];
+
+  const cleanWeights = weights.map((w) => (Number.isFinite(w) && w > 0 ? w : 0));
+  const weightSum = cleanWeights.reduce((acc, w) => acc + w, 0);
+
+  if (weightSum <= 0) {
+    // Fallback equal split when all weights are zero
+    const base = Math.floor(totalPaise / weights.length);
+    let rem = totalPaise - base * weights.length;
+    return weights.map(() => {
+      const add = rem > 0 ? 1 : 0;
+      if (rem > 0) rem -= 1;
+      return base + add;
+    });
+  }
+
+  const scaledTotal = BigInt(totalPaise);
+  const scaledWeights = cleanWeights.map((w) => BigInt(Math.round(w * 10000)));
+  const scaledWeightSum = scaledWeights.reduce((acc, w) => acc + w, 0n);
+
+  const allocations = scaledWeights.map((w) => Number((scaledTotal * w) / scaledWeightSum));
+  let remainder = totalPaise - allocations.reduce((a, b) => a + b, 0);
+
+  // Largest weight index first for deterministic remainder distribution
+  const order = cleanWeights
+    .map((w, idx) => ({ w, idx }))
+    .sort((a, b) => b.w - a.w)
+    .map((x) => x.idx);
+
+  let cursor = 0;
+  while (remainder > 0) {
+    allocations[order[cursor % order.length]] += 1;
+    remainder -= 1;
+    cursor += 1;
+  }
+  return allocations;
+}
