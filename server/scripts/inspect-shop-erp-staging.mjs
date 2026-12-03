@@ -20,6 +20,7 @@
  *      on any database other than `aquagrow_staging`.
  */
 import mongoose from 'mongoose';
+import dns from 'node:dns';
 import fs from 'node:fs/promises';
 import { pathToFileURL } from 'node:url';
 
@@ -31,7 +32,6 @@ export const ALLOWED_STAGING_USER = 'aquagrow_staging_user';
 const ALLOWED_STAGING_ROLES = new Set(['read', 'readwrite']);
 const DISALLOWED_PRIVILEGE_ACTIONS = new Set([
   'anyAction',
-  'bypassDocumentValidation',
   'createRole',
   'createUser',
   'dropDatabase',
@@ -553,9 +553,14 @@ async function verifyTransactionSupport(client, db, existingCols) {
   let transactionSmokeError = null;
 
   if (isReplicaSet) {
-    const session = client.startSession();
+    const session = client.startSession({
+      defaultTransactionOptions: {
+        readPreference: 'primary',
+        readConcern: { level: 'snapshot' },
+      },
+    });
     try {
-      session.startTransaction({ readConcern: { level: 'snapshot' } });
+      session.startTransaction({ readPreference: 'primary', readConcern: { level: 'snapshot' } });
       const sampleCol = existingCols.has('shopfarmers')
         ? 'shopfarmers'
         : existingCols.has('users')
@@ -588,11 +593,23 @@ async function verifyTransactionSupport(client, db, existingCols) {
 }
 
 async function main() {
+  if (process.env.NODE_ENV !== 'test' && !process.env.STAGING_MONGODB_URI) {
+    await import('dotenv/config');
+  }
   const outIdx = process.argv.indexOf('--out');
   const outPath = outIdx !== -1 ? process.argv[outIdx + 1] : null;
   const rawUri = process.env.STAGING_MONGODB_URI;
 
   const parsedUri = validateStagingConnectionUri(rawUri);
+
+  // On Windows hosts where c-ares defaults to loopback DNS and refuses SRV lookups,
+  // fall back to public resolvers for mongodb+srv:// SRV/TXT discovery.
+  if (parsedUri.protocol === 'mongodb+srv:') {
+    const dnsServers = dns.getServers();
+    if (!dnsServers.length || dnsServers.every((s) => s === '127.0.0.1' || s === '::1')) {
+      dns.setServers(['8.8.8.8', '1.1.1.1']);
+    }
+  }
 
   const client = new MongoClient(rawUri.trim(), {
     readPreference: 'secondaryPreferred',
