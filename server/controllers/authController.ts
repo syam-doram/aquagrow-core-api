@@ -1,14 +1,23 @@
 import bcrypt from 'bcryptjs';
-import jwt from 'jsonwebtoken';
 import mongoose from 'mongoose';
 import admin from 'firebase-admin';
 import { User as UserMongo, AdminUser as AdminUserMongo, Subscription as SubscriptionMongo, RefreshToken } from '../db.js';
-import { signAccess, signRefresh, saveRefreshToken, REFRESH_SECRET } from '../utils/auth.js';
+import { AdminUser as StaffUserMongo } from '../models/adminUser.js';
+import { signAccess, signRefresh, saveRefreshToken, verifyRefreshToken } from '../utils/auth.js';
 import { isProviderDbReady, ProviderProfile } from '../providerDb.js';
 import { sendOtp as fast2smsSend, verifyOtp as fast2smsVerify } from '../utils/fast2sms.js';
 import { isAdminRole } from '../middleware/auth.js';
 
 const normalizePhone = (p: string) => p ? p.replace(/\D/g, '').slice(-10) : '';
+
+export function isIsolatedTestOtpValid(otp: string): boolean {
+  return (
+    process.env.NODE_ENV === 'test' &&
+    process.env.ENABLE_TEST_AUTH_BYPASS === 'true' &&
+    Boolean(process.env.TEST_OTP_CODE) &&
+    otp === process.env.TEST_OTP_CODE
+  );
+}
 
 const dbOffline = (res: any) =>
   res.status(503).json({ error: 'Database unavailable. Please try again later.' });
@@ -95,8 +104,8 @@ export const register = async (req: any, res: any) => {
       }
     }
 
-    const access = signAccess({ id: user._id.toString(), role: user.role, subscriptionStatus: user.subscriptionStatus });
-    const refresh = signRefresh({ id: user._id.toString() });
+    const access = signAccess({ id: user._id.toString(), role: user.role, col: 'user', subscriptionStatus: user.subscriptionStatus });
+    const refresh = signRefresh({ id: user._id.toString(), col: 'user' });
     await saveRefreshToken(user._id.toString(), refresh);
 
     res.status(201).json({ user, subscription: sub, access_token: access, refresh_token: refresh });
@@ -196,17 +205,48 @@ export const refreshToken = async (req: any, res: any) => {
   if (!refresh_token) return res.status(401).json({ error: 'Missing refresh token' });
 
   try {
-    const p = jwt.verify(refresh_token, REFRESH_SECRET) as any;
+    const p = verifyRefreshToken(refresh_token) as any;
 
     if (mongoose.connection.readyState !== 1) return dbOffline(res);
 
     const storedToken = await RefreshToken.findOne({ token: refresh_token });
     if (!storedToken) return res.status(401).json({ error: 'Refresh token not recognized' });
 
+    if (p.col === 'admin') {
+      const adminUser = await AdminUserMongo.findById(p.id);
+      if (!adminUser) return res.status(401).json({ error: 'Admin account not found' });
+      if (!adminUser.isActive) return res.status(403).json({ error: 'This admin account is disabled.' });
+      const newAccess = signAccess({
+        id: adminUser._id.toString(),
+        role: adminUser.role,
+        col: 'admin',
+        subscriptionStatus: 'n/a',
+      });
+      return res.json({ access_token: newAccess });
+    }
+
+    if (p.col === 'staff') {
+      const staffUser = await StaffUserMongo.findById(p.id);
+      if (!staffUser) return res.status(401).json({ error: 'Staff account not found' });
+      if (!staffUser.active) return res.status(403).json({ error: 'Staff account deactivated.' });
+      const newAccess = signAccess({
+        id: staffUser._id.toString(),
+        role: staffUser.role,
+        tenantId: staffUser.tenantId,
+        col: 'staff',
+      });
+      return res.json({ access_token: newAccess });
+    }
+
     const user = await UserMongo.findById(p.id);
     if (!user) return res.status(401).json({ error: 'User not found' });
 
-    const newAccess = signAccess({ id: user._id.toString(), role: user.role, subscriptionStatus: user.subscriptionStatus });
+    const newAccess = signAccess({
+      id: user._id.toString(),
+      role: user.role,
+      col: 'user',
+      subscriptionStatus: user.subscriptionStatus,
+    });
     res.json({ access_token: newAccess });
   } catch (e) {
     if (mongoose.connection.readyState === 1) {
@@ -222,7 +262,7 @@ export const logout = async (req: any, res: any) => {
     if (mongoose.connection.readyState === 1 && token) {
       await RefreshToken.deleteMany({ token });
     }
-  } catch (e) {
+  } catch (e: any) {
     console.warn('[Logout Error]', e.message);
   }
   res.json({ message: 'Logged out successfully' });
@@ -234,11 +274,14 @@ export const loginWithOtp = async (req: any, res: any) => {
     if (!mobile || !otp)
       return res.status(400).json({ error: 'Mobile and OTP are required' });
 
-    // Stub OTP verification (replace with real SMS OTP service)
-    if (otp !== '1234')
-      return res.status(401).json({ error: 'Invalid OTP' });
-
     if (mongoose.connection.readyState !== 1) return dbOffline(res);
+
+    if (!isIsolatedTestOtpValid(String(otp))) {
+      const otpResult = fast2smsVerify(mobile, String(otp));
+      if (!otpResult.valid) {
+        return res.status(401).json({ error: otpResult.error || 'Invalid or expired OTP' });
+      }
+    }
 
     const normMobile = normalizePhone(mobile);
     const targetRole = role || 'farmer';
@@ -250,11 +293,11 @@ export const loginWithOtp = async (req: any, res: any) => {
 
     const sub = await SubscriptionMongo.findOne({ userId: user._id });
     const id = user._id.toString();
-    const access = signAccess({ id, role: user.role, subscriptionStatus: user.subscriptionStatus });
-    const refresh = signRefresh({ id });
+    const access = signAccess({ id, role: user.role, col: 'user', subscriptionStatus: user.subscriptionStatus });
+    const refresh = signRefresh({ id, col: 'user' });
     await saveRefreshToken(id, refresh);
     res.json({ user, subscription: sub, access_token: access, refresh_token: refresh });
-  } catch (e) {
+  } catch (e: any) {
     console.error('[OTP Login Error]', e.message);
     res.status(500).json({ error: 'Internal Server Error' });
   }
@@ -262,9 +305,9 @@ export const loginWithOtp = async (req: any, res: any) => {
 
 export const resetPassword = async (req: any, res: any) => {
   try {
-    const { mobile, phone, otp, token, firebaseToken, newPassword, role } = req.body;
+    const { otp, token, firebaseToken, newPassword, role } = req.body;
 
-    // Accept Firebase ID token from 'token', 'firebaseToken', or legacy 'otp' field
+    // Require genuine Firebase ID token (static bypass removed)
     const fbToken = firebaseToken || token || otp;
     if (!fbToken || !newPassword)
       return res.status(400).json({ error: 'Firebase token and new password are required' });
@@ -275,28 +318,19 @@ export const resetPassword = async (req: any, res: any) => {
     if (mongoose.connection.readyState !== 1) return dbOffline(res);
 
     const targetRole = role || 'farmer';
-    let normPhone: string;
 
-    // ── Static OTP bypass (998974) ─────────────────────────────────────────────
-    if (fbToken === '998974') {
-      const rawPhone = mobile || phone;
-      if (!rawPhone) return res.status(400).json({ error: 'Phone number is required for static OTP bypass.' });
-      normPhone = rawPhone.replace(/\D/g, '').slice(-10);
-      console.log(`[Static OTP] Reset password bypass for ${targetRole} ${normPhone}`);
-    } else {
-      // Verify Firebase ID token — confirms the user passed phone OTP
-      let decoded: admin.auth.DecodedIdToken;
-      try {
-        decoded = await admin.auth().verifyIdToken(fbToken);
-      } catch (firebaseErr: any) {
-        console.error('[Reset Password] Token verification failed:', firebaseErr.message);
-        return res.status(401).json({ error: 'Invalid or expired session. Please verify OTP again.' });
-      }
-      const firebasePhone = decoded.phone_number;
-      if (!firebasePhone)
-        return res.status(400).json({ error: 'No phone number found in token' });
-      normPhone = firebasePhone.replace(/\D/g, '').slice(-10);
+    let decoded: admin.auth.DecodedIdToken;
+    try {
+      decoded = await admin.auth().verifyIdToken(fbToken);
+    } catch (firebaseErr: any) {
+      console.error('[Reset Password] Token verification failed:', firebaseErr.message);
+      return res.status(401).json({ error: 'Invalid or expired session. Please verify OTP again.' });
     }
+
+    const firebasePhone = decoded.phone_number;
+    if (!firebasePhone)
+      return res.status(400).json({ error: 'No phone number found in token' });
+    const normPhone = firebasePhone.replace(/\D/g, '').slice(-10);
 
     // Role-based lookup — farmer vs provider
     const user = await UserMongo.findOne({
@@ -316,7 +350,7 @@ export const resetPassword = async (req: any, res: any) => {
     user.password = await bcrypt.hash(newPassword, 12);
     await user.save();
 
-    console.log(`[Reset Password] ✅ ${targetRole} ${normPhone} password updated`);
+    console.log(`[Reset Password] ${targetRole} ${normPhone} password updated`);
     res.json({ success: true, message: 'Password reset successfully' });
 
   } catch (e: any) {
@@ -345,34 +379,25 @@ export const resetPassword = async (req: any, res: any) => {
 export const firebaseLogin = async (req: any, res: any) => {
   try {
     // Accept both 'token' and 'idToken' field names for flexibility
-    const { idToken, token, role, phone } = req.body;
+    const { idToken, token, role } = req.body;
     const firebaseToken = idToken || token;
     if (!firebaseToken) return res.status(400).json({ error: 'Firebase token is required (send as idToken or token)' });
 
     if (mongoose.connection.readyState !== 1) return dbOffline(res);
 
     const targetRole = role || 'farmer';
-    let normPhone: string;
 
-    // ── Static OTP bypass (998974) ─────────────────────────────────────────────
-    if (firebaseToken === '998974') {
-      if (!phone) return res.status(400).json({ error: 'Phone number is required for static OTP bypass.' });
-      normPhone = phone.replace(/\D/g, '').slice(-10);
-      console.log(`[Static OTP] Login bypass for ${targetRole} ${normPhone}`);
-    } else {
-      // Verify the token with Firebase Admin SDK
-      let decoded: admin.auth.DecodedIdToken;
-      try {
-        decoded = await admin.auth().verifyIdToken(firebaseToken);
-      } catch (firebaseErr: any) {
-        console.error('[Firebase OTP] Token verification failed:', firebaseErr.message);
-        return res.status(401).json({ error: 'Invalid or expired OTP session. Please request a new OTP.' });
-      }
-      // Firebase phone_number is in E.164 format e.g. "+919876543210"
-      const firebasePhone = decoded.phone_number;
-      if (!firebasePhone) return res.status(400).json({ error: 'No phone number in token' });
-      normPhone = firebasePhone.replace(/\D/g, '').slice(-10);
+    // Strictly verify the token with Firebase Admin SDK (no static bypass)
+    let decoded: admin.auth.DecodedIdToken;
+    try {
+      decoded = await admin.auth().verifyIdToken(firebaseToken);
+    } catch (firebaseErr: any) {
+      console.error('[Firebase OTP] Token verification failed:', firebaseErr.message);
+      return res.status(401).json({ error: 'Invalid or expired OTP session. Please request a new OTP.' });
     }
+    const firebasePhone = decoded.phone_number;
+    if (!firebasePhone) return res.status(400).json({ error: 'No phone number in token' });
+    const normPhone = firebasePhone.replace(/\D/g, '').slice(-10);
 
     // Find user by phone + role directly (prevents same-phone farmer/provider collision)
     const user = await UserMongo.findOne({
@@ -394,8 +419,8 @@ export const firebaseLogin = async (req: any, res: any) => {
 
     const sub = await SubscriptionMongo.findOne({ userId: user._id });
     const id = user._id.toString();
-    const access = signAccess({ id, role: userRole, subscriptionStatus: user.subscriptionStatus });
-    const refresh = signRefresh({ id });
+    const access = signAccess({ id, role: userRole, col: 'user', subscriptionStatus: user.subscriptionStatus });
+    const refresh = signRefresh({ id, col: 'user' });
     await saveRefreshToken(id, refresh);
 
     console.log(`[Firebase OTP Login] ${targetRole} ${normPhone} verified OK`);
@@ -414,7 +439,7 @@ export const firebaseLogin = async (req: any, res: any) => {
 export const firebaseRegister = async (req: any, res: any) => {
   try {
     // Accept both 'token' and 'idToken' field names
-    const { idToken, token, name, role, location, language, phone } = req.body;
+    const { idToken, token, name, role, location, language } = req.body;
     const firebaseToken = idToken || token;
     if (!firebaseToken || !name)
       return res.status(400).json({ error: 'Firebase token and name are required' });
@@ -422,29 +447,19 @@ export const firebaseRegister = async (req: any, res: any) => {
     if (mongoose.connection.readyState !== 1) return dbOffline(res);
 
     const targetRole = role || 'farmer';
-    let normPhone: string;
-    let uid: string;
 
-    // ── Static OTP bypass (998974) ─────────────────────────────────────────────
-    if (firebaseToken === '998974') {
-      if (!phone) return res.status(400).json({ error: 'Phone number is required for static OTP bypass.' });
-      normPhone = phone.replace(/\D/g, '').slice(-10);
-      uid = `static_${normPhone}`;
-      console.log(`[Static OTP] Register bypass for ${targetRole} ${normPhone}`);
-    } else {
-      // Verify the Firebase ID token
-      let decoded: admin.auth.DecodedIdToken;
-      try {
-        decoded = await admin.auth().verifyIdToken(firebaseToken);
-      } catch (firebaseErr: any) {
-        console.error('[Firebase Register] Token verification failed:', firebaseErr.message);
-        return res.status(401).json({ error: 'Invalid or expired OTP session. Please request a new OTP.' });
-      }
-      const firebasePhone = decoded.phone_number;
-      if (!firebasePhone) return res.status(400).json({ error: 'No phone number in token' });
-      normPhone = firebasePhone.replace(/\D/g, '').slice(-10);
-      uid = decoded.uid;
+    // Strictly verify the Firebase ID token (no static bypass)
+    let decoded: admin.auth.DecodedIdToken;
+    try {
+      decoded = await admin.auth().verifyIdToken(firebaseToken);
+    } catch (firebaseErr: any) {
+      console.error('[Firebase Register] Token verification failed:', firebaseErr.message);
+      return res.status(401).json({ error: 'Invalid or expired OTP session. Please request a new OTP.' });
     }
+    const firebasePhone = decoded.phone_number;
+    if (!firebasePhone) return res.status(400).json({ error: 'No phone number in token' });
+    const normPhone = firebasePhone.replace(/\D/g, '').slice(-10);
+    const uid = decoded.uid;
 
     // Prevent duplicate registration for this role
     const existing = await UserMongo.findOne({ phoneNumber: normPhone, role: targetRole });
@@ -495,8 +510,8 @@ export const firebaseRegister = async (req: any, res: any) => {
     }
 
     const id = user._id.toString();
-    const access = signAccess({ id, role: user.role, subscriptionStatus: user.subscriptionStatus });
-    const refresh = signRefresh({ id });
+    const access = signAccess({ id, role: user.role, col: 'user', subscriptionStatus: user.subscriptionStatus });
+    const refresh = signRefresh({ id, col: 'user' });
     await saveRefreshToken(id, refresh);
 
     console.log(`[Firebase OTP Register] ${targetRole} ${normPhone} registered OK`);
@@ -569,8 +584,8 @@ export const otpLogin = async (req: any, res: any) => {
     // Step 4: Issue JWT
     const sub    = await SubscriptionMongo.findOne({ userId: user._id });
     const id     = user._id.toString();
-    const access = signAccess({ id, role: userRole, subscriptionStatus: user.subscriptionStatus });
-    const refresh = signRefresh({ id });
+    const access = signAccess({ id, role: userRole, col: 'user', subscriptionStatus: user.subscriptionStatus });
+    const refresh = signRefresh({ id, col: 'user' });
     await saveRefreshToken(id, refresh);
 
     console.log(`[OTP Login] ✅ ${userRole} ${normPhone}`);
@@ -642,8 +657,8 @@ export const otpRegister = async (req: any, res: any) => {
     }
 
     const id      = user._id.toString();
-    const access  = signAccess({ id, role: targetRole, subscriptionStatus: user.subscriptionStatus });
-    const refresh = signRefresh({ id });
+    const access  = signAccess({ id, role: targetRole, col: 'user', subscriptionStatus: user.subscriptionStatus });
+    const refresh = signRefresh({ id, col: 'user' });
     await saveRefreshToken(id, refresh);
 
     console.log(`[OTP Register] ✅ ${targetRole} ${normPhone} → ${displayName}`);

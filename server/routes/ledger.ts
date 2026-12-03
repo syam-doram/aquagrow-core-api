@@ -6,12 +6,12 @@
  */
 import express from 'express';
 import { LedgerEntry, Invoice, Payment } from '../db.js';
-import { authenticate } from '../middleware/auth.js';
+import { authenticate, requirePermission } from '../middleware/auth.js';
 
 const router = express.Router();
 router.use(authenticate);
 
-router.get('/', async (req, res) => {
+router.get('/', requirePermission('finance:ledger:view'), async (req, res) => {
   try {
     const { farmerId, from, to } = req.query as Record<string, string>;
 

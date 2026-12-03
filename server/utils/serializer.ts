@@ -2,28 +2,22 @@
  * Field-level security and response serializer
  * ─────────────────────────────────────────────────────────────────────────────
  * Enforces role-based field redaction directly at the backend API layer.
- * 
- * Rules:
- * Staff (billing_staff, stock_staff, shop_manager, etc.) must NEVER receive:
- *  - purchaseRate / purchaseCost / unitCost
- *  - landedCost / landedCostPerUnit
- *  - supplierPricing / supplierId / purchaseDiscountPercent
- *  - profit / margin
- *  - transportCharges / allocatedCosts
  *
- * Owner, super_admin, finance_admin receive full financial details.
+ * Rules:
+ * Non-financial roles (billing_staff, stock_staff, shop_manager, etc.) must NEVER receive:
+ *  - purchaseRate / purchaseCost / unitCost / purchaseCostDetails
+ *  - landedCost / landedCostPerUnit / allocatedCosts
+ *  - supplierPricing / supplierId / purchaseDiscountPercent
+ *  - profit / margin / transportCharges
+ *  - confidential farmer notes/documents/credit summaries unless permitted
  */
+import { FINANCIAL_AUTHORIZED_ROLES } from '../constants/roles.js';
 
-export const FINANCIAL_ROLES = new Set([
-  'owner',
-  'super_admin',
-  'finance_admin',
-  'admin',
-]);
+export const FINANCIAL_ROLES = FINANCIAL_AUTHORIZED_ROLES;
 
 export function isFinancialAuthorized(role?: string): boolean {
   if (!role) return false;
-  return FINANCIAL_ROLES.has(role);
+  return FINANCIAL_AUTHORIZED_ROLES.has(role);
 }
 
 /**
@@ -34,7 +28,6 @@ export function serializeProduct(product: any, userRole?: string): any {
   const doc = typeof product.toObject === 'function' ? product.toObject() : { ...product };
 
   if (!isFinancialAuthorized(userRole)) {
-    // Redact sensitive financial / cost fields for non-financial staff
     delete doc.purchaseRate;
     delete doc.rateTaxBasis;
     delete doc.totalPurchaseCost;
@@ -47,9 +40,6 @@ export function serializeProduct(product: any, userRole?: string): any {
   return doc;
 }
 
-/**
- * Serializes an array of Products.
- */
 export function serializeProducts(products: any[], userRole?: string): any[] {
   return products.map(p => serializeProduct(p, userRole));
 }
@@ -72,11 +62,28 @@ export function serializeBatch(batch: any, userRole?: string): any {
   return doc;
 }
 
-/**
- * Serializes an array of Batches.
- */
 export function serializeBatches(batches: any[], userRole?: string): any[] {
   return batches.map(b => serializeBatch(b, userRole));
+}
+
+/**
+ * Serializes a Stock Receipt according to the user's role.
+ * Hides owner purchase costing & financial breakdown from non-financial users.
+ */
+export function serializeReceipt(receipt: any, userRole?: string): any {
+  if (!receipt) return null;
+  const doc = typeof receipt.toObject === 'function' ? receipt.toObject() : { ...receipt };
+
+  if (!isFinancialAuthorized(userRole)) {
+    delete doc.purchaseCostDetails;
+    delete doc.attachmentUrl;
+  }
+
+  return doc;
+}
+
+export function serializeReceipts(receipts: any[], userRole?: string): any[] {
+  return receipts.map(r => serializeReceipt(r, userRole));
 }
 
 /**
@@ -102,4 +109,51 @@ export function serializePurchaseOrder(po: any, userRole?: string): any {
   }
 
   return doc;
+}
+
+export function serializePurchaseOrders(pos: any[], userRole?: string): any[] {
+  return pos.map(p => serializePurchaseOrder(p, userRole));
+}
+
+/**
+ * Serializes a Supplier record for non-financial roles (strips GSTIN/notes/email).
+ */
+export function serializeSupplier(supplier: any, userRole?: string): any {
+  if (!supplier) return null;
+  const doc = typeof supplier.toObject === 'function' ? supplier.toObject() : { ...supplier };
+
+  if (!isFinancialAuthorized(userRole)) {
+    delete doc.gstin;
+    delete doc.notes;
+    delete doc.email;
+  }
+
+  return doc;
+}
+
+export function serializeSuppliers(suppliers: any[], userRole?: string): any[] {
+  return suppliers.map(s => serializeSupplier(s, userRole));
+}
+
+/**
+ * Serializes a ShopFarmer record; redacts confidential notes/email and optional totalCredit
+ * for roles that do not have credit/admin access.
+ */
+export function serializeShopFarmer(farmer: any, userRole?: string, allowCreditView = false): any {
+  if (!farmer) return null;
+  const doc = typeof farmer.toObject === 'function' ? farmer.toObject() : { ...farmer };
+
+  if (!isFinancialAuthorized(userRole) && !['shop_manager', 'sales_admin', 'operations_admin'].includes(userRole || '')) {
+    delete doc.notes;
+    delete doc.email;
+    if (!allowCreditView) {
+      delete doc.totalCredit;
+    }
+  }
+
+  return doc;
+}
+
+export function serializeShopFarmers(farmers: any[], userRole?: string, allowCreditView = false): any[] {
+  return farmers.map(f => serializeShopFarmer(f, userRole, allowCreditView));
 }

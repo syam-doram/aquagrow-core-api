@@ -1,33 +1,24 @@
 /**
- * Shop Orders Route — Farmer Orders & Partial Deliveries
- * Mounted at /api/shop/orders
- *
- * GET  /api/shop/orders                    — list orders (status, farmerId, date)
- * GET  /api/shop/orders/calendar           — orders grouped by delivery date
- * GET  /api/shop/orders/:id                — single order detail
- * POST /api/shop/orders                    — create new order
- * PUT  /api/shop/orders/:id/status         — update order status
- * POST /api/shop/orders/:id/deliveries     — record partial/full delivery
- * POST /api/shop/orders/:id/payments       — record advance or balance payment
+ * Shop ERP Orders Route — Farmer Pre-Orders & Partial Deliveries
+ * Mounted at /api/shop/erp-orders (and backward-compatible /api/shop-orders, /api/v1/shop/erp-orders)
+ * Note: Mobile AquaShop /api/shop/orders remains untouched and handled separately in index.ts.
  */
 import express from 'express';
-import { ShopOrder } from '../models/order.js';
+import { ShopErpOrder } from '../models/order.js';
 import { Product } from '../db.js';
-import { authenticate, requireAnyAdmin } from '../middleware/auth.js';
+import { authenticate, requireAnyAdmin, requirePermission } from '../middleware/auth.js';
 import { logAudit } from '../utils/auditLog.js';
 
 const router = express.Router();
 router.use(authenticate);
 
-// ── Zero-padded date string YYYYMMDD ──────────────────────────────────────────
 function yyyymmdd(d = new Date()): string {
   return d.toISOString().slice(0, 10).replace(/-/g, '');
 }
 
-// ── GET /calendar — orders by delivery date ───────────────────────────────────
-router.get('/calendar', async (req, res) => {
+router.get('/calendar', requirePermission('orders:view'), async (_req, res) => {
   try {
-    const orders = await ShopOrder.find({
+    const orders = await ShopErpOrder.find({
       status: { $in: ['Pending', 'Confirmed', 'Partially Delivered'] },
     }).sort({ expectedDeliveryDate: 1 });
 
@@ -41,13 +32,12 @@ router.get('/calendar', async (req, res) => {
     }
 
     res.json(grouped);
-  } catch (e: any) {
+  } catch {
     res.status(500).json({ error: 'Server error' });
   }
 });
 
-// ── GET / — list orders ───────────────────────────────────────────────────────
-router.get('/', async (req, res) => {
+router.get('/', requirePermission('orders:view'), async (req, res) => {
   try {
     const filter: any = {};
     if (req.query.status)   filter.status = req.query.status;
@@ -58,62 +48,60 @@ router.get('/', async (req, res) => {
       if (req.query.to)   filter.orderDate.$lte = new Date(req.query.to as string);
     }
 
-    const orders = await ShopOrder.find(filter).sort({ orderDate: -1 });
+    const orders = await ShopErpOrder.find(filter).sort({ orderDate: -1 });
     res.json(orders);
-  } catch (e: any) {
+  } catch {
     res.status(500).json({ error: 'Server error' });
   }
 });
 
-// ── GET /:id — single order ───────────────────────────────────────────────────
-router.get('/:id', async (req, res) => {
+router.get('/:id', requirePermission('orders:view'), async (req, res) => {
   try {
-    const order = await ShopOrder.findById(req.params.id);
+    const order = await ShopErpOrder.findById(req.params.id);
     if (!order) return res.status(404).json({ error: 'Order not found' });
     res.json(order);
-  } catch (e: any) {
+  } catch {
     res.status(500).json({ error: 'Server error' });
   }
 });
 
-// ── POST / — create farmer order ──────────────────────────────────────────────
-router.post('/', async (req: any, res) => {
+router.post('/', requirePermission('orders:manage'), async (req: any, res) => {
   try {
-    const { farmerId, farmerName, farmerPhone, items, expectedDeliveryDate, advancePaid, notes } = req.body;
+    const { farmerId, farmerName, farmerPhone, expectedDeliveryDate, items, advancePaid, notes } = req.body;
     if (!farmerId || !farmerName || !items?.length) {
-      return res.status(400).json({ error: 'farmerId, farmerName and items are required' });
+      return res.status(400).json({ error: 'farmerId, farmerName and items array are required' });
     }
 
     const dateStr = yyyymmdd();
-    const count = await ShopOrder.countDocuments();
+    const count = await ShopErpOrder.countDocuments();
     const orderId = `ORD-${dateStr}-${String(count + 1).padStart(3, '0')}`;
 
     let totalAmount = 0;
     const resolvedItems: any[] = [];
 
-    for (const it of items) {
-      const product = await Product.findById(it.productId).select('name unit approvedSellingRate');
-      const rate = it.rate != null ? Number(it.rate) : (product?.approvedSellingRate || 0);
-      const qty = Number(it.orderedQuantity);
-      const lineTotal = Math.round(rate * qty * 100) / 100;
-      totalAmount += lineTotal;
+    for (const item of items) {
+      const product = await Product.findById(item.productId);
+      const rate = item.rate || product?.approvedSellingRate || 0;
+      const qty = Number(item.orderedQuantity);
+      const total = Math.round(rate * qty * 100) / 100;
+      totalAmount += total;
 
       resolvedItems.push({
-        productId: it.productId,
-        productName: product?.name || it.productName,
-        unit: product?.unit || it.unit || 'kg',
+        productId: item.productId,
+        productName: product?.name || item.productName || 'Product',
+        unit: product?.unit || item.unit || 'kg',
         orderedQuantity: qty,
         deliveredQuantity: 0,
         remainingQuantity: qty,
         rate,
-        total: lineTotal,
+        total,
       });
     }
 
     const advance = Number(advancePaid) || 0;
-    const paymentBalance = totalAmount - advance;
+    const paymentBalance = Math.max(0, totalAmount - advance);
 
-    const order = await ShopOrder.create({
+    const order = await ShopErpOrder.create({
       orderId,
       farmerId,
       farmerName,
@@ -132,7 +120,7 @@ router.post('/', async (req: any, res) => {
       tenantId: req.user.tenantId || 'shop',
       action: 'ORDER_CREATE',
       userId: req.user.id,
-      collection: 'shoporders',
+      collection: 'shoperporders',
       documentId: order._id,
       before: null,
       after: order.toObject(),
@@ -145,27 +133,32 @@ router.post('/', async (req: any, res) => {
   }
 });
 
-// ── PUT /:id/status — update status ───────────────────────────────────────────
-router.put('/:id/status', requireAnyAdmin, async (req: any, res) => {
+router.put('/:id/status', requireAnyAdmin, requirePermission('orders:manage'), async (req: any, res) => {
   try {
     const { status } = req.body;
-    if (!status) return res.status(400).json({ error: 'Status is required' });
+    const allowed = ['Pending', 'Confirmed', 'Partially Delivered', 'Delivered', 'Cancelled'];
+    if (!status || !allowed.includes(status)) {
+      return res.status(400).json({ error: `Invalid status. Allowed: ${allowed.join(', ')}` });
+    }
 
-    const order = await ShopOrder.findByIdAndUpdate(req.params.id, { status }, { new: true });
+    const order = await ShopErpOrder.findByIdAndUpdate(
+      req.params.id,
+      { $set: { status } },
+      { new: true, runValidators: true }
+    );
     if (!order) return res.status(404).json({ error: 'Order not found' });
     res.json(order);
-  } catch (e: any) {
+  } catch {
     res.status(500).json({ error: 'Server error' });
   }
 });
 
-// ── POST /:id/deliveries — record partial/full delivery ────────────────────────
-router.post('/:id/deliveries', async (req: any, res) => {
+router.post('/:id/deliveries', requirePermission('orders:manage'), async (req: any, res) => {
   try {
-    const order = await ShopOrder.findById(req.params.id);
+    const order = await ShopErpOrder.findById(req.params.id);
     if (!order) return res.status(404).json({ error: 'Order not found' });
 
-    const { items, notes } = req.body; // array of { productId, quantity }
+    const { items, notes } = req.body;
     if (!items?.length) return res.status(400).json({ error: 'Delivered items array required' });
 
     for (const delItem of items) {
@@ -176,7 +169,6 @@ router.post('/:id/deliveries', async (req: any, res) => {
       }
     }
 
-    // Determine overall status
     const allDelivered = order.items.every((i: any) => (i.remainingQuantity || 0) <= 0);
     order.status = allDelivered ? 'Delivered' : 'Partially Delivered';
 
@@ -196,10 +188,9 @@ router.post('/:id/deliveries', async (req: any, res) => {
   }
 });
 
-// ── POST /:id/payments — record payment on order ──────────────────────────────
-router.post('/:id/payments', async (req: any, res) => {
+router.post('/:id/payments', requirePermission('orders:manage'), async (req: any, res) => {
   try {
-    const order = await ShopOrder.findById(req.params.id);
+    const order = await ShopErpOrder.findById(req.params.id);
     if (!order) return res.status(404).json({ error: 'Order not found' });
 
     const { amount, method, details } = req.body;
@@ -219,7 +210,7 @@ router.post('/:id/payments', async (req: any, res) => {
     await order.save();
 
     res.json(order);
-  } catch (e: any) {
+  } catch {
     res.status(500).json({ error: 'Server error' });
   }
 });

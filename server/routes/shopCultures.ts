@@ -13,14 +13,14 @@ import express from 'express';
 import { ShopCulture } from '../models/culture.js';
 import { ShopFarmer } from '../models/shopFarmer.js';
 import { Invoice } from '../db.js';
-import { authenticate, requireAnyAdmin } from '../middleware/auth.js';
+import { authenticate, requireAnyAdmin, requirePermission } from '../middleware/auth.js';
 import { logAudit } from '../utils/auditLog.js';
 
 const router = express.Router();
 router.use(authenticate);
 
 // ── POST / — start new culture cycle ──────────────────────────────────────────
-router.post('/', async (req: any, res) => {
+router.post('/', requirePermission('cultures:manage'), async (req: any, res) => {
   try {
     const { farmerId, startDate, notes, allowMultiple } = req.body;
     if (!farmerId) return res.status(400).json({ error: 'farmerId is required' });
@@ -70,7 +70,7 @@ router.post('/', async (req: any, res) => {
 });
 
 // ── GET / — list cultures ─────────────────────────────────────────────────────
-router.get('/', async (req, res) => {
+router.get('/', requirePermission('cultures:manage'), async (req, res) => {
   try {
     const filter: any = {};
     if (req.query.farmerId) filter.farmerId = req.query.farmerId;
@@ -86,7 +86,7 @@ router.get('/', async (req, res) => {
 });
 
 // ── GET /:id — single culture ─────────────────────────────────────────────────
-router.get('/:id', async (req, res) => {
+router.get('/:id', requirePermission('cultures:manage'), async (req, res) => {
   try {
     const culture = await ShopCulture.findById(req.params.id)
       .populate('farmerId', 'name phoneNumber village address');
@@ -98,7 +98,7 @@ router.get('/:id', async (req, res) => {
 });
 
 // ── PUT /:id/close — close culture ────────────────────────────────────────────
-router.put('/:id/close', requireAnyAdmin, async (req: any, res) => {
+router.put('/:id/close', requireAnyAdmin, requirePermission('cultures:manage'), async (req: any, res) => {
   try {
     const culture = await ShopCulture.findById(req.params.id);
     if (!culture) return res.status(404).json({ error: 'Culture not found' });
@@ -131,7 +131,7 @@ router.put('/:id/close', requireAnyAdmin, async (req: any, res) => {
 });
 
 // ── GET /:id/purchases — culture-wise purchase history ─────────────────────────
-router.get('/:id/purchases', async (req, res) => {
+router.get('/:id/purchases', requirePermission('cultures:manage'), async (req, res) => {
   try {
     const culture = await ShopCulture.findById(req.params.id);
     if (!culture) return res.status(404).json({ error: 'Culture not found' });

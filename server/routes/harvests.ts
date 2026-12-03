@@ -12,13 +12,13 @@
  */
 import express from 'express';
 import { HarvestDraft } from '../db.js';
-import { authenticate, requireAnyAdmin } from '../middleware/auth.js';
+import { authenticate, requireAnyAdmin, requirePermission } from '../middleware/auth.js';
 
 const router = express.Router();
 router.use(authenticate);
 
 // ── POST / – staff submits harvest draft ────────────────────────────────────
-router.post('/', async (req: any, res) => {
+router.post('/', requirePermission('harvests:submit'), async (req: any, res) => {
   try {
     const { farmerId, farmerName, pondId, weightKg, date, notes } = req.body;
 
@@ -47,7 +47,7 @@ router.post('/', async (req: any, res) => {
 });
 
 // ── GET / – owner lists all harvest drafts ──────────────────────────────────
-router.get('/', requireAnyAdmin, async (req, res) => {
+router.get('/', requireAnyAdmin, requirePermission('harvests:review'), async (req, res) => {
   try {
     const filter: any = {};
     if (req.query.status)   filter.status = req.query.status;
@@ -66,7 +66,7 @@ router.get('/', requireAnyAdmin, async (req, res) => {
 });
 
 // ── GET /:id ─────────────────────────────────────────────────────────────────
-router.get('/:id', requireAnyAdmin, async (req, res) => {
+router.get('/:id', requireAnyAdmin, requirePermission('harvests:review'), async (req, res) => {
   try {
     const draft = await HarvestDraft.findById(req.params.id);
     if (!draft) return res.status(404).json({ error: 'Harvest draft not found' });
@@ -77,7 +77,7 @@ router.get('/:id', requireAnyAdmin, async (req, res) => {
 });
 
 // ── PUT /:id/review – owner marks reviewed ──────────────────────────────────
-router.put('/:id/review', requireAnyAdmin, async (req: any, res) => {
+router.put('/:id/review', requireAnyAdmin, requirePermission('harvests:review'), async (req: any, res) => {
   try {
     const { reviewNotes, status, cultureId } = req.body;
     const allowedStatus = ['draft', 'reviewed', 'settled'];

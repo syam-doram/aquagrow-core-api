@@ -1,4 +1,6 @@
-// order.ts — Farmer Orders and Partial Deliveries
+// order.ts — Shop ERP Farmer Orders and Partial Deliveries
+// Uses distinct model identity `ShopErpOrder` and distinct collection `shoperporders`
+// so Mobile AquaShop `ShopOrder` (`shoporders` collection) never collides.
 import mongoose from 'mongoose';
 
 export type OrderStatus = 'Pending' | 'Confirmed' | 'Partially Delivered' | 'Delivered' | 'Cancelled';
@@ -21,7 +23,7 @@ const DeliveryRecordSchema = new mongoose.Schema(
   {
     deliveryNumber: { type: String },
     deliveryDate:   { type: Date, default: Date.now },
-    deliveredBy:    { type: String, required: true }, // staff id / name
+    deliveredBy:    { type: String, required: true },
     items: [
       {
         productId: { type: mongoose.Schema.Types.ObjectId, ref: 'Product', required: true },
@@ -44,7 +46,7 @@ const OrderPaymentSchema = new mongoose.Schema(
   { _id: true, timestamps: true }
 );
 
-const ShopOrderSchema = new mongoose.Schema(
+const ShopErpOrderSchema = new mongoose.Schema(
   {
     orderId:              { type: String, unique: true, required: true }, // ORD-YYYYMMDD-XXX
     farmerId:             { type: String, required: true, index: true },
@@ -66,11 +68,11 @@ const ShopOrderSchema = new mongoose.Schema(
     notes:          { type: String },
     createdBy:      { type: String, required: true },
   },
-  { timestamps: true, collection: 'shoporders' }
+  { timestamps: true, collection: 'shoperporders' }
 );
 
-ShopOrderSchema.index({ farmerId: 1, status: 1 });
-ShopOrderSchema.index({ orderDate: -1 });
+ShopErpOrderSchema.index({ farmerId: 1, status: 1 });
+ShopErpOrderSchema.index({ orderDate: -1 });
 
-export const ShopOrder =
-  mongoose.models['ShopOrder'] ?? mongoose.model('ShopOrder', ShopOrderSchema);
+export const ShopErpOrder =
+  mongoose.models['ShopErpOrder'] ?? mongoose.model('ShopErpOrder', ShopErpOrderSchema);

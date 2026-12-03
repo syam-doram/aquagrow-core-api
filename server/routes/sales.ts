@@ -17,14 +17,14 @@ import { Invoice, Payment, Product, LedgerEntry } from '../db.js';
 import { StockMovement } from '../models/stockMovement.js';
 import { SaleReturn } from '../models/saleReturn.js';
 import { ShopFarmer } from '../models/shopFarmer.js';
-import { authenticate, requireAnyAdmin } from '../middleware/auth.js';
+import { authenticate, requireAnyAdmin, requirePermission } from '../middleware/auth.js';
 import { logAudit } from '../utils/auditLog.js';
 
 const router = express.Router();
 router.use(authenticate);
 
 // ── GET /calendar — daily sales calendar breakdown ───────────────────────────
-router.get('/calendar', async (req, res) => {
+router.get('/calendar', requirePermission('sales:view'), async (req, res) => {
   try {
     const fromStr = (req.query.from as string) || new Date(Date.now() - 30 * 24 * 3600 * 1000).toISOString().slice(0, 10);
     const toStr = (req.query.to as string) || new Date().toISOString().slice(0, 10);
@@ -131,7 +131,7 @@ router.get('/calendar', async (req, res) => {
 });
 
 // ── GET /daily/:date — detailed breakdown for a specific date ─────────────────
-router.get('/daily/:date', async (req, res) => {
+router.get('/daily/:date', requirePermission('sales:view'), async (req, res) => {
   try {
     const { date } = req.params;
     const start = new Date(`${date}T00:00:00.000Z`);
@@ -176,7 +176,7 @@ router.get('/daily/:date', async (req, res) => {
 });
 
 // ── GET / — list bills ────────────────────────────────────────────────────────
-router.get('/', async (req, res) => {
+router.get('/', requirePermission('sales:view'), async (req, res) => {
   try {
     const filter: any = {};
     if (req.query.farmerId) filter.farmerId = req.query.farmerId;
@@ -198,7 +198,7 @@ router.get('/', async (req, res) => {
 });
 
 // ── GET /:id — single bill ────────────────────────────────────────────────────
-router.get('/:id', async (req, res) => {
+router.get('/:id', requirePermission('sales:view'), async (req, res) => {
   try {
     const invoice = await Invoice.findById(req.params.id)
       .populate('items.productId', 'name code unit category company');
@@ -214,7 +214,7 @@ router.get('/:id', async (req, res) => {
 });
 
 // ── POST / — create bill with immutable snapshots & transactional stock deduction ─
-router.post('/', async (req: any, res) => {
+router.post('/', requirePermission('sales:create'), async (req: any, res) => {
   const session = await mongoose.startSession();
   session.startTransaction();
 
@@ -260,7 +260,12 @@ router.post('/', async (req: any, res) => {
         return res.status(422).json({ error: `Product "${product.name}" has no approved selling rate.` });
       }
 
-      const discountPct = Math.min(clientItem.discountPercent || 0, product.sellingDiscountPercent || 0);
+      const requestedDiscount = Math.max(0, Number(clientItem.discountPercent) || 0);
+      const maxDiscount = product.sellingDiscountPercent || 0;
+      const canOverrideDiscount = Boolean(req.userPermissions?.has('sales:discount:override'));
+      const discountPct = canOverrideDiscount
+        ? Math.min(100, requestedDiscount)
+        : Math.min(requestedDiscount, maxDiscount);
       const lineTotal = Math.round(rate * (1 - discountPct / 100) * clientItem.quantity * 100) / 100;
       totalAmount += lineTotal;
 
@@ -361,7 +366,7 @@ router.post('/', async (req: any, res) => {
 });
 
 // ── POST /:id/returns — sales return with stock reversal ───────────────────────
-router.post('/:id/returns', requireAnyAdmin, async (req: any, res) => {
+router.post('/:id/returns', requireAnyAdmin, requirePermission('sales:return'), async (req: any, res) => {
   const session = await mongoose.startSession();
   session.startTransaction();
 
@@ -471,7 +476,7 @@ router.post('/:id/returns', requireAnyAdmin, async (req: any, res) => {
 });
 
 // ── POST /:id/cancel — cancel bill with full stock restoration ────────────────
-router.post('/:id/cancel', requireAnyAdmin, async (req: any, res) => {
+router.post('/:id/cancel', requireAnyAdmin, requirePermission('sales:cancel'), async (req: any, res) => {
   const session = await mongoose.startSession();
   session.startTransaction();
 

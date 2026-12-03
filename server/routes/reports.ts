@@ -1,27 +1,24 @@
 /**
  * Shop Reports Route
- * Mounted at /api/shop/reports
- *
- * GET /api/shop/reports/sales     — sales breakdown
- * GET /api/shop/reports/purchases — purchase summary & landed costs
- * GET /api/shop/reports/stock     — stock valuation & inventory
- * GET /api/shop/reports/expenses  — transport & labour expense analysis
- * GET /api/shop/reports/credit    — farmer credit & aging balances
- * GET /api/shop/reports/profit    — estimated profit & margins (financial roles only)
+ * Mounted at /api/shop/reports and /api/reports
  */
 import express from 'express';
-import { Invoice, Payment, Product, Batch } from '../db.js';
+import { Invoice, Product } from '../db.js';
 import { PurchaseOrder } from '../models/purchaseOrder.js';
 import { PurchaseExpense } from '../models/purchaseExpense.js';
 import { ShopFarmer } from '../models/shopFarmer.js';
-import { authenticate, requireAnyAdmin } from '../middleware/auth.js';
+import {
+  authenticate,
+  requireAnyAdmin,
+  requireFinancialAccess,
+  requirePermission,
+} from '../middleware/auth.js';
 import { isFinancialAuthorized } from '../utils/serializer.js';
 
 const router = express.Router();
-router.use(authenticate);
+router.use(authenticate, requireAnyAdmin);
 
-// ── GET /sales — sales reports ────────────────────────────────────────────────
-router.get('/sales', async (req, res) => {
+router.get('/sales', requirePermission('finance:reports:view'), async (req, res) => {
   try {
     const fromStr = (req.query.from as string) || new Date(Date.now() - 30 * 24 * 3600 * 1000).toISOString().slice(0, 10);
     const toStr = (req.query.to as string) || new Date().toISOString().slice(0, 10);
@@ -51,13 +48,12 @@ router.get('/sales', async (req, res) => {
       totalSales,
       categoryBreakdown: categoryTotals,
     });
-  } catch (e: any) {
+  } catch {
     res.status(500).json({ error: 'Server error' });
   }
 });
 
-// ── GET /purchases — purchase cost & volume ───────────────────────────────────
-router.get('/purchases', requireAnyAdmin, async (req, res) => {
+router.get('/purchases', requireAnyAdmin, requireFinancialAccess, requirePermission('purchases:rates:view'), async (req, res) => {
   try {
     const fromStr = (req.query.from as string) || new Date(Date.now() - 90 * 24 * 3600 * 1000).toISOString().slice(0, 10);
     const toStr = (req.query.to as string) || new Date().toISOString().slice(0, 10);
@@ -81,13 +77,12 @@ router.get('/purchases', requireAnyAdmin, async (req, res) => {
       totalReceivedAmount,
       pos,
     });
-  } catch (e: any) {
+  } catch {
     res.status(500).json({ error: 'Server error' });
   }
 });
 
-// ── GET /stock — stock valuation report ────────────────────────────────────────
-router.get('/stock', async (req, res) => {
+router.get('/stock', requirePermission('finance:reports:view'), async (req, res) => {
   try {
     const products = await Product.find({ isActive: true })
       .select('name code category unit packSize stockQuantity mrp approvedSellingRate purchaseRate');
@@ -127,13 +122,12 @@ router.get('/stock', async (req, res) => {
       ...(isFinancial ? { totalValuationPurchase } : {}),
       inventory,
     });
-  } catch (e: any) {
+  } catch {
     res.status(500).json({ error: 'Server error' });
   }
 });
 
-// ── GET /expenses — transport & labour expenses report ─────────────────────────
-router.get('/expenses', requireAnyAdmin, async (req, res) => {
+router.get('/expenses', requireAnyAdmin, requireFinancialAccess, requirePermission('purchases:expenses'), async (req, res) => {
   try {
     const fromStr = (req.query.from as string) || new Date(Date.now() - 30 * 24 * 3600 * 1000).toISOString().slice(0, 10);
     const toStr = (req.query.to as string) || new Date().toISOString().slice(0, 10);
@@ -163,13 +157,12 @@ router.get('/expenses', requireAnyAdmin, async (req, res) => {
       byCategory,
       expenses,
     });
-  } catch (e: any) {
+  } catch {
     res.status(500).json({ error: 'Server error' });
   }
 });
 
-// ── GET /credit — farmer credit report ─────────────────────────────────────────
-router.get('/credit', async (req, res) => {
+router.get('/credit', requirePermission('finance:reports:view'), async (_req, res) => {
   try {
     const farmers = await ShopFarmer.find({ isActive: true, totalCredit: { $gt: 0 } })
       .select('name phoneNumber village totalCredit updatedAt')
@@ -182,18 +175,13 @@ router.get('/credit', async (req, res) => {
       totalOutstanding,
       farmers,
     });
-  } catch (e: any) {
+  } catch {
     res.status(500).json({ error: 'Server error' });
   }
 });
 
-// ── GET /profit — profit analysis (financial roles only) ──────────────────────
-router.get('/profit', requireAnyAdmin, async (req, res) => {
+router.get('/profit', requireAnyAdmin, requireFinancialAccess, requirePermission('finance:profit:view'), async (req, res) => {
   try {
-    if (!isFinancialAuthorized(req.user?.role)) {
-      return res.status(403).json({ error: 'Access denied: confidential financial data.' });
-    }
-
     const fromStr = (req.query.from as string) || new Date(Date.now() - 30 * 24 * 3600 * 1000).toISOString().slice(0, 10);
     const toStr = (req.query.to as string) || new Date().toISOString().slice(0, 10);
 
@@ -231,7 +219,7 @@ router.get('/profit', requireAnyAdmin, async (req, res) => {
       grossProfit,
       grossMarginPercent,
     });
-  } catch (e: any) {
+  } catch {
     res.status(500).json({ error: 'Server error' });
   }
 });

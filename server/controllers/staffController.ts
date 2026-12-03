@@ -35,8 +35,8 @@ export const staffLogin = async (req: any, res: any) => {
       return res.status(403).json({ error: 'Access denied for this portal' });
 
     const id = user._id.toString();
-    const access = signAccess({ id, role: user.role, tenantId: user.tenantId, col: 'admin' });
-    const refresh = signRefresh({ id, col: 'admin' });
+    const access = signAccess({ id, role: user.role, tenantId: user.tenantId, col: 'staff' });
+    const refresh = signRefresh({ id, col: 'staff' });
     await saveRefreshToken(id, refresh);
 
     const { password: _, ...safeUser } = user.toObject();
@@ -117,20 +117,59 @@ export const getStaff = async (req: any, res: any) => {
 /** Update staff */
 export const updateStaff = async (req: any, res: any) => {
   try {
-    const updates: any = { ...req.body };
-    // Prevent escalation to owner from non-owner
-    if (updates.role === ROLES.OWNER && req.user.role !== ROLES.OWNER)
-      return res.status(403).json({ error: 'Only owner can assign owner role' });
-    // Hash password if being reset
-    if (updates.password) {
-      updates.password = await hashPassword(updates.password);
-    }
     const before = await AdminUser.findById(req.params.id);
     if (!before) return res.status(404).json({ error: 'Staff not found' });
-    const after = await AdminUser.findByIdAndUpdate(req.params.id, updates, { new: true }).select('-password');
+
+    const { name, email, role, tenantId, active, password } = req.body;
+    const updates: Record<string, any> = {};
+
+    if (name !== undefined) {
+      if (!String(name).trim()) return res.status(400).json({ error: 'name cannot be empty' });
+      updates.name = String(name).trim();
+    }
+    if (email !== undefined) {
+      const normalized = String(email).toLowerCase().trim();
+      if (!normalized) return res.status(400).json({ error: 'email cannot be empty' });
+      updates.email = normalized;
+    }
+    if (role !== undefined) {
+      const allowedStaffModelRoles = [
+        ROLES.OWNER, ROLES.STOCK_STAFF, ROLES.BILLING_STAFF, ROLES.SHOP_MANAGER,
+        ROLES.INVENTORY_ADMIN, ROLES.SALES_ADMIN, ROLES.FINANCE_ADMIN,
+        ROLES.OPERATIONS_ADMIN, ROLES.SUPPORT_ADMIN, ROLES.HR_ADMIN, ROLES.TECHNICAL_ADMIN,
+        ROLES.SUPER_ADMIN,
+      ];
+      if (!allowedStaffModelRoles.includes(role)) {
+        return res.status(400).json({ error: 'Invalid role: ' + role });
+      }
+      // Prevent privilege escalation to owner/super_admin from non-owner/super_admin callers
+      if ([ROLES.OWNER, ROLES.SUPER_ADMIN].includes(role) && ![ROLES.OWNER, ROLES.SUPER_ADMIN, ROLES.ADMIN].includes(req.user.role)) {
+        return res.status(403).json({ error: 'Only owner or super_admin can assign this role' });
+      }
+      updates.role = role;
+    }
+    if (tenantId !== undefined) {
+      updates.tenantId = tenantId ? String(tenantId).trim() : undefined;
+    }
+    if (active !== undefined) {
+      updates.active = Boolean(active);
+    }
+    if (password !== undefined && String(password).length > 0) {
+      if (String(password).length < 6) {
+        return res.status(400).json({ error: 'Password must be at least 6 characters' });
+      }
+      updates.password = await hashPassword(String(password));
+    }
+
+    const after = await AdminUser.findByIdAndUpdate(
+      req.params.id,
+      { $set: updates },
+      { new: true, runValidators: true }
+    ).select('-password');
     res.json(after);
   } catch (e: any) {
     console.error('[updateStaff]', e);
+    if (e.code === 11000) return res.status(409).json({ error: 'Email already in use' });
     res.status(500).json({ error: 'Server error' });
   }
 };

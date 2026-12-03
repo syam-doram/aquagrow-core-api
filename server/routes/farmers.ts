@@ -10,13 +10,13 @@
 import express from 'express';
 import bcrypt from 'bcryptjs';
 import { User as UserMongo } from '../db.js';
-import { authenticate, requireAnyAdmin } from '../middleware/auth.js';
+import { authenticate, requireAnyAdmin, requirePermission } from '../middleware/auth.js';
 
 const router = express.Router();
 router.use(authenticate);
 
-// ── GET / — farmer list for billing dropdowns ─────────────────────────────────
-router.get('/', async (req, res) => {
+// ── GET / — farmer list (ERP access required; mobile farmers/providers denied) ─
+router.get('/', requirePermission('farmers:view'), async (req, res) => {
   try {
     const filter: any = { role: 'farmer' };
     if (req.query.q) {
@@ -35,19 +35,19 @@ router.get('/', async (req, res) => {
 });
 
 // ── GET /:id ──────────────────────────────────────────────────────────────────
-router.get('/:id', async (req, res) => {
+router.get('/:id', requirePermission('farmers:view'), async (req, res) => {
   try {
     const farmer = await (UserMongo as any).findOne({ _id: req.params.id, role: 'farmer' })
       .select('name phoneNumber email location farmSize createdAt');
     if (!farmer) return res.status(404).json({ error: 'Farmer not found' });
     res.json(farmer);
-  } catch (e: any) {
+  } catch {
     res.status(500).json({ error: 'Server error' });
   }
 });
 
-// ── POST / — register new farmer (staff + admin) ──────────────────────────────
-router.post('/', async (req: any, res) => {
+// ── POST / — register new mobile farmer via staff/admin ──────────────────────
+router.post('/', requirePermission('farmers:create'), async (req: any, res) => {
   try {
     const { name, phoneNumber, email, location, farmSize, password } = req.body;
     if (!name?.trim())        return res.status(400).json({ error: 'Name is required' });
@@ -87,7 +87,7 @@ router.post('/', async (req: any, res) => {
 });
 
 // ── PUT /:id — update farmer details (admin only) ─────────────────────────────
-router.put('/:id', requireAnyAdmin, async (req: any, res) => {
+router.put('/:id', requireAnyAdmin, requirePermission('farmers:edit'), async (req: any, res) => {
   try {
     const { name, phoneNumber, email, location, farmSize } = req.body;
     const update: any = {};

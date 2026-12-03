@@ -1,32 +1,31 @@
 /**
  * Suppliers Route — ERP supplier management
- * Mounted at /api/suppliers in index.ts
- *
- * GET    /api/suppliers              — list active suppliers (q=search)
- * GET    /api/suppliers/:id          — single supplier
- * POST   /api/suppliers              — create supplier (requireAnyAdmin)
- * PUT    /api/suppliers/:id          — update supplier (requireAnyAdmin)
- * DELETE /api/suppliers/:id          — soft delete, isActive=false (requireSuperAdmin)
- * GET    /api/suppliers/:id/ledger   — PO-based ledger for supplier
+ * Mounted at /api/suppliers and /api/shop/suppliers in index.ts
  */
 import express from 'express';
 import { Supplier } from '../models/supplier.js';
 import { PurchaseOrder } from '../models/purchaseOrder.js';
-import { authenticate, requireAnyAdmin, requireSuperAdmin } from '../middleware/auth.js';
+import {
+  authenticate,
+  requireAnyAdmin,
+  requireFinancialAccess,
+  requirePermission,
+  requireSuperAdmin,
+} from '../middleware/auth.js';
+import { serializeSupplier, serializeSuppliers } from '../utils/serializer.js';
 
 const router = express.Router();
 router.use(authenticate);
 
-// ── GET / — list active suppliers ─────────────────────────────────────────────
-router.get('/', async (req, res) => {
+// ── GET / — list active suppliers (financial details stripped for staff) ───────
+router.get('/', requirePermission('purchases:view'), async (req: any, res) => {
   try {
     const filter: any = { isActive: true };
     if (req.query.q) {
-      const regex = new RegExp(String(req.query.q), 'i');
-      filter.$or = [{ name: regex }, { phoneNumber: regex }];
+      filter.name = new RegExp(String(req.query.q), 'i');
     }
     const suppliers = await Supplier.find(filter).sort({ name: 1 });
-    res.json(suppliers);
+    res.json(serializeSuppliers(suppliers, req.user?.role));
   } catch (e: any) {
     console.error('[suppliers GET]', e);
     res.status(500).json({ error: 'Server error' });
@@ -34,18 +33,18 @@ router.get('/', async (req, res) => {
 });
 
 // ── GET /:id — single supplier ────────────────────────────────────────────────
-router.get('/:id', async (req, res) => {
+router.get('/:id', requirePermission('purchases:view'), async (req: any, res) => {
   try {
     const supplier = await Supplier.findById(req.params.id);
     if (!supplier) return res.status(404).json({ error: 'Supplier not found' });
-    res.json(supplier);
-  } catch (e: any) {
+    res.json(serializeSupplier(supplier, req.user?.role));
+  } catch {
     res.status(500).json({ error: 'Server error' });
   }
 });
 
-// ── GET /:id/ledger — supplier purchase ledger ────────────────────────────────
-router.get('/:id/ledger', requireAnyAdmin, async (req, res) => {
+// ── GET /:id/ledger — financial ledger (financial roles only) ─────────────────
+router.get('/:id/ledger', requireAnyAdmin, requireFinancialAccess, requirePermission('purchases:rates:view'), async (req, res) => {
   try {
     const supplier = await Supplier.findById(req.params.id);
     if (!supplier) return res.status(404).json({ error: 'Supplier not found' });
@@ -55,13 +54,10 @@ router.get('/:id/ledger', requireAnyAdmin, async (req, res) => {
       .sort({ orderDate: -1 });
 
     const totalPurchased = pos.reduce((sum, po) => sum + (po.totalExpectedAmount || 0), 0);
-
-    // Paid = POs with paymentStatus 'paid'; partial = estimate from PO amounts
     const totalPaid = pos.reduce((sum, po) => {
       if (po.paymentStatus === 'paid') return sum + (po.totalExpectedAmount || 0);
       return sum;
     }, 0);
-
     const outstanding = totalPurchased - totalPaid;
 
     res.json({
@@ -85,13 +81,13 @@ router.get('/:id/ledger', requireAnyAdmin, async (req, res) => {
 });
 
 // ── POST / — create supplier ──────────────────────────────────────────────────
-router.post('/', requireAnyAdmin, async (req: any, res) => {
+router.post('/', requireAnyAdmin, requirePermission('purchases:create'), async (req: any, res) => {
   try {
     const { name, phoneNumber, email, address, gstin, notes } = req.body;
     if (!name) return res.status(400).json({ error: 'name is required' });
 
     const supplier = await Supplier.create({
-      name,
+      name: String(name).trim(),
       phoneNumber,
       email,
       address,
@@ -107,12 +103,21 @@ router.post('/', requireAnyAdmin, async (req: any, res) => {
 });
 
 // ── PUT /:id — update supplier ────────────────────────────────────────────────
-router.put('/:id', requireAnyAdmin, async (req, res) => {
+router.put('/:id', requireAnyAdmin, requirePermission('purchases:create'), async (req, res) => {
   try {
     const { name, phoneNumber, email, address, gstin, notes, isActive } = req.body;
+    const updates: Record<string, any> = {};
+    if (name !== undefined) updates.name = String(name).trim();
+    if (phoneNumber !== undefined) updates.phoneNumber = phoneNumber;
+    if (email !== undefined) updates.email = email;
+    if (address !== undefined) updates.address = address;
+    if (gstin !== undefined) updates.gstin = gstin;
+    if (notes !== undefined) updates.notes = notes;
+    if (isActive !== undefined) updates.isActive = Boolean(isActive);
+
     const supplier = await Supplier.findByIdAndUpdate(
       req.params.id,
-      { name, phoneNumber, email, address, gstin, notes, isActive },
+      { $set: updates },
       { new: true, runValidators: true }
     );
     if (!supplier) return res.status(404).json({ error: 'Supplier not found' });
@@ -123,12 +128,12 @@ router.put('/:id', requireAnyAdmin, async (req, res) => {
   }
 });
 
-// ── DELETE /:id — soft delete (superAdmin only) ───────────────────────────────
+// ── DELETE /:id — soft delete (superAdmin/owner only) ─────────────────────────
 router.delete('/:id', requireSuperAdmin, async (req, res) => {
   try {
     const supplier = await Supplier.findByIdAndUpdate(
       req.params.id,
-      { isActive: false },
+      { $set: { isActive: false } },
       { new: true }
     );
     if (!supplier) return res.status(404).json({ error: 'Supplier not found' });

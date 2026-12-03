@@ -10,7 +10,7 @@
  */
 import express from 'express';
 import { DayClose, Product } from '../db.js';
-import { authenticate, requireAnyAdmin } from '../middleware/auth.js';
+import { authenticate, requireAnyAdmin, requirePermission } from '../middleware/auth.js';
 
 const router = express.Router();
 router.use(authenticate);
@@ -95,7 +95,7 @@ async function normalize(doc: any) {
 }
 
 // ── GET /pending – MUST be before /:id ──────────────────────────────────────
-router.get('/pending', requireAnyAdmin, async (_req, res) => {
+router.get('/pending', requireAnyAdmin, requirePermission('dayclose:approve'), async (_req, res) => {
   try {
     const docs = await DayClose.find({ isApproved: false, isRejected: { $ne: true } })
       .sort({ date: -1 });
@@ -108,7 +108,7 @@ router.get('/pending', requireAnyAdmin, async (_req, res) => {
 });
 
 // ── GET / ───────────────────────────────────────────────────────────────────
-router.get('/', requireAnyAdmin, async (req, res) => {
+router.get('/', requireAnyAdmin, requirePermission('dayclose:approve'), async (req, res) => {
   try {
     const filter: any = {};
     if (req.query.isApproved !== undefined) filter.isApproved = req.query.isApproved === 'true';
@@ -127,7 +127,7 @@ router.get('/', requireAnyAdmin, async (req, res) => {
 });
 
 // ── POST / – staff submits day close ────────────────────────────────────────
-router.post('/', async (req: any, res) => {
+router.post('/', requirePermission('dayclose:submit'), async (req: any, res) => {
   try {
     const {
       date,
@@ -185,7 +185,7 @@ router.post('/', async (req: any, res) => {
 });
 
 // ── PUT /:id/approve ─────────────────────────────────────────────────────────
-router.put('/:id/approve', requireAnyAdmin, async (req: any, res) => {
+router.put('/:id/approve', requireAnyAdmin, requirePermission('dayclose:approve'), async (req: any, res) => {
   try {
     const doc = await DayClose.findById(req.params.id);
     if (!doc) return res.status(404).json({ error: 'Day close not found' });
@@ -205,7 +205,7 @@ router.put('/:id/approve', requireAnyAdmin, async (req: any, res) => {
 });
 
 // ── PUT /:id/reject ──────────────────────────────────────────────────────────
-router.put('/:id/reject', requireAnyAdmin, async (req: any, res) => {
+router.put('/:id/reject', requireAnyAdmin, requirePermission('dayclose:approve'), async (req: any, res) => {
   try {
     const doc = await DayClose.findById(req.params.id);
     if (!doc) return res.status(404).json({ error: 'Day close not found' });

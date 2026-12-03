@@ -3,43 +3,60 @@
  * Mounted at /api/shop/roles
  *
  * GET /api/shop/roles             — list configurable roles
- * POST /api/shop/roles            — create custom role (super_admin)
- * PUT  /api/shop/roles/:id        — update role permissions (super_admin)
+ * POST /api/shop/roles            — create custom role (super_admin/owner)
+ * PUT  /api/shop/roles/:id        — update role permissions (super_admin/owner)
  * GET  /api/shop/permissions      — list all available permission keys
- * PUT  /api/shop/users/:id/roles  — assign roles to staff user
+ * PUT  /api/shop/users/:id/roles  — assign role to staff user
  */
 import express from 'express';
-import { ShopRole, ALL_SYSTEM_PERMISSIONS } from '../models/role.js';
+import { ShopRole, ALL_SYSTEM_PERMISSIONS, DEFAULT_ROLE_PERMISSIONS } from '../models/role.js';
 import { AdminUser } from '../models/adminUser.js';
-import { authenticate, requireSuperAdmin } from '../middleware/auth.js';
+import { ROLES } from '../constants/roles.js';
+import {
+  authenticate,
+  invalidateRolePermissionCache,
+  requireAnyAdmin,
+  requireSuperAdmin,
+} from '../middleware/auth.js';
 import { logAudit } from '../utils/auditLog.js';
 
 const router = express.Router();
 router.use(authenticate);
 
+const VALID_PERMISSION_SET = new Set<string>(ALL_SYSTEM_PERMISSIONS);
+
+function sanitizePermissions(input: unknown): string[] | null {
+  if (!Array.isArray(input)) return null;
+  const filtered = input
+    .map(p => String(p).trim())
+    .filter(p => VALID_PERMISSION_SET.has(p));
+  return [...new Set(filtered)];
+}
+
 // ── GET / — list roles ────────────────────────────────────────────────────────
-router.get('/', async (_req, res) => {
+router.get('/', requireAnyAdmin, async (_req, res) => {
   try {
     let roles = await ShopRole.find().sort({ name: 1 });
     if (!roles.length) {
-      // Seed default initial system roles if empty
       const defaultRoles = [
-        { name: 'Super Admin', roleKey: 'super_admin', isSystem: true, permissions: ALL_SYSTEM_PERMISSIONS },
-        { name: 'Shop Admin', roleKey: 'shop_admin', isSystem: true, permissions: ALL_SYSTEM_PERMISSIONS.filter(p => !p.startsWith('roles:')) },
-        { name: 'Accountant', roleKey: 'finance_admin', isSystem: true, permissions: ['sales:view', 'purchases:view', 'purchases:rates:view', 'finance:ledger:view', 'finance:reports:view', 'finance:profit:view'] },
-        { name: 'Billing Staff / Cashier', roleKey: 'billing_staff', isSystem: true, permissions: ['sales:view', 'sales:create', 'farmers:view', 'farmers:create', 'products:view'] },
-        { name: 'Stock Staff / Warehouse', roleKey: 'stock_staff', isSystem: true, permissions: ['products:view', 'products:create', 'purchases:receive', 'purchases:view'] },
+        { name: 'Super Admin', roleKey: 'super_admin', isSystem: true, permissions: DEFAULT_ROLE_PERMISSIONS.super_admin },
+        { name: 'Owner', roleKey: 'owner', isSystem: true, permissions: DEFAULT_ROLE_PERMISSIONS.owner },
+        { name: 'Shop Admin', roleKey: 'shop_admin', isSystem: true, permissions: DEFAULT_ROLE_PERMISSIONS.shop_admin },
+        { name: 'Accountant', roleKey: 'finance_admin', isSystem: true, permissions: DEFAULT_ROLE_PERMISSIONS.finance_admin },
+        { name: 'Shop Manager', roleKey: 'shop_manager', isSystem: true, permissions: DEFAULT_ROLE_PERMISSIONS.shop_manager },
+        { name: 'Billing Staff / Cashier', roleKey: 'billing_staff', isSystem: true, permissions: DEFAULT_ROLE_PERMISSIONS.billing_staff },
+        { name: 'Stock Staff / Warehouse', roleKey: 'stock_staff', isSystem: true, permissions: DEFAULT_ROLE_PERMISSIONS.stock_staff },
       ];
       roles = await ShopRole.insertMany(defaultRoles);
     }
     res.json(roles);
-  } catch (e: any) {
+  } catch {
     res.status(500).json({ error: 'Server error' });
   }
 });
 
 // ── GET /permissions — list system permissions ────────────────────────────────
-router.get('/permissions', async (_req, res) => {
+router.get('/permissions', requireAnyAdmin, async (_req, res) => {
   res.json({ permissions: ALL_SYSTEM_PERMISSIONS });
 });
 
@@ -49,13 +66,20 @@ router.post('/', requireSuperAdmin, async (req: any, res) => {
     const { name, roleKey, description, permissions } = req.body;
     if (!name || !roleKey) return res.status(400).json({ error: 'name and roleKey are required' });
 
+    const cleanPerms = permissions !== undefined ? sanitizePermissions(permissions) : [];
+    if (permissions !== undefined && cleanPerms === null) {
+      return res.status(400).json({ error: 'permissions must be an array of valid permission strings' });
+    }
+
     const role = await ShopRole.create({
-      name,
-      roleKey,
-      description,
-      permissions: permissions || [],
+      name: String(name).trim(),
+      roleKey: String(roleKey).trim(),
+      description: description ? String(description).trim() : undefined,
+      permissions: cleanPerms || [],
       isSystem: false,
     });
+
+    invalidateRolePermissionCache();
 
     await logAudit({
       tenantId: req.user.tenantId || 'shop',
@@ -78,14 +102,28 @@ router.post('/', requireSuperAdmin, async (req: any, res) => {
 router.put('/:id', requireSuperAdmin, async (req: any, res) => {
   try {
     const { name, description, permissions, isActive } = req.body;
+    const updates: Record<string, any> = {};
+    if (name !== undefined) updates.name = String(name).trim();
+    if (description !== undefined) updates.description = String(description).trim();
+    if (isActive !== undefined) updates.isActive = Boolean(isActive);
+    if (permissions !== undefined) {
+      const cleanPerms = sanitizePermissions(permissions);
+      if (cleanPerms === null) {
+        return res.status(400).json({ error: 'permissions must be an array' });
+      }
+      updates.permissions = cleanPerms;
+    }
+
     const role = await ShopRole.findByIdAndUpdate(
       req.params.id,
-      { name, description, permissions, isActive },
-      { new: true }
+      { $set: updates },
+      { new: true, runValidators: true }
     );
     if (!role) return res.status(404).json({ error: 'Role not found' });
+
+    invalidateRolePermissionCache();
     res.json(role);
-  } catch (e: any) {
+  } catch {
     res.status(500).json({ error: 'Server error' });
   }
 });
@@ -95,8 +133,15 @@ router.put('/users/:id/roles', requireSuperAdmin, async (req: any, res) => {
   try {
     const { role } = req.body;
     if (!role) return res.status(400).json({ error: 'Role is required' });
+    if (!Object.values(ROLES).includes(role)) {
+      return res.status(400).json({ error: 'Invalid role: ' + role });
+    }
 
-    const user = await AdminUser.findByIdAndUpdate(req.params.id, { role }, { new: true });
+    const user = await AdminUser.findByIdAndUpdate(
+      req.params.id,
+      { $set: { role } },
+      { new: true, runValidators: true }
+    ).select('-password');
     if (!user) return res.status(404).json({ error: 'User not found' });
 
     await logAudit({
@@ -110,7 +155,7 @@ router.put('/users/:id/roles', requireSuperAdmin, async (req: any, res) => {
     });
 
     res.json({ message: 'User role updated', user });
-  } catch (e: any) {
+  } catch {
     res.status(500).json({ error: 'Server error' });
   }
 });

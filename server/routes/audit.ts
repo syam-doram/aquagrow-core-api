@@ -6,12 +6,12 @@
  */
 import express from 'express';
 import { AuditLog } from '../utils/auditLog.js';
-import { authenticate, requireAnyAdmin } from '../middleware/auth.js';
+import { authenticate, requireAnyAdmin, requirePermission } from '../middleware/auth.js';
 
 const router = express.Router();
 router.use(authenticate);
 
-router.get('/', requireAnyAdmin, async (req, res) => {
+router.get('/', requireAnyAdmin, requirePermission('audit:view'), async (req, res) => {
   try {
     const filter: any = {};
     if (req.query.action)     filter.action = req.query.action;

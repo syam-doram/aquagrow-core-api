@@ -12,18 +12,24 @@ import express from 'express';
 import { Receipt, Product, Batch } from '../db.js';
 import { StockMovement } from '../models/stockMovement.js';
 import { normaliseQuantity } from '../utils/unitConversion.js';
-import { authenticate, requireAnyAdmin } from '../middleware/auth.js';
+import {
+  authenticate,
+  requireAnyAdmin,
+  requireFinancialAccess,
+  requirePermission,
+} from '../middleware/auth.js';
+import { serializeReceipt, serializeReceipts } from '../utils/serializer.js';
 
 const router = express.Router();
 router.use(authenticate);
 
 // ── GET /pending-costing — MUST be before /:id ────────────────────────────────
-router.get('/pending-costing', requireAnyAdmin, async (_req, res) => {
+router.get('/pending-costing', requireAnyAdmin, requirePermission('purchases:view'), async (req: any, res) => {
   try {
     const receipts = await Receipt.find({ purchaseCostPending: true })
       .populate('items.productId', 'name code unit category company')
       .sort({ createdAt: -1 });
-    res.json(receipts);
+    res.json(serializeReceipts(receipts, req.user?.role));
   } catch (e: any) {
     console.error('[receipts/pending-costing]', e);
     res.status(500).json({ error: 'Server error' });
@@ -31,7 +37,7 @@ router.get('/pending-costing', requireAnyAdmin, async (_req, res) => {
 });
 
 // ── GET / ─────────────────────────────────────────────────────────────────────
-router.get('/', requireAnyAdmin, async (req, res) => {
+router.get('/', requireAnyAdmin, requirePermission('purchases:view'), async (req: any, res) => {
   try {
     const filter: any = {};
     if (req.query.pending === 'true') filter.purchaseCostPending = true;
@@ -40,7 +46,7 @@ router.get('/', requireAnyAdmin, async (req, res) => {
     const receipts = await Receipt.find(filter)
       .populate('items.productId', 'name code unit category company')
       .sort({ createdAt: -1 });
-    res.json(receipts);
+    res.json(serializeReceipts(receipts, req.user?.role));
   } catch (e: any) {
     console.error('[receipts GET]', e);
     res.status(500).json({ error: 'Server error' });
@@ -48,19 +54,19 @@ router.get('/', requireAnyAdmin, async (req, res) => {
 });
 
 // ── GET /:id ──────────────────────────────────────────────────────────────────
-router.get('/:id', requireAnyAdmin, async (req, res) => {
+router.get('/:id', requireAnyAdmin, requirePermission('purchases:view'), async (req: any, res) => {
   try {
     const receipt = await Receipt.findById(req.params.id)
       .populate('items.productId', 'name code unit category company');
     if (!receipt) return res.status(404).json({ error: 'Receipt not found' });
-    res.json(receipt);
-  } catch (e: any) {
+    res.json(serializeReceipt(receipt, req.user?.role));
+  } catch {
     res.status(500).json({ error: 'Server error' });
   }
 });
 
 // ── POST / — staff creates stock inward ───────────────────────────────────────
-router.post('/', async (req: any, res) => {
+router.post('/', requirePermission('purchases:receive'), async (req: any, res) => {
   try {
     const { supplier, invoiceNumber, receiptDate, items } = req.body;
     if (!supplier || !invoiceNumber || !items?.length)
@@ -108,7 +114,7 @@ router.post('/', async (req: any, res) => {
       createdBy: req.user.id,
     });
 
-    res.status(201).json(receipt);
+    res.status(201).json(serializeReceipt(receipt, req.user?.role));
   } catch (e: any) {
     console.error('[receipts POST]', e);
     if (e.code === 11000) return res.status(409).json({ error: 'Invoice number already recorded' });
@@ -117,7 +123,7 @@ router.post('/', async (req: any, res) => {
 });
 
 // ── PUT /:id/costing — owner approves purchase cost ───────────────────────────
-router.put('/:id/costing', requireAnyAdmin, async (req: any, res) => {
+router.put('/:id/costing', requireAnyAdmin, requireFinancialAccess, requirePermission('purchases:rates:view'), async (req: any, res) => {
   try {
     const {
       purchaseDiscountPercent,

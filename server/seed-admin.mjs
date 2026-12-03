@@ -1,64 +1,60 @@
-import { MongoClient } from 'mongodb';
+import mongoose from 'mongoose';
 import bcrypt from 'bcryptjs';
 
-const uri = 'mongodb://syamkdoram_db_user:xVMRfYAFMYYZvLzT@ac-k6ux81i-shard-00-00.mongodb.net:27017,ac-k6ux81i-shard-00-01.mongodb.net:27017,ac-k6ux81i-shard-00-02.mongodb.net:27017/aquagrow?ssl=true&replicaSet=atlas-k6ux81i-shard-0&authSource=admin&retryWrites=true&w=majority';
+const { MongoClient } = mongoose.mongo;
 
-const PHONE    = '7382279533';
-const PASSWORD = 'Syam@73822';
-const NAME     = 'Super Admin';
+function requireEnv(name) {
+  const value = process.env[name]?.trim();
+  if (!value) {
+    throw new Error(`Missing required environment variable: ${name}`);
+  }
+  return value;
+}
+
+const uri = requireEnv('MONGODB_URI');
+const phone = requireEnv('SEED_ADMIN_PHONE');
+const password = requireEnv('SEED_ADMIN_PASSWORD');
+const name = process.env.SEED_ADMIN_NAME?.trim() || 'Super Admin';
+const email = process.env.SEED_ADMIN_EMAIL?.trim() || 'superadmin@aquagrow.app';
 
 async function run() {
   const client = new MongoClient(uri);
   await client.connect();
-  console.log('✅ Connected to MongoDB Atlas');
+  const db = client.db();
+  console.log(`Connected to MongoDB database: ${db.databaseName}`);
 
-  const db = client.db('aquagrow');
+  const inUsers = await db.collection('users').findOne({ phoneNumber: phone });
+  const inAdminUsers = await db.collection('adminusers').findOne({ phoneNumber: phone });
 
-  // ── Check current state ──────────────────────────────────────────────────────
-  const inUsers      = await db.collection('users').findOne({ phoneNumber: PHONE });
-  const inAdminUsers = await db.collection('adminusers').findOne({ phoneNumber: PHONE });
-
-  console.log('\n── users collection ──');
-  console.log(inUsers ? `  Found: name=${inUsers.name}, role=${inUsers.role}` : '  NOT FOUND');
-
-  console.log('\n── adminusers collection ──');
-  console.log(inAdminUsers ? `  Found: name=${inAdminUsers.name}, role=${inAdminUsers.role}` : '  NOT FOUND');
-
-  // ── Step 1: If user exists in `users` with wrong role, update to 'admin' ─────
-  // (This makes the CURRENTLY DEPLOYED backend work immediately)
   if (inUsers && inUsers.role !== 'admin') {
     await db.collection('users').updateOne(
-      { phoneNumber: PHONE },
+      { phoneNumber: phone },
       { $set: { role: 'admin' } }
     );
-    console.log(`\n✅ Updated users.role → 'admin' for ${PHONE} (deployed server fix)`);
-  } else if (inUsers && inUsers.role === 'admin') {
-    console.log(`\n✅ users.role is already 'admin' for ${PHONE}`);
+    console.log('Updated existing legacy user role to admin.');
   }
 
-  // ── Step 2: Seed adminusers collection (for new server after deploy) ──────────
   if (!inAdminUsers) {
-    const hash = await bcrypt.hash(PASSWORD, 12);
+    const hash = await bcrypt.hash(password, 12);
     const result = await db.collection('adminusers').insertOne({
-      name:        NAME,
-      phoneNumber: PHONE,
-      email:       'superadmin@aquagrow.app',
-      password:    hash,
-      role:        'super_admin',
-      isActive:    true,
-      createdAt:   new Date(),
-      updatedAt:   new Date(),
+      name,
+      phoneNumber: phone,
+      email,
+      password: hash,
+      role: 'super_admin',
+      isActive: true,
+      createdAt: new Date(),
+      updatedAt: new Date(),
     });
-    console.log(`✅ Created super_admin in adminusers: _id=${result.insertedId}`);
+    console.log(`Created super_admin in adminusers: _id=${result.insertedId}`);
   } else {
-    console.log('✅ adminusers entry already exists — skipping insert');
+    console.log('adminusers entry already exists - skipping insert.');
   }
 
   await client.close();
-  console.log('\n🎉 Done! You can now log in to the admin panel.');
 }
 
-run().catch(e => {
-  console.error('❌ Error:', e.message);
+run().catch((e) => {
+  console.error('Seed error:', e.message);
   process.exit(1);
 });
