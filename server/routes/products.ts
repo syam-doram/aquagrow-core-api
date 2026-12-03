@@ -5,6 +5,7 @@
 import express from 'express';
 import mongoose from 'mongoose';
 import { Product, Batch } from '../db.js';
+import { StockMovement } from '../models/stockMovement.js';
 import {
   authenticate,
   requireAnyAdmin,
@@ -15,14 +16,49 @@ import {
   serializeProducts,
   serializeBatch,
   serializeBatches,
+  serializeStockMovements,
   isFinancialAuthorized,
 } from '../utils/serializer.js';
 import { logAudit } from '../utils/auditLog.js';
 import { fromPaise, toPaise, toPaiseOptional } from '../utils/money.js';
+import { normaliseQuantity } from '../utils/unitConversion.js';
 import { withTransaction } from '../utils/transaction.js';
 import { receiveStockIntoBatch } from '../services/inventoryService.js';
 import { sendErpError } from '../services/erpErrors.js';
 import { evaluateProductBillingReadiness } from '../utils/productReadiness.js';
+
+const TAX_CLASSIFICATION_VALUES = ['unverified', 'taxable', 'exempt', 'nil_rated', 'zero_rated'] as const;
+
+function resolveProductTaxState(input: {
+  gstRate: number;
+  hsnCode?: string;
+  taxClassificationStatus?: string;
+  taxVerified?: boolean;
+}) {
+  const gst = Number(input.gstRate ?? 0);
+  const rawStatus = input.taxClassificationStatus ? String(input.taxClassificationStatus).trim() : '';
+  const hasHsn = Boolean(input.hsnCode && String(input.hsnCode).trim());
+
+  if (gst > 0) {
+    return {
+      taxClassificationStatus: rawStatus === 'taxable' || !rawStatus ? 'taxable' : (TAX_CLASSIFICATION_VALUES.includes(rawStatus as any) ? rawStatus : 'taxable'),
+      taxVerified: input.taxVerified !== undefined ? Boolean(input.taxVerified) : hasHsn,
+    };
+  }
+
+  // Zero GST MUST remain unverified unless explicitly classified as exempt / nil_rated / zero_rated and verified.
+  if (rawStatus === 'exempt' || rawStatus === 'nil_rated' || rawStatus === 'zero_rated') {
+    return {
+      taxClassificationStatus: rawStatus,
+      taxVerified: input.taxVerified !== undefined ? Boolean(input.taxVerified) : false,
+    };
+  }
+
+  return {
+    taxClassificationStatus: 'unverified',
+    taxVerified: false,
+  };
+}
 
 const router = express.Router();
 router.use(authenticate);
@@ -84,22 +120,74 @@ router.get('/inventory/expiry', requirePermission('products:view'), async (req, 
 });
 
 // ── GET / — list products ─────────────────────────────────────────────────────
-router.get('/', requirePermission('products:view'), async (req, res) => {
+router.get('/', requirePermission('products:view'), async (req: any, res) => {
   try {
+    const isFinancial = isFinancialAuthorized(req.user?.role);
     const filter: any = {};
     if (req.query.category) filter.category = req.query.category;
-    if (req.query.isActive !== 'false') filter.isActive = true;
+    if (req.query.subcategory) filter.subcategory = req.query.subcategory;
+    if (req.query.companyId && mongoose.Types.ObjectId.isValid(String(req.query.companyId))) {
+      filter.companyId = req.query.companyId;
+    }
+    if (req.query.brandId && mongoose.Types.ObjectId.isValid(String(req.query.brandId))) {
+      filter.brandId = req.query.brandId;
+    }
+    if (req.query.supplierId && isFinancial && mongoose.Types.ObjectId.isValid(String(req.query.supplierId))) {
+      filter.$or = [
+        { preferredSupplierId: req.query.supplierId },
+        { supplierIds: req.query.supplierId },
+      ];
+    }
+
+    if (req.query.isActive === 'all') {
+      // No isActive filter
+    } else if (req.query.isActive === 'false') {
+      filter.isActive = false;
+    } else {
+      filter.isActive = true;
+    }
 
     if (req.query.q) {
-      const regex = new RegExp(String(req.query.q).trim(), 'i');
-      filter.$or = [{ name: regex }, { code: regex }, { company: regex }, { brand: regex }];
+      const escaped = String(req.query.q).trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const regex = new RegExp(escaped, 'i');
+      const searchOr = [
+        { name: regex },
+        { code: regex },
+        { company: regex },
+        { brand: regex },
+        { subcategory: regex },
+      ];
+      if (filter.$or) {
+        filter.$and = [{ $or: filter.$or }, { $or: searchOr }];
+        delete filter.$or;
+      } else {
+        filter.$or = searchOr;
+      }
     }
 
     const products = await Product.find(filter)
       .select('-__v')
       .sort({ category: 1, name: 1 });
 
-    res.json(serializeProducts(products, req.user?.role));
+    let serialized = serializeProducts(products, req.user?.role);
+
+    if (req.query.billingEligible === 'true' || req.query.billingEligible === 'false') {
+      const wantEligible = req.query.billingEligible === 'true';
+      serialized = serialized.filter((p) => Boolean(p.billingEligible) === wantEligible);
+    }
+
+    const paginate = req.query.paginate === 'true' || req.query.page !== undefined;
+    if (paginate) {
+      const total = serialized.length;
+      const page = Math.max(1, Number(req.query.page) || 1);
+      const limit = Math.min(500, Math.max(1, Number(req.query.limit) || 50));
+      const items = serialized.slice((page - 1) * limit, page * limit);
+      return res
+        .set('X-Total-Count', String(total))
+        .json({ items, pagination: { page, limit, total, totalPages: Math.ceil(total / limit) } });
+    }
+
+    res.json(serialized);
   } catch (err) {
     sendErpError(res, err, '[products GET]');
   }
@@ -192,6 +280,104 @@ router.post('/:id/batches', requireAnyAdmin, requirePermission('products:create'
   }
 });
 
+// ── GET /:id/movements — stock movement history (cost stripped for staff) ─────
+router.get('/:id/movements', requirePermission('products:view'), async (req, res) => {
+  try {
+    const limit = Math.min(500, Math.max(1, Number(req.query.limit) || 100));
+    const movements = await StockMovement.find({ productId: req.params.id })
+      .sort({ createdAt: -1 })
+      .limit(limit);
+    res.json(serializeStockMovements(movements, req.user?.role));
+  } catch (err) {
+    sendErpError(res, err, '[products movements GET]');
+  }
+});
+
+// ── POST /:id/opening-stock — transactional Admin opening stock entry ─────────
+router.post('/:id/opening-stock', requireAnyAdmin, requirePermission('products:create'), async (req: any, res) => {
+  try {
+    const {
+      batchNumber,
+      manufactureDate,
+      expiryDate,
+      quantity,
+      unit,
+      mrp,
+      purchaseRate,
+      ownershipType,
+      supplierId,
+      notes,
+    } = req.body;
+
+    if (!batchNumber || quantity == null || Number(quantity) <= 0) {
+      return res.status(400).json({ error: 'batchNumber and positive quantity are required' });
+    }
+
+    const isFinancial = isFinancialAuthorized(req.user?.role);
+
+    const { batch, product } = await withTransaction(async (session) => {
+      const prod: any = await Product.findById(req.params.id).session(session);
+      if (!prod) {
+        const err: any = new Error('Product not found');
+        err.statusCode = 404;
+        throw err;
+      }
+
+      const baseQty = normaliseQuantity(
+        Number(quantity),
+        unit || prod.baseStockUnit,
+        prod.packSize ?? undefined,
+        prod.baseStockUnit,
+        prod.unitConversions
+      );
+      const mrpPaise = toPaiseOptional(mrp) ?? prod.mrpPaise;
+      const purchaseRatePaise = isFinancial ? toPaiseOptional(purchaseRate) : undefined;
+      const refId = new mongoose.Types.ObjectId();
+
+      const resBatch = await receiveStockIntoBatch({
+        tenantId: req.user.tenantId || 'shop',
+        productId: prod._id,
+        supplierId: isFinancial && supplierId ? supplierId : undefined,
+        ownershipType: ownershipType === 'consignment' ? 'consignment' : 'owned',
+        batchNumber,
+        manufactureDate,
+        expiryDate,
+        mrpPaise,
+        acceptedQtyBase: baseQty,
+        purchaseRatePaise,
+        landedCostPaise: purchaseRatePaise,
+        referenceType: 'OpeningStock',
+        referenceId: refId,
+        reason: 'opening_stock',
+        createdBy: req.user.id,
+        notes: notes || `Admin Opening Stock Entry (${unit || prod.baseStockUnit})`,
+        session,
+      });
+
+      await logAudit({
+        tenantId: req.user.tenantId || 'shop',
+        action: 'OPENING_STOCK_CREATE',
+        userId: req.user.id,
+        collection: 'batches',
+        documentId: resBatch.batch._id,
+        before: null,
+        after: resBatch.batch.toObject(),
+        session,
+      });
+
+      return resBatch;
+    });
+
+    res.status(201).json({
+      batch: serializeBatch(batch, req.user?.role),
+      productStockQuantity: product.stockQuantity,
+    });
+  } catch (err: any) {
+    if (err?.statusCode) return res.status(err.statusCode).json({ error: err.message });
+    sendErpError(res, err, '[products opening-stock POST]');
+  }
+});
+
 // ── POST / — create product (admin) ───────────────────────────────────────────
 router.post('/', requireAnyAdmin, requirePermission('products:create'), async (req: any, res) => {
   try {
@@ -199,14 +385,19 @@ router.post('/', requireAnyAdmin, requirePermission('products:create'), async (r
       company,
       companyId,
       brand,
+      brandId,
+      preferredSupplierId,
+      supplierIds,
       name,
       code,
       category,
+      subcategory,
       productType,
       hsnCode,
       packSize,
       unit,
       baseStockUnit,
+      unitConversions,
       batchTracking,
       expiryTracking,
       minStockAlert,
@@ -215,11 +406,16 @@ router.post('/', requireAnyAdmin, requirePermission('products:create'), async (r
       rateTaxBasis,
       gstRate,
       gstInclusive,
+      taxClassificationStatus,
+      taxVerified,
       discountAmount,
       discountPercentage,
       gstAmount,
       totalPurchaseCost,
       landedCostPerUnit,
+      defaultScheme,
+      isReturnable,
+      returnPolicyNotes,
       image,
       usageInstructions,
       approvedSellingRate,
@@ -242,21 +438,39 @@ router.post('/', requireAnyAdmin, requirePermission('products:create'), async (r
     const totalPurchaseCostPaise = isFinancial ? toPaiseOptional(totalPurchaseCost) : undefined;
     const landedCostPerUnitPaise = isFinancial ? toPaiseOptional(landedCostPerUnit) : undefined;
     const approvedSellingRatePaise = toPaiseOptional(approvedSellingRate);
+    const resolvedGstRate = gstRate != null ? Number(gstRate) : 0;
+    const resolvedTax = resolveProductTaxState({
+      gstRate: resolvedGstRate,
+      hsnCode,
+      taxClassificationStatus,
+      taxVerified,
+    });
 
-    // Note: Opening stock must be initialized via explicit approved Batch/DayClose workflow, not arbitrary field overwrite.
+    // Note: Opening stock must be initialized via explicit approved Batch/OpeningStock workflow, not arbitrary field overwrite.
     const product = await Product.create({
       tenantId: req.user.tenantId || 'shop',
       companyId: companyId && mongoose.Types.ObjectId.isValid(companyId) ? companyId : undefined,
       company: String(company).trim(),
       brand: brand ? String(brand).trim() : undefined,
+      brandId: brandId && mongoose.Types.ObjectId.isValid(brandId) ? brandId : undefined,
+      preferredSupplierId:
+        isFinancial && preferredSupplierId && mongoose.Types.ObjectId.isValid(preferredSupplierId)
+          ? preferredSupplierId
+          : undefined,
+      supplierIds:
+        isFinancial && Array.isArray(supplierIds)
+          ? supplierIds.filter((s: any) => mongoose.Types.ObjectId.isValid(String(s)))
+          : [],
       name: String(name).trim(),
       code: String(code).trim(),
       category,
+      subcategory: subcategory ? String(subcategory).trim() : undefined,
       productType,
-      hsnCode,
+      hsnCode: hsnCode ? String(hsnCode).trim() : undefined,
       packSize,
       unit,
       baseStockUnit,
+      unitConversions: Array.isArray(unitConversions) ? unitConversions : [],
       batchTracking: batchTracking ?? false,
       expiryTracking: expiryTracking ?? false,
       minStockAlert: minStockAlert != null ? Number(minStockAlert) : 0,
@@ -265,8 +479,10 @@ router.post('/', requireAnyAdmin, requirePermission('products:create'), async (r
       purchaseRate: purchaseRatePaise != null ? fromPaise(purchaseRatePaise) : undefined,
       purchaseRatePaise,
       rateTaxBasis: isFinancial && rateTaxBasis ? rateTaxBasis : 'inclusive',
-      gstRate: gstRate != null ? Number(gstRate) : 0,
+      gstRate: resolvedGstRate,
       gstInclusive: gstInclusive ?? true,
+      taxClassificationStatus: resolvedTax.taxClassificationStatus,
+      taxVerified: resolvedTax.taxVerified,
       discountAmount: fromPaise(discountAmountPaise),
       discountAmountPaise,
       discountPercentage: isFinancial && discountPercentage != null ? Number(discountPercentage) : 0,
@@ -276,6 +492,9 @@ router.post('/', requireAnyAdmin, requirePermission('products:create'), async (r
       totalPurchaseCostPaise,
       landedCostPerUnit: landedCostPerUnitPaise != null ? fromPaise(landedCostPerUnitPaise) : undefined,
       landedCostPerUnitPaise,
+      defaultScheme: defaultScheme ? String(defaultScheme).trim() : undefined,
+      isReturnable: isReturnable !== undefined ? Boolean(isReturnable) : true,
+      returnPolicyNotes: returnPolicyNotes ? String(returnPolicyNotes).trim() : undefined,
       stockQuantity: 0,
       image,
       usageInstructions: usageInstructions || {},
@@ -308,15 +527,35 @@ router.put('/:id', requireAnyAdmin, requirePermission('products:edit'), async (r
     if (!before) return res.status(404).json({ error: 'Product not found' });
 
     const allowedCatalogFields = [
-      'company', 'companyId', 'brand', 'name', 'code', 'category', 'productType', 'hsnCode',
-      'packSize', 'unit', 'baseStockUnit', 'batchTracking', 'expiryTracking', 'minStockAlert',
-      'gstRate', 'gstInclusive', 'image', 'usageInstructions',
+      'company', 'companyId', 'brand', 'brandId', 'name', 'code', 'category', 'subcategory',
+      'productType', 'hsnCode', 'packSize', 'unit', 'baseStockUnit', 'unitConversions',
+      'batchTracking', 'expiryTracking', 'minStockAlert', 'gstRate', 'gstInclusive',
+      'defaultScheme', 'isReturnable', 'returnPolicyNotes', 'image', 'usageInstructions',
       'sellingDiscountPercent', 'isActive',
     ] as const;
 
     const updates: Record<string, any> = {};
     for (const field of allowedCatalogFields) {
       if (req.body[field] !== undefined) updates[field] = req.body[field];
+    }
+
+    if (req.body.gstRate !== undefined || req.body.taxClassificationStatus !== undefined || req.body.taxVerified !== undefined || req.body.hsnCode !== undefined) {
+      const nextGst = req.body.gstRate !== undefined ? Number(req.body.gstRate) : Number((before as any).gstRate ?? 0);
+      const nextHsn = req.body.hsnCode !== undefined ? req.body.hsnCode : (before as any).hsnCode;
+      const nextStatus = req.body.taxClassificationStatus !== undefined
+        ? req.body.taxClassificationStatus
+        : (req.body.gstRate !== undefined && nextGst === 0 ? 'unverified' : (before as any).taxClassificationStatus);
+      const nextVerified = req.body.taxVerified !== undefined
+        ? Boolean(req.body.taxVerified)
+        : (req.body.gstRate !== undefined ? undefined : (before as any).taxVerified);
+      const resolvedTax = resolveProductTaxState({
+        gstRate: nextGst,
+        hsnCode: nextHsn,
+        taxClassificationStatus: nextStatus,
+        taxVerified: nextVerified,
+      });
+      updates.taxClassificationStatus = resolvedTax.taxClassificationStatus;
+      updates.taxVerified = resolvedTax.taxVerified;
     }
 
     if (req.body.mrp !== undefined) {
@@ -331,6 +570,15 @@ router.put('/:id', requireAnyAdmin, requirePermission('products:edit'), async (r
     }
 
     if (isFinancialAuthorized(req.user?.role)) {
+      if (req.body.preferredSupplierId !== undefined) {
+        updates.preferredSupplierId =
+          req.body.preferredSupplierId && mongoose.Types.ObjectId.isValid(req.body.preferredSupplierId)
+            ? req.body.preferredSupplierId
+            : undefined;
+      }
+      if (req.body.supplierIds !== undefined && Array.isArray(req.body.supplierIds)) {
+        updates.supplierIds = req.body.supplierIds.filter((s: any) => mongoose.Types.ObjectId.isValid(String(s)));
+      }
       if (req.body.rateTaxBasis !== undefined) updates.rateTaxBasis = req.body.rateTaxBasis;
       if (req.body.discountPercentage !== undefined) updates.discountPercentage = req.body.discountPercentage;
 
@@ -376,7 +624,16 @@ router.put('/:id', requireAnyAdmin, requirePermission('products:edit'), async (r
 // ── PUT /:id/selling-price — owner sets approved rate ─────────────────────────
 router.put('/:id/selling-price', requireAnyAdmin, requirePermission('products:pricing:manage'), async (req: any, res) => {
   try {
-    const { approvedSellingRate, sellingDiscountPercent, mrp } = req.body;
+    const {
+      approvedSellingRate,
+      sellingDiscountPercent,
+      mrp,
+      hsnCode,
+      gstRate,
+      gstInclusive,
+      taxClassificationStatus,
+      taxVerified,
+    } = req.body;
     if (approvedSellingRate == null) {
       return res.status(400).json({ error: 'approvedSellingRate is required' });
     }
@@ -411,6 +668,24 @@ router.put('/:id/selling-price', requireAnyAdmin, requirePermission('products:pr
     if (mrp != null) {
       updates.mrp = fromPaise(effectiveMrpPaise);
       updates.mrpPaise = effectiveMrpPaise;
+    }
+    if (hsnCode !== undefined) updates.hsnCode = hsnCode ? String(hsnCode).trim() : undefined;
+    if (gstRate !== undefined) updates.gstRate = Number(gstRate);
+    if (gstInclusive !== undefined) updates.gstInclusive = Boolean(gstInclusive);
+    if (
+      hsnCode !== undefined ||
+      gstRate !== undefined ||
+      taxClassificationStatus !== undefined ||
+      taxVerified !== undefined
+    ) {
+      const resolvedTax = resolveProductTaxState({
+        gstRate: gstRate !== undefined ? Number(gstRate) : Number(existing.gstRate ?? 0),
+        hsnCode: hsnCode !== undefined ? hsnCode : existing.hsnCode,
+        taxClassificationStatus: taxClassificationStatus ?? existing.taxClassificationStatus,
+        taxVerified: taxVerified !== undefined ? Boolean(taxVerified) : existing.taxVerified,
+      });
+      updates.taxClassificationStatus = resolvedTax.taxClassificationStatus;
+      updates.taxVerified = resolvedTax.taxVerified;
     }
 
     const before = existing.toObject();

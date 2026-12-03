@@ -14,11 +14,17 @@ const DIRECT_METRIC_CONVERSIONS: Record<string, Record<string, number>> = {
  * - enteredQuantity = 5, enteredUnit = 'kg', packSize = 25, baseStockUnit = 'kg' -> 5
  * - enteredQuantity = 500, enteredUnit = 'g', packSize = 1, baseStockUnit = 'kg' -> 0.5
  */
+export interface CustomUnitConversion {
+  unit: string;
+  factorToBase: number;
+}
+
 export function normaliseQuantity(
   enteredQuantity: number,
   enteredUnit: string,
   packSize?: number,
-  baseStockUnit?: string
+  baseStockUnit?: string,
+  customConversions?: ReadonlyArray<CustomUnitConversion>
 ): number {
   const qty = Number(enteredQuantity);
   if (!Number.isFinite(qty) || qty < 0) {
@@ -30,6 +36,15 @@ export function normaliseQuantity(
 
   if (base && unit === base) {
     return qty;
+  }
+
+  if (Array.isArray(customConversions)) {
+    const customMatch = customConversions.find(
+      (c) => String(c?.unit || '').trim().toLowerCase() === unit && Number(c?.factorToBase) > 0
+    );
+    if (customMatch) {
+      return Math.round(qty * Number(customMatch.factorToBase) * 1_000_000) / 1_000_000;
+    }
   }
 
   if (base && DIRECT_METRIC_CONVERSIONS[base]?.[unit]) {

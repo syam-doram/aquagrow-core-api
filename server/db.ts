@@ -550,12 +550,17 @@ const ProductSchema = new mongoose.Schema({
   brand: { type: String },                   // brand name
   name: { type: String, required: true },
   code: { type: String, unique: true, required: true }, // SKU
-  category: { type: String, enum: ['Feed', 'Medicine', 'Mineral', 'Minerals', 'Chemical', 'Equipment', 'Packaging', 'Other'], required: true },
+  subcategory: { type: String },             // granular subcategory
+  brandId: { type: mongoose.Schema.Types.ObjectId, ref: 'CompanyMaster', index: true },
+  preferredSupplierId: { type: mongoose.Schema.Types.ObjectId, ref: 'Supplier', index: true },
+  supplierIds: [{ type: mongoose.Schema.Types.ObjectId, ref: 'Supplier' }],
+  category: { type: String, enum: ['Feed', 'Medicine', 'Mineral', 'Minerals', 'Probiotic', 'Disinfectant', 'Chemical', 'Equipment', 'IoT', 'Packaging', 'Other'], required: true },
   productType: { type: String },             // type/subcategory
   hsnCode: { type: String },                 // HSN code for GST compliance
   packSize: { type: Number },                // e.g., 25 for 25kg bag
   unit: { type: String },                    // e.g., 'kg', 'bag', 'bottle'
   baseStockUnit: { type: String, required: true }, // unit used for stock accounting, e.g., 'kg'
+  unitConversions: [{ unit: String, factorToBase: Number }],
   batchTracking: { type: Boolean, default: false },
   expiryTracking: { type: Boolean, default: false },
   minStockAlert: { type: Number, default: 0, min: 0 },
@@ -566,6 +571,15 @@ const ProductSchema = new mongoose.Schema({
   rateTaxBasis: { type: String, enum: ['inclusive', 'exclusive'], default: 'inclusive' },
   gstRate: { type: Number, default: 0, min: 0, max: 100 }, // GST % e.g. 5, 12, 18
   gstInclusive: { type: Boolean, default: true },
+  taxClassificationStatus: { type: String, enum: ['unverified', 'taxable', 'exempt', 'nil_rated', 'zero_rated'], default: 'unverified' },
+  taxVerified: { type: Boolean, default: false },
+  defaultScheme: {
+    buyQty: { type: Number, min: 0 },
+    freeQty: { type: Number, min: 0 },
+    notes: { type: String },
+  },
+  isReturnable: { type: Boolean, default: true },
+  returnPolicyNotes: { type: String },
   discountAmount: { type: Number, default: 0 },
   discountAmountPaise: { type: Number, default: 0, min: 0 },
   discountPercentage: { type: Number, default: 0, min: 0, max: 100 },
@@ -600,19 +614,31 @@ const BatchSchema = new mongoose.Schema({
   supplierId: { type: mongoose.Schema.Types.ObjectId, ref: 'Supplier' },
   goodsReceiptId: { type: mongoose.Schema.Types.ObjectId, ref: 'GoodsReceipt' },
   receiptId: { type: mongoose.Schema.Types.ObjectId, ref: 'Receipt' },
+  companyDealId: { type: mongoose.Schema.Types.ObjectId, ref: 'CompanyDeal' },
+  ownershipType: { type: String, enum: ['owned', 'consignment'], default: 'owned', index: true },
+  manufactureDate: { type: Date },
   purchaseDate: { type: Date },
   receivedDate: { type: Date, default: Date.now },
   expiryDate: { type: Date },
+  mrp: { type: Number },
+  mrpPaise: { type: Number, min: 0 },
   quantity: { type: Number, required: true, min: 0 }, // stored in baseStockUnit (available)
   purchasedQuantity: { type: Number, min: 0 },
   receivedQuantity: { type: Number, min: 0 },
+  freeQuantity: { type: Number, default: 0, min: 0 },
   availableQuantity: { type: Number, min: 0 },
   reservedQuantity: { type: Number, default: 0, min: 0 },
   damagedQuantity: { type: Number, default: 0, min: 0 },
+  rejectedQuantity: { type: Number, default: 0, min: 0 },
+  soldQuantity: { type: Number, default: 0, min: 0 },
+  settledQuantity: { type: Number, default: 0, min: 0 },
+  returnedQuantity: { type: Number, default: 0, min: 0 },
   purchaseRate: { type: Number },            // confidential purchase rate (₹)
   purchaseRatePaise: { type: Number, min: 0 },
   gst: { type: Number },                     // GST % or amount
   gstPaise: { type: Number, min: 0 },
+  allocatedExpensePaise: { type: Number, default: 0, min: 0 },
+  allocationMethod: { type: String },
   landedCost: { type: Number },              // unit landed cost (₹)
   landedCostPaise: { type: Number, min: 0 },
   unitCost: { type: Number },                // purchase cost per base unit (₹)
@@ -622,6 +648,7 @@ const BatchSchema = new mongoose.Schema({
 }, { timestamps: true });
 BatchSchema.index({ productId: 1, batchNumber: 1 }, { unique: true });
 BatchSchema.index({ productId: 1, status: 1, availableQuantity: 1, expiryDate: 1, createdAt: 1 });
+BatchSchema.index({ productId: 1, ownershipType: 1, status: 1 });
 BatchSchema.index({ expiryDate: 1, status: 1 });
 
 // Receipt schema: staff inward stock entry.

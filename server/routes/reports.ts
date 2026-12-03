@@ -3,7 +3,7 @@
  * Mounted at /api/shop/reports and /api/reports
  */
 import express from 'express';
-import { Invoice, Product } from '../db.js';
+import { Batch, Invoice, Product } from '../db.js';
 import { PurchaseOrder } from '../models/purchaseOrder.js';
 import { PurchaseExpense } from '../models/purchaseExpense.js';
 import { ShopFarmer } from '../models/shopFarmer.js';
@@ -106,10 +106,32 @@ router.get('/stock', requirePermission('finance:reports:view'), async (req, res)
     const products = await Product.find({ isActive: true })
       .select('name code category unit baseStockUnit packSize stockQuantity mrp approvedSellingRate approvedSellingRatePaise purchaseRate purchaseRatePaise');
 
+    const activeBatches: any[] = await Batch.find({ status: 'active', availableQuantity: { $gt: 0 } })
+      .select('productId ownershipType availableQuantity landedCostPaise unitCostPaise');
+
+    const batchMap = new Map<string, { ownedQty: number; consignmentQty: number; ownedValPaise: number; consignmentValPaise: number }>();
+    for (const b of activeBatches) {
+      const pid = String(b.productId);
+      const entry = batchMap.get(pid) || { ownedQty: 0, consignmentQty: 0, ownedValPaise: 0, consignmentValPaise: 0 };
+      const avail = Number(b.availableQuantity || 0);
+      const unitCost = Number(b.landedCostPaise ?? b.unitCostPaise ?? 0);
+      const val = multiplyRatePaiseByQty(unitCost, avail);
+      if (b.ownershipType === 'consignment') {
+        entry.consignmentQty += avail;
+        entry.consignmentValPaise += val;
+      } else {
+        entry.ownedQty += avail;
+        entry.ownedValPaise += val;
+      }
+      batchMap.set(pid, entry);
+    }
+
     const isFinancial = isFinancialAuthorized(req.user?.role);
 
     let totalValuationSellingPaise = 0;
     let totalValuationPurchasePaise = 0;
+    let totalOwnedValuationPaise = 0;
+    let totalConsignmentValuePaise = 0;
 
     const inventory = products.map((p: any) => {
       const stock = p.stockQuantity || 0;
@@ -117,10 +139,18 @@ router.get('/stock', requirePermission('finance:reports:view'), async (req, res)
       const sellingValPaise = multiplyRatePaiseByQty(sellingRatePaise, stock);
       totalValuationSellingPaise += sellingValPaise;
 
+      const bStat = batchMap.get(String(p._id));
       let purchaseValPaise = 0;
       const purchaseRatePaise = p.purchaseRatePaise ?? (p.purchaseRate ? toPaise(p.purchaseRate) : 0);
-      if (isFinancial && purchaseRatePaise > 0) {
-        purchaseValPaise = multiplyRatePaiseByQty(purchaseRatePaise, stock);
+      if (isFinancial) {
+        if (bStat) {
+          purchaseValPaise = bStat.ownedValPaise;
+          totalOwnedValuationPaise += bStat.ownedValPaise;
+          totalConsignmentValuePaise += bStat.consignmentValPaise;
+        } else if (purchaseRatePaise > 0) {
+          purchaseValPaise = multiplyRatePaiseByQty(purchaseRatePaise, stock);
+          totalOwnedValuationPaise += purchaseValPaise;
+        }
         totalValuationPurchasePaise += purchaseValPaise;
       }
 
@@ -131,6 +161,8 @@ router.get('/stock', requirePermission('finance:reports:view'), async (req, res)
         category: p.category,
         unit: p.baseStockUnit || p.unit,
         stockQuantity: stock,
+        ownedQuantity: bStat ? bStat.ownedQty : stock,
+        consignmentQuantity: bStat ? bStat.consignmentQty : 0,
         approvedSellingRate: p.approvedSellingRate,
         sellingValuation: fromPaise(sellingValPaise),
         sellingValuationPaise: sellingValPaise,
@@ -139,6 +171,8 @@ router.get('/stock', requirePermission('finance:reports:view'), async (req, res)
               purchaseRate: p.purchaseRate,
               purchaseValuation: fromPaise(purchaseValPaise),
               purchaseValuationPaise: purchaseValPaise,
+              consignmentValue: fromPaise(bStat?.consignmentValPaise ?? 0),
+              consignmentValuePaise: bStat?.consignmentValPaise ?? 0,
             }
           : {}),
       };
@@ -152,6 +186,10 @@ router.get('/stock', requirePermission('finance:reports:view'), async (req, res)
         ? {
             totalValuationPurchase: fromPaise(totalValuationPurchasePaise),
             totalValuationPurchasePaise,
+            totalOwnedValuation: fromPaise(totalOwnedValuationPaise),
+            totalOwnedValuationPaise,
+            totalConsignmentValue: fromPaise(totalConsignmentValuePaise),
+            totalConsignmentValuePaise,
           }
         : {}),
       inventory,

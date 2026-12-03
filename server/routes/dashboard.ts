@@ -49,7 +49,9 @@ const getDashboardSummary = async (req: any, res: any) => {
       Payment.find().select('amount amountPaise'),
       Receipt.countDocuments({ purchaseCostPending: true }),
       ShopErpOrder.countDocuments({ status: { $in: ['Pending', 'Confirmed', 'Partially Delivered'] } }),
-      PurchaseOrder.countDocuments({ status: { $in: ['sent', 'partially_received'] } }),
+      PurchaseOrder.countDocuments({
+        status: { $in: ['APPROVED', 'ORDERED', 'DISPATCHED', 'PARTIALLY_RECEIVED', 'sent', 'partially_received'] },
+      }),
       Product.find({ isActive: true, stockQuantity: { $lt: 10 } })
         .select('name code category unit baseStockUnit stockQuantity')
         .limit(10),

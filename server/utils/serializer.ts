@@ -11,6 +11,7 @@
  *  - confidential farmer notes/documents unless permitted
  */
 import { FINANCIAL_AUTHORIZED_ROLES } from '../constants/roles.js';
+import { computeProfitMetricsPaise } from './money.js';
 import { evaluateProductBillingReadiness } from './productReadiness.js';
 
 export const FINANCIAL_ROLES = FINANCIAL_AUTHORIZED_ROLES;
@@ -45,9 +46,26 @@ export function serializeProduct(product: any, userRole?: string): any {
     delete doc.discountPercentage;
     delete doc.gstAmount;
     delete doc.gstAmountPaise;
+    delete doc.preferredSupplierId;
+    delete doc.supplierIds;
+    delete doc.grossProfitPaise;
+    delete doc.profitMarginPercent;
+    delete doc.markupPercent;
+  } else {
+    const costPaise = doc.landedCostPerUnitPaise ?? doc.purchaseRatePaise ?? null;
+    if (readiness.approvedSellingRatePaise != null && costPaise != null && costPaise > 0) {
+      const metrics = computeProfitMetricsPaise({
+        sellingPricePaise: readiness.approvedSellingRatePaise,
+        landedCostPaise: Number(costPaise),
+      });
+      doc.grossProfitPaise = metrics.grossProfitPaise;
+      doc.profitMarginPercent = metrics.profitMarginPercent;
+      doc.markupPercent = metrics.markupPercent;
+    }
   }
 
   doc.billingEligible = readiness.billingEligible;
+  doc.sellableNow = readiness.sellableNow;
   doc.adminReviewFlags = financialAuthorized
     ? readiness.adminReviewFlags
     : readiness.adminReviewFlags.filter((f) => f !== 'MISSING_PURCHASE_RATE');
@@ -75,6 +93,10 @@ export function serializeBatch(batch: any, userRole?: string): any {
     delete doc.gst;
     delete doc.gstPaise;
     delete doc.supplierId;
+    delete doc.allocatedExpensePaise;
+    delete doc.allocationMethod;
+    delete doc.companyDealId;
+    delete doc.settledQuantity;
   }
 
   return doc;
@@ -122,29 +144,41 @@ export function serializeGoodsReceipt(gr: any, userRole?: string): any {
   return doc;
 }
 
-/** Strip supplier pricing, discounts, GST and PO totals from PurchaseOrder docs for non-financial roles. */
+/** Strip purchase financials & confidential terms from PurchaseOrder docs for non-financial roles. */
 export function serializePurchaseOrder(po: any, userRole?: string): any {
   if (!po) return null;
   const doc = toPlainObject(po);
 
   if (!isFinancialAuthorized(userRole)) {
+    delete doc.subtotalPaise;
+    delete doc.itemDiscountTotalPaise;
+    delete doc.orderDiscountPercent;
+    delete doc.orderDiscountPaise;
+    delete doc.gstTotalPaise;
+    delete doc.allocatedExpenseTotalPaise;
     delete doc.totalExpectedAmount;
     delete doc.totalExpectedAmountPaise;
     delete doc.totalReceivedAmount;
     delete doc.totalReceivedAmountPaise;
+    delete doc.totalLandedCostPaise;
+    delete doc.creditNoteAdjustedPaise;
     delete doc.paidAmount;
     delete doc.paidAmountPaise;
     delete doc.balancePaise;
+    delete doc.paymentStatus;
+    delete doc.paymentTermsDays;
+    delete doc.companyDealId;
     if (Array.isArray(doc.items)) {
       doc.items = doc.items.map((item: any) => {
         const i = { ...item };
         delete i.rate;
         delete i.ratePaise;
+        delete i.taxBasis;
         delete i.discountPercent;
         delete i.discountAmountPaise;
+        delete i.taxableAmountPaise;
         delete i.gstPercent;
         delete i.gstAmountPaise;
-        delete i.taxAmountPaise;
         delete i.totalAmount;
         delete i.totalAmountPaise;
         return i;
@@ -171,6 +205,7 @@ export function serializeSupplier(supplier: any, userRole?: string): any {
     delete doc.bankDetails;
     delete doc.creditLimitPaise;
     delete doc.outstandingPayablePaise;
+    delete doc.paymentTermsDays;
   }
 
   return doc;
@@ -257,4 +292,87 @@ export function serializeShopFarmer(farmer: any, userRole?: string, allowCreditV
 
 export function serializeShopFarmers(farmers: any[], userRole?: string, allowCreditView = false): any[] {
   return farmers.map((f) => serializeShopFarmer(f, userRole, allowCreditView));
+}
+
+/** Serialize CompanyMaster without leaking GSTIN, licenses, bank details, or commercial terms to staff. */
+export function serializeCompanyMaster(company: any, userRole?: string): any {
+  if (!company) return null;
+  const doc = toPlainObject(company);
+  if (!isFinancialAuthorized(userRole)) {
+    delete doc.bankDetails;
+    delete doc.gstin;
+    delete doc.licenses;
+    delete doc.enforceFarmerCreditApproval;
+    delete doc.defaultCreditLimitPaise;
+    delete doc.paymentTermsDays;
+    delete doc.notes;
+    delete doc.supplierIds;
+  }
+  return doc;
+}
+
+/** Serialize StockMovement cleanly, stripping unitCostPaise for non-financial staff. */
+export function serializeStockMovement(movement: any, userRole?: string): any {
+  if (!movement) return null;
+  const doc = toPlainObject(movement);
+  if (!isFinancialAuthorized(userRole)) {
+    delete doc.unitCostPaise;
+  }
+  return doc;
+}
+
+export function serializeStockMovements(movements: any[], userRole?: string): any[] {
+  return movements.map((m) => serializeStockMovement(m, userRole));
+}
+
+/** Serialize SupplierReturn cleanly, stripping unitCostPaise, credit notes, and refunds for non-financial staff. */
+export function serializeSupplierReturn(ret: any, userRole?: string): any {
+  if (!ret) return null;
+  const doc = toPlainObject(ret);
+  if (!isFinancialAuthorized(userRole)) {
+    delete doc.creditNoteNumber;
+    delete doc.creditNoteDate;
+    delete doc.totalCreditAmountPaise;
+    delete doc.totalCreditAmount;
+    delete doc.refundAmountPaise;
+    delete doc.adjustedPayablePaise;
+    if (Array.isArray(doc.items)) {
+      doc.items = doc.items.map((it: any) => {
+        const clean = { ...it };
+        delete clean.unitCostPaise;
+        delete clean.lineCreditPaise;
+        return clean;
+      });
+    }
+  }
+  return doc;
+}
+
+/** Serialize CompanyDeal cleanly, stripping rebate/commission financials for non-financial staff. */
+export function serializeCompanyDeal(deal: any, userRole?: string): any {
+  if (!deal) return null;
+  const doc = toPlainObject(deal);
+  if (!isFinancialAuthorized(userRole) && doc.rules) {
+    doc.rules = {
+      productIds: doc.rules.productIds,
+      buyQty: doc.rules.buyQty,
+      freeQty: doc.rules.freeQty,
+      minOrderQty: doc.rules.minOrderQty,
+    };
+  }
+  return doc;
+}
+
+/** Strip operational cost exposure from PurchaseExpense if ever serialized for non-financial view. */
+export function serializePurchaseExpense(exp: any, userRole?: string): any {
+  if (!exp) return null;
+  const doc = toPlainObject(exp);
+  if (!isFinancialAuthorized(userRole)) {
+    delete doc.amount;
+    delete doc.amountPaise;
+    delete doc.paymentMethod;
+    delete doc.referenceNumber;
+    delete doc.attachmentUrl;
+  }
+  return doc;
 }

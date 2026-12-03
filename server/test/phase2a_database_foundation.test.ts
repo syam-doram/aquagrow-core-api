@@ -603,6 +603,7 @@ test('Transactional invoice creation deducts FEFO batches, updates farmer credit
     _id: productId,
     name: 'K-MAX',
     code: 'CPF-12',
+    hsnCode: '230990',
     baseStockUnit: 'kg',
     batchTracking: true,
     expiryTracking: true,
@@ -614,6 +615,8 @@ test('Transactional invoice creation deducts FEFO batches, updates farmer credit
     sellingDiscountPercent: 0,
     gstRate: 0,
     gstInclusive: true,
+    taxClassificationStatus: 'exempt',
+    taxVerified: true,
     isActive: true,
   });
 
@@ -766,12 +769,15 @@ test('Transaction rollback restores Product, Batch, Invoice, Payment & Farmer cr
     _id: productId,
     name: 'Feed A',
     code: 'FA-01',
+    hsnCode: '230990',
     baseStockUnit: 'kg',
     batchTracking: true,
     stockQuantity: 20,
     mrp: 150,
     mrpPaise: 15000,
     gstRate: 0,
+    taxClassificationStatus: 'exempt',
+    taxVerified: true,
     approvedSellingRate: 100,
     approvedSellingRatePaise: 10000,
     isActive: true,
@@ -1036,6 +1042,22 @@ test('Billing blocks invalid/incomplete pricing (CPF-12 selling > MRP & unpriced
       }),
     /no approved selling rate/i
   );
+  // Default unverified 0% GST product without HSN/tax verification must be blocked from billing
+  const unverifiedZeroTaxReady = evaluateProductBillingReadiness({
+    name: 'Unverified Zero Tax Feed',
+    code: 'UZT-01',
+    baseStockUnit: 'kg',
+    mrp: 500,
+    mrpPaise: 50000,
+    approvedSellingRate: 450,
+    approvedSellingRatePaise: 45000,
+    gstRate: 0,
+    taxClassificationStatus: 'unverified',
+    taxVerified: false,
+    stockQuantity: 10,
+  });
+  assert.equal(unverifiedZeroTaxReady.billingEligible, false);
+  assert.ok(unverifiedZeroTaxReady.billingErrors.some((e) => e.code === 'TAX_CLASSIFICATION_UNVERIFIED'));
 });
 
 test('Unapproved farmer can buy via Cash, but is blocked from Credit and Mixed credit sales under default strict policy', async (t) => {
@@ -1059,6 +1081,7 @@ test('Unapproved farmer can buy via Cash, but is blocked from Credit and Mixed c
     _id: validProdId,
     name: 'Valid Feed',
     code: 'VF-1',
+    hsnCode: '230990',
     baseStockUnit: 'kg',
     batchTracking: true,
     mrp: 500,
@@ -1066,6 +1089,8 @@ test('Unapproved farmer can buy via Cash, but is blocked from Credit and Mixed c
     approvedSellingRate: 400,
     approvedSellingRatePaise: 40000,
     gstRate: 0,
+    taxClassificationStatus: 'exempt',
+    taxVerified: true,
     stockQuantity: 20,
     isActive: true,
   });

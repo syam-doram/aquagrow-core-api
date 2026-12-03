@@ -5,7 +5,10 @@ export interface ProductBillingError {
     | 'SELLING_RATE_NOT_APPROVED'
     | 'MISSING_MRP'
     | 'SELLING_RATE_EXCEEDS_MRP'
-    | 'INVALID_GST_RATE';
+    | 'INVALID_GST_RATE'
+    | 'TAX_CLASSIFICATION_UNVERIFIED'
+    | 'MISSING_HSN_CODE'
+    | 'INSUFFICIENT_STOCK';
   message: string;
 }
 
@@ -14,6 +17,7 @@ export interface ProductConfigReadiness {
   approvedSellingRatePaise: number | null;
   purchaseRatePaise: number | null;
   billingEligible: boolean;
+  sellableNow: boolean;
   billingErrors: ProductBillingError[];
   primaryErrorCode: ProductBillingError['code'] | null;
   primaryErrorMessage: string | null;
@@ -21,12 +25,18 @@ export interface ProductConfigReadiness {
   adminReviewFlags: string[];
 }
 
+const APPROVED_ZERO_GST_STATUSES = new Set(['exempt', 'nil_rated', 'zero_rated']);
+
 /**
- * Evaluates whether a Product has valid, complete required pricing for billing
- * and computes non-mutating Admin review flags for missing/anomalous fields
- * (e.g. missing rates/HSN/GST confirmation or `approvedSellingRate > mrp` on CPF-12).
+ * Evaluates whether a Product has valid, complete required pricing & verified tax config
+ * for billing and computes non-mutating Admin review flags.
+ *
+ * Strictly does NOT treat unverified default gstRate=0 as an approved tax classification.
  */
-export function evaluateProductBillingReadiness(product: any): ProductConfigReadiness {
+export function evaluateProductBillingReadiness(
+  product: any,
+  options: { checkStock?: boolean } = {}
+): ProductConfigReadiness {
   const name = product?.name || product?.code || 'Product';
   const mrpPaise =
     product?.mrpPaise != null ? Number(product.mrpPaise) : toPaiseOptional(product?.mrp) ?? null;
@@ -40,6 +50,9 @@ export function evaluateProductBillingReadiness(product: any): ProductConfigRead
       : toPaiseOptional(product?.purchaseRate) ?? null;
 
   const gstNum = product?.gstRate == null ? null : Number(product.gstRate);
+  const taxStatus = String(product?.taxClassificationStatus || '').trim();
+  const hasHsn = Boolean(product?.hsnCode && String(product.hsnCode).trim());
+  const stockQty = Number(product?.stockQuantity || 0);
 
   const billingErrors: ProductBillingError[] = [];
   const adminReviewFlags: string[] = [];
@@ -80,10 +93,22 @@ export function evaluateProductBillingReadiness(product: any): ProductConfigRead
     });
     adminReviewFlags.push('INVALID_GST_RATE');
   } else if (gstNum === 0) {
-    adminReviewFlags.push('ZERO_OR_UNCONFIRMED_GST');
+    const isExplicitlyApprovedZero =
+      APPROVED_ZERO_GST_STATUSES.has(taxStatus) || product?.taxVerified === true;
+    if (!isExplicitlyApprovedZero) {
+      billingErrors.push({
+        code: 'TAX_CLASSIFICATION_UNVERIFIED',
+        message: `Product "${name}" has unverified default 0% GST. Admin tax classification (taxable slab or verified exempt/nil/zero-rated) is required before billing.`,
+      });
+      adminReviewFlags.push('UNVERIFIED_TAX_CLASSIFICATION');
+    }
   }
 
-  if (!product?.hsnCode || !String(product.hsnCode).trim()) {
+  if (!hasHsn) {
+    billingErrors.push({
+      code: 'MISSING_HSN_CODE',
+      message: `Product "${name}" is missing an HSN code. Admin tax configuration required before billing.`,
+    });
     adminReviewFlags.push('MISSING_HSN_CODE');
   }
 
@@ -91,8 +116,14 @@ export function evaluateProductBillingReadiness(product: any): ProductConfigRead
     adminReviewFlags.push('MISSING_PURCHASE_RATE');
   }
 
-  if (product?.batchTracking && Number(product?.stockQuantity || 0) <= 0) {
+  if (stockQty <= 0) {
     adminReviewFlags.push('NO_OPENING_STOCK_BATCHES');
+    if (options.checkStock) {
+      billingErrors.push({
+        code: 'INSUFFICIENT_STOCK',
+        message: `Product "${name}" has no available sellable stock.`,
+      });
+    }
   }
 
   return {
@@ -100,6 +131,7 @@ export function evaluateProductBillingReadiness(product: any): ProductConfigRead
     approvedSellingRatePaise,
     purchaseRatePaise,
     billingEligible: billingErrors.length === 0,
+    sellableNow: billingErrors.length === 0 && stockQty > 0,
     billingErrors,
     primaryErrorCode: billingErrors[0]?.code ?? null,
     primaryErrorMessage: billingErrors[0]?.message ?? null,

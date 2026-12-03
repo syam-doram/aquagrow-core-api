@@ -1,4 +1,5 @@
 import mongoose from 'mongoose';
+import { CompanyMaster } from '../models/companyMaster.js';
 import { PurchaseOrder } from '../models/purchaseOrder.js';
 import { GoodsReceipt } from '../models/goodsReceipt.js';
 import { PurchaseExpense } from '../models/purchaseExpense.js';
@@ -7,7 +8,8 @@ import { SupplierPayment } from '../models/supplierPayment.js';
 import { Batch, Product, Receipt } from '../db.js';
 import {
   allocateProRataPaise,
-  computeLinePricingPaise,
+  applyDiscountPercentPaise,
+  computePurchaseLineCostPaise,
   fromPaise,
   toPaise,
   toPaiseOptional,
@@ -19,28 +21,128 @@ import { receiveStockIntoBatch } from './inventoryService.js';
 import { nextSequenceNumber } from './sequenceService.js';
 import { ErpError } from './erpErrors.js';
 
+export type CanonicalPoStatus =
+  | 'DRAFT'
+  | 'APPROVED'
+  | 'ORDERED'
+  | 'DISPATCHED'
+  | 'PARTIALLY_RECEIVED'
+  | 'RECEIVED'
+  | 'CLOSED'
+  | 'CANCELLED';
+
+const LEGACY_STATUS_MAP: Record<string, CanonicalPoStatus> = {
+  draft: 'DRAFT',
+  DRAFT: 'DRAFT',
+  approved: 'APPROVED',
+  APPROVED: 'APPROVED',
+  sent: 'ORDERED',
+  ordered: 'ORDERED',
+  ORDERED: 'ORDERED',
+  dispatched: 'DISPATCHED',
+  DISPATCHED: 'DISPATCHED',
+  partially_received: 'PARTIALLY_RECEIVED',
+  PARTIALLY_RECEIVED: 'PARTIALLY_RECEIVED',
+  received: 'RECEIVED',
+  RECEIVED: 'RECEIVED',
+  closed: 'CLOSED',
+  CLOSED: 'CLOSED',
+  cancelled: 'CANCELLED',
+  CANCELLED: 'CANCELLED',
+};
+
+export const PO_ALLOWED_TRANSITIONS: Record<CanonicalPoStatus, CanonicalPoStatus[]> = {
+  DRAFT: ['APPROVED', 'CANCELLED'],
+  APPROVED: ['ORDERED', 'CANCELLED'],
+  ORDERED: ['DISPATCHED', 'PARTIALLY_RECEIVED', 'RECEIVED', 'CANCELLED'],
+  DISPATCHED: ['PARTIALLY_RECEIVED', 'RECEIVED', 'CANCELLED'],
+  PARTIALLY_RECEIVED: ['PARTIALLY_RECEIVED', 'RECEIVED', 'CLOSED'],
+  RECEIVED: ['CLOSED'],
+  CLOSED: [],
+  CANCELLED: [],
+};
+
+const RECEIVABLE_PO_STATUSES = new Set<CanonicalPoStatus>([
+  'APPROVED',
+  'ORDERED',
+  'DISPATCHED',
+  'PARTIALLY_RECEIVED',
+]);
+
+export function normalizePoStatus(status: string): CanonicalPoStatus {
+  const mapped = LEGACY_STATUS_MAP[String(status || '').trim()];
+  if (!mapped) {
+    throw new ErpError(400, 'INVALID_PO_STATUS', `Unsupported purchase order status: ${status}`);
+  }
+  return mapped;
+}
+
+export function isValidPoTransition(fromRaw: string, toRaw: string): boolean {
+  const from = normalizePoStatus(fromRaw);
+  const to = normalizePoStatus(toRaw);
+  return (PO_ALLOWED_TRANSITIONS[from] || []).includes(to);
+}
+
+/** Create a wholesale Purchase Order in DRAFT status (never modifies sellable inventory). */
 export async function createPurchaseOrder(params: {
   tenantId?: string;
+  companyId?: string;
+  companyDealId?: string;
   supplierId: string;
+  purchaseType?: 'owned' | 'consignment';
+  paymentType?: 'cash' | 'credit';
+  paymentTermsDays?: number;
+  supplierInvoiceNumber?: string;
+  supplierInvoiceDate?: string | Date;
+  orderDiscountPercent?: number;
+  orderDiscountAmount?: number;
+  orderDiscountPaise?: number;
   items: Array<{
     productId: string;
     productName?: string;
     brandName?: string;
     unit?: string;
     orderedQty: number;
+    freeQty?: number;
+    schemeDescription?: string;
     rate?: number;
     ratePaise?: number;
+    taxBasis?: 'inclusive' | 'exclusive';
     discountPercent?: number;
+    discountAmount?: number;
+    discountAmountPaise?: number;
     gstPercent?: number;
     batchNumber?: string;
+    manufactureDate?: string | Date;
     expiryDate?: string | Date;
+    mrp?: number;
+    mrpPaise?: number;
   }>;
   expectedDeliveryDate?: string | Date;
   notes?: string;
   idempotencyKey?: string;
   createdBy: string;
 }) {
-  const { tenantId = 'shop', supplierId, items, expectedDeliveryDate, notes, idempotencyKey, createdBy } = params;
+  const {
+    tenantId = 'shop',
+    companyId,
+    companyDealId,
+    supplierId,
+    purchaseType = 'owned',
+    paymentType = 'credit',
+    paymentTermsDays,
+    supplierInvoiceNumber,
+    supplierInvoiceDate,
+    orderDiscountPercent = 0,
+    orderDiscountAmount,
+    orderDiscountPaise: rawOrderDiscPaise,
+    items,
+    expectedDeliveryDate,
+    notes,
+    idempotencyKey,
+    createdBy,
+  } = params;
+
   if (!supplierId) throw new ErpError(400, 'SUPPLIER_ID_REQUIRED', 'supplierId is required');
   if (!Array.isArray(items) || items.length === 0) {
     throw new ErpError(400, 'ITEMS_REQUIRED', 'items array is required');
@@ -59,18 +161,30 @@ export async function createPurchaseOrder(params: {
       throw new ErpError(404, 'SUPPLIER_NOT_FOUND', 'Supplier not found or inactive');
     }
 
+    let resolvedCompany: any = null;
+    if (companyId) {
+      resolvedCompany = await CompanyMaster.findById(companyId).session(session);
+      if (!resolvedCompany || resolvedCompany.isActive === false) {
+        throw new ErpError(404, 'COMPANY_NOT_FOUND', 'Company master record not found or inactive');
+      }
+    }
+
     const poNumber = await nextSequenceNumber('PO', { tenantId, dateScope: 'day', session });
     const enrichedItems: any[] = [];
-    let totalExpectedAmountPaise = 0;
+    let subtotalPaise = 0;
+    let itemDiscountTotalPaise = 0;
+    let gstTotalPaise = 0;
+    let linesTotalPaise = 0;
 
     for (const item of items) {
       const orderedQty = Number(item.orderedQty);
+      const freeQty = Math.max(0, Number(item.freeQty ?? 0));
       if (!item.productId || !Number.isFinite(orderedQty) || orderedQty <= 0) {
         throw new ErpError(400, 'INVALID_PO_ITEM', 'Each PO item requires a productId and positive orderedQty');
       }
 
       const product: any = await Product.findById(item.productId)
-        .select('name company baseStockUnit gstRate gstInclusive')
+        .select('name company baseStockUnit gstRate gstInclusive rateTaxBasis mrp mrpPaise')
         .session(session);
       if (!product) {
         throw new ErpError(404, 'PRODUCT_NOT_FOUND', `Product not found: ${item.productId}`);
@@ -78,46 +192,90 @@ export async function createPurchaseOrder(params: {
 
       const ratePaise =
         item.ratePaise != null ? Math.round(Number(item.ratePaise)) : toPaiseOptional(item.rate) ?? 0;
-      const pricing = computeLinePricingPaise({
+      const itemFlatDiscPaise =
+        item.discountAmountPaise != null
+          ? Math.round(Number(item.discountAmountPaise))
+          : toPaiseOptional(item.discountAmount) ?? 0;
+      const taxBasis = item.taxBasis || product.rateTaxBasis || 'exclusive';
+      const gstPercent = Number(item.gstPercent ?? product.gstRate ?? 0);
+
+      const lineCost = computePurchaseLineCostPaise({
         ratePaise,
-        quantity: orderedQty,
+        billedQty: orderedQty,
+        freeQty,
         discountPercent: Number(item.discountPercent) || 0,
-        gstPercent: Number(item.gstPercent ?? product.gstRate ?? 0),
-        gstInclusive: false,
+        discountAmountPaise: itemFlatDiscPaise,
+        gstPercent,
+        rateTaxBasis: taxBasis,
       });
 
-      totalExpectedAmountPaise += pricing.totalPaise;
+      subtotalPaise += lineCost.taxablePaise;
+      itemDiscountTotalPaise += lineCost.discountPaise;
+      gstTotalPaise += lineCost.gstPaise;
+      linesTotalPaise += lineCost.totalPayablePaise;
+
+      const itemMrpPaise =
+        item.mrpPaise != null
+          ? Math.round(Number(item.mrpPaise))
+          : toPaiseOptional(item.mrp) ?? product.mrpPaise ?? toPaiseOptional(product.mrp);
+
       enrichedItems.push({
         productId: product._id,
         productName: product.name || item.productName || '',
         brandName: product.company || item.brandName || '',
         unit: item.unit || product.baseStockUnit,
         orderedQty,
+        freeQty,
+        schemeDescription: item.schemeDescription,
         rate: fromPaise(ratePaise),
         ratePaise,
+        taxBasis,
         discountPercent: Number(item.discountPercent) || 0,
-        discountAmountPaise: pricing.discountPaise,
-        taxableAmountPaise: pricing.taxablePaise,
-        gstPercent: Number(item.gstPercent ?? product.gstRate ?? 0),
-        gstAmountPaise: pricing.gstPaise,
-        totalAmount: fromPaise(pricing.totalPaise),
-        totalAmountPaise: pricing.totalPaise,
+        discountAmountPaise: lineCost.discountPaise,
+        taxableAmountPaise: lineCost.taxablePaise,
+        gstPercent,
+        gstAmountPaise: lineCost.gstPaise,
+        totalAmount: fromPaise(lineCost.totalPayablePaise),
+        totalAmountPaise: lineCost.totalPayablePaise,
         batchNumber: item.batchNumber,
+        manufactureDate: item.manufactureDate ? new Date(item.manufactureDate) : undefined,
         expiryDate: item.expiryDate ? new Date(item.expiryDate) : undefined,
+        mrpPaise: itemMrpPaise,
       });
     }
+
+    const { discountPaise: pctOrderDisc } = applyDiscountPercentPaise(linesTotalPaise, orderDiscountPercent || 0);
+    const flatOrderDisc =
+      rawOrderDiscPaise != null ? Math.max(0, Math.round(Number(rawOrderDiscPaise))) : toPaiseOptional(orderDiscountAmount) ?? 0;
+    const orderDiscountPaise = Math.min(linesTotalPaise, pctOrderDisc + flatOrderDisc);
+    const totalExpectedAmountPaise = Math.max(0, linesTotalPaise - orderDiscountPaise);
 
     const [po] = await PurchaseOrder.create(
       [
         {
           tenantId,
           poNumber,
+          status: 'DRAFT',
+          companyId: resolvedCompany?._id,
+          companyName: resolvedCompany?.name || enrichedItems[0]?.brandName,
+          companyDealId: companyDealId && mongoose.Types.ObjectId.isValid(companyDealId) ? companyDealId : undefined,
           supplierId: supplier._id,
           supplierName: supplier.name,
+          purchaseType,
+          paymentType,
+          paymentTermsDays: paymentTermsDays ?? supplier.paymentTermsDays ?? 0,
+          supplierInvoiceNumber: supplierInvoiceNumber?.trim(),
+          supplierInvoiceDate: supplierInvoiceDate ? new Date(supplierInvoiceDate) : undefined,
           items: enrichedItems,
+          subtotalPaise,
+          itemDiscountTotalPaise,
+          orderDiscountPercent: Number(orderDiscountPercent) || 0,
+          orderDiscountPaise,
+          gstTotalPaise,
           totalExpectedAmount: fromPaise(totalExpectedAmountPaise),
           totalExpectedAmountPaise,
-          balancePaise: totalExpectedAmountPaise,
+          totalLandedCostPaise: totalExpectedAmountPaise,
+          balancePaise: purchaseType === 'consignment' ? 0 : totalExpectedAmountPaise,
           expectedDeliveryDate: expectedDeliveryDate ? new Date(expectedDeliveryDate) : undefined,
           notes,
           ...(cleanKey ? { idempotencyKey: cleanKey } : {}),
@@ -142,6 +300,76 @@ export async function createPurchaseOrder(params: {
   });
 }
 
+/** Validate and execute a Purchase Order lifecycle state transition atomically. */
+export async function transitionPurchaseOrderStatus(params: {
+  tenantId?: string;
+  purchaseOrderId: string;
+  targetStatus: string;
+  reason?: string;
+  supplierInvoiceNumber?: string;
+  supplierInvoiceDate?: string | Date;
+  updatedBy: string;
+}) {
+  const target = normalizePoStatus(params.targetStatus);
+
+  return withTransaction(async (session) => {
+    const po: any = await PurchaseOrder.findById(params.purchaseOrderId).session(session);
+    if (!po) throw new ErpError(404, 'PO_NOT_FOUND', 'Purchase order not found');
+
+    const current = normalizePoStatus(po.status);
+    if (current === target) {
+      return po;
+    }
+    if (!isValidPoTransition(current, target)) {
+      throw new ErpError(
+        409,
+        'INVALID_PO_TRANSITION',
+        `Cannot transition PO ${po.poNumber} from ${current} to ${target}`
+      );
+    }
+
+    const before = po.toObject();
+    const now = new Date();
+    po.status = target;
+    if (target === 'APPROVED') {
+      po.approvedBy = params.updatedBy;
+      po.approvedAt = now;
+    } else if (target === 'ORDERED') {
+      po.orderedAt = now;
+    } else if (target === 'DISPATCHED') {
+      po.dispatchedAt = now;
+    } else if (target === 'CLOSED') {
+      po.closedBy = params.updatedBy;
+      po.closedAt = now;
+    } else if (target === 'CANCELLED') {
+      po.cancelledBy = params.updatedBy;
+      po.cancelledAt = now;
+      if (params.reason) po.cancellationReason = params.reason;
+      po.balancePaise = 0;
+    }
+
+    if (params.supplierInvoiceNumber) po.supplierInvoiceNumber = params.supplierInvoiceNumber.trim();
+    if (params.supplierInvoiceDate) po.supplierInvoiceDate = new Date(params.supplierInvoiceDate);
+
+    await po.save({ session });
+
+    await logAudit({
+      tenantId: params.tenantId || 'shop',
+      action: `PO_${target}`,
+      userId: params.updatedBy,
+      collection: 'purchaseorders',
+      documentId: po._id,
+      before,
+      after: po.toObject(),
+      reason: params.reason,
+      session,
+    });
+
+    return po;
+  });
+}
+
+/** Receive goods against an approved/ordered/dispatched PO (creates Batch + StockMovement IN + GRN atomically). */
 export async function receivePurchaseOrderGoods(params: {
   tenantId?: string;
   purchaseOrderId: string;
@@ -149,13 +377,19 @@ export async function receivePurchaseOrderGoods(params: {
     purchaseItemIndex?: number;
     productId?: string;
     acceptedQty: number;
+    freeAcceptedQty?: number;
     damagedQty?: number;
+    rejectedQty?: number;
     missingQty?: number;
     unit?: string;
     batchNumber?: string;
+    manufactureDate?: string | Date;
     expiryDate?: string | Date;
+    mrp?: number;
+    mrpPaise?: number;
   }>;
   supplierInvoiceNumber?: string;
+  supplierInvoiceDate?: string | Date;
   notes?: string;
   idempotencyKey?: string;
   receivedBy: string;
@@ -165,6 +399,7 @@ export async function receivePurchaseOrderGoods(params: {
     purchaseOrderId,
     items,
     supplierInvoiceNumber,
+    supplierInvoiceDate,
     notes,
     idempotencyKey,
     receivedBy,
@@ -189,15 +424,25 @@ export async function receivePurchaseOrderGoods(params: {
 
     const po: any = await PurchaseOrder.findById(purchaseOrderId).session(session);
     if (!po) throw new ErpError(404, 'PO_NOT_FOUND', 'Purchase order not found');
-    if (po.status === 'cancelled') {
+
+    const normalizedStatus = normalizePoStatus(po.status);
+    if (normalizedStatus === 'CANCELLED') {
       throw new ErpError(400, 'PO_CANCELLED', 'Cannot receive goods for a cancelled PO');
     }
-    if (po.status === 'received') {
-      throw new ErpError(400, 'PO_ALREADY_RECEIVED', 'PO is already fully received');
+    if (normalizedStatus === 'RECEIVED' || normalizedStatus === 'CLOSED') {
+      throw new ErpError(400, 'PO_ALREADY_RECEIVED', `PO is already ${normalizedStatus}`);
+    }
+    if (!RECEIVABLE_PO_STATUSES.has(normalizedStatus)) {
+      throw new ErpError(
+        409,
+        'PO_NOT_APPROVED_FOR_RECEIPT',
+        `PO ${po.poNumber} must be APPROVED, ORDERED, DISPATCHED, or PARTIALLY_RECEIVED before goods receipt (current: ${normalizedStatus}).`
+      );
     }
 
     const grId = new mongoose.Types.ObjectId();
     const receiptNumber = await nextSequenceNumber('GR', { tenantId, dateScope: 'day', session });
+    const ownershipType: 'owned' | 'consignment' = po.purchaseType === 'consignment' ? 'consignment' : 'owned';
     const grItems: any[] = [];
     let totalAcceptedQty = 0;
     let grCostPaise = 0;
@@ -215,10 +460,33 @@ export async function receivePurchaseOrderGoods(params: {
       }
 
       const acceptedQty = Number(incoming.acceptedQty) || 0;
+      const freeAcceptedQty = Number(incoming.freeAcceptedQty) || 0;
       const damagedQty = Number(incoming.damagedQty) || 0;
+      const rejectedQty = Number(incoming.rejectedQty) || 0;
       const missingQty = Number(incoming.missingQty) || 0;
-      if (acceptedQty < 0 || damagedQty < 0 || missingQty < 0) {
+      if (acceptedQty < 0 || freeAcceptedQty < 0 || damagedQty < 0 || rejectedQty < 0 || missingQty < 0) {
         throw new ErpError(400, 'INVALID_RECEIPT_QTY', 'Quantities cannot be negative.');
+      }
+      if (acceptedQty + freeAcceptedQty + damagedQty + rejectedQty + missingQty <= 0) {
+        throw new ErpError(400, 'INVALID_RECEIPT_QTY', 'Receipt line must include at least one positive quantity.');
+      }
+
+      const remainingOrdered = Math.max(0, (poItem.orderedQty || 0) - (poItem.receivedQty || 0));
+      if (acceptedQty > remainingOrdered + 0.0001) {
+        throw new ErpError(
+          409,
+          'OVER_RECEIPT_NOT_ALLOWED',
+          `Accepted quantity (${acceptedQty}) exceeds remaining ordered quantity (${remainingOrdered}) for ${poItem.productName}.`
+        );
+      }
+
+      const remainingFree = Math.max(0, (poItem.freeQty || 0) - (poItem.receivedFreeQty || 0));
+      if (poItem.freeQty > 0 && freeAcceptedQty > remainingFree + 0.0001) {
+        throw new ErpError(
+          409,
+          'OVER_RECEIPT_NOT_ALLOWED',
+          `Free quantity (${freeAcceptedQty}) exceeds remaining scheme free quantity (${remainingFree}) for ${poItem.productName}.`
+        );
       }
 
       const product: any = await Product.findById(poItem.productId).session(session);
@@ -229,32 +497,71 @@ export async function receivePurchaseOrderGoods(params: {
       const unitToUse = incoming.unit || poItem.unit || product.baseStockUnit;
       const acceptedBaseQty =
         acceptedQty > 0
-          ? normaliseQuantity(acceptedQty, unitToUse, product.packSize ?? undefined, product.baseStockUnit)
+          ? normaliseQuantity(acceptedQty, unitToUse, product.packSize ?? undefined, product.baseStockUnit, product.unitConversions)
+          : 0;
+      const freeBaseQty =
+        freeAcceptedQty > 0
+          ? normaliseQuantity(freeAcceptedQty, unitToUse, product.packSize ?? undefined, product.baseStockUnit, product.unitConversions)
           : 0;
       const damagedBaseQty =
         damagedQty > 0
-          ? normaliseQuantity(damagedQty, unitToUse, product.packSize ?? undefined, product.baseStockUnit)
+          ? normaliseQuantity(damagedQty, unitToUse, product.packSize ?? undefined, product.baseStockUnit, product.unitConversions)
+          : 0;
+      const rejectedBaseQty =
+        rejectedQty > 0
+          ? normaliseQuantity(rejectedQty, unitToUse, product.packSize ?? undefined, product.baseStockUnit, product.unitConversions)
           : 0;
 
       const batchNum =
         String(incoming.batchNumber || poItem.batchNumber || `${receiptNumber}-${product.code}`).trim();
+      const manufactureDate = incoming.manufactureDate || poItem.manufactureDate;
       const expiryDate = incoming.expiryDate || poItem.expiryDate;
       const ratePaise = poItem.ratePaise ?? toPaiseOptional(poItem.rate) ?? 0;
 
+      const itemLinePricing = computePurchaseLineCostPaise({
+        ratePaise,
+        billedQty: acceptedQty,
+        freeQty: freeAcceptedQty,
+        discountPercent: poItem.discountPercent || 0,
+        discountAmountPaise:
+          poItem.orderedQty > 0 && poItem.discountAmountPaise > 0
+            ? Math.round((poItem.discountAmountPaise * acceptedQty) / poItem.orderedQty)
+            : 0,
+        gstPercent: poItem.gstPercent || 0,
+        rateTaxBasis: poItem.taxBasis || 'exclusive',
+      });
+
+      const totalSellableBaseQty = Math.round((acceptedBaseQty + freeBaseQty) * 1_000_000) / 1_000_000;
+      const unitBaseCostPaise =
+        totalSellableBaseQty > 0 && itemLinePricing.totalPayablePaise > 0
+          ? Math.round(itemLinePricing.totalPayablePaise / totalSellableBaseQty)
+          : 0;
+
+      const batchMrpPaise =
+        incoming.mrpPaise != null
+          ? Math.round(Number(incoming.mrpPaise))
+          : toPaiseOptional(incoming.mrp) ?? poItem.mrpPaise ?? product.mrpPaise;
+
       let createdBatchId: mongoose.Types.ObjectId | undefined;
-      if (acceptedBaseQty > 0) {
+      if (totalSellableBaseQty > 0) {
         const received = await receiveStockIntoBatch({
           tenantId,
           productId: product._id,
           supplierId: po.supplierId,
+          companyDealId: po.companyDealId,
+          ownershipType,
           batchNumber: batchNum,
+          manufactureDate,
           expiryDate,
           purchaseDate: po.orderDate || new Date(),
-          acceptedQtyBase: acceptedBaseQty,
+          mrpPaise: batchMrpPaise,
+          acceptedQtyBase: totalSellableBaseQty,
+          freeQtyBase: freeBaseQty,
           damagedQtyBase: damagedBaseQty,
-          purchaseRatePaise: ratePaise,
-          gstPaise: poItem.gstAmountPaise,
-          landedCostPaise: ratePaise,
+          rejectedQtyBase: rejectedBaseQty,
+          purchaseRatePaise: unitBaseCostPaise,
+          gstPaise: itemLinePricing.gstPaise,
+          landedCostPaise: unitBaseCostPaise,
           goodsReceiptId: grId,
           referenceType: 'GoodsReceipt',
           referenceId: grId,
@@ -266,19 +573,13 @@ export async function receivePurchaseOrderGoods(params: {
         createdBatchId = received.batch._id;
       }
 
-      const itemLinePricing = computeLinePricingPaise({
-        ratePaise,
-        quantity: acceptedQty,
-        discountPercent: poItem.discountPercent || 0,
-        gstPercent: poItem.gstPercent || 0,
-        gstInclusive: false,
-      });
-
-      totalAcceptedQty += acceptedQty;
-      grCostPaise += itemLinePricing.totalPaise;
+      totalAcceptedQty += acceptedQty + freeAcceptedQty;
+      grCostPaise += itemLinePricing.totalPayablePaise;
 
       poItem.receivedQty = (poItem.receivedQty || 0) + acceptedQty;
+      if (freeAcceptedQty) poItem.receivedFreeQty = (poItem.receivedFreeQty || 0) + freeAcceptedQty;
       if (damagedQty) poItem.damagedQty = (poItem.damagedQty || 0) + damagedQty;
+      if (rejectedQty) poItem.rejectedQty = (poItem.rejectedQty || 0) + rejectedQty;
       if (missingQty) poItem.missingQty = (poItem.missingQty || 0) + missingQty;
 
       grItems.push({
@@ -286,22 +587,23 @@ export async function receivePurchaseOrderGoods(params: {
         productId: product._id,
         productName: product.name || poItem.productName || '',
         batchId: createdBatchId,
+        ownershipType,
         acceptedQty,
-        acceptedBaseQty,
+        freeAcceptedQty,
+        acceptedBaseQty: totalSellableBaseQty,
         damagedQty,
+        rejectedQty,
         missingQty,
         pendingQty: Math.max(0, (poItem.orderedQty || 0) - poItem.receivedQty),
         unit: product.baseStockUnit,
         batchNumber: batchNum,
+        manufactureDate: manufactureDate ? new Date(manufactureDate) : undefined,
         expiryDate: expiryDate ? new Date(expiryDate) : undefined,
-        purchaseRatePaise: ratePaise,
-        unitCostPaise: ratePaise,
-        landedCostPaise: ratePaise,
+        mrpPaise: batchMrpPaise,
+        purchaseRatePaise: unitBaseCostPaise,
+        unitCostPaise: unitBaseCostPaise,
+        landedCostPaise: unitBaseCostPaise,
       });
-    }
-
-    if (grItems.length === 0) {
-      throw new ErpError(400, 'NO_ITEMS_PROCESSED', 'At least one item must be provided.');
     }
 
     const [goodsReceipt] = await GoodsReceipt.create(
@@ -310,8 +612,11 @@ export async function receivePurchaseOrderGoods(params: {
           _id: grId,
           tenantId,
           purchaseOrderId: po._id,
+          companyId: po.companyId,
           supplierId: po.supplierId,
+          ownershipType,
           supplierInvoiceNumber: supplierInvoiceNumber || po.supplierInvoiceNumber,
+          supplierInvoiceDate: supplierInvoiceDate ? new Date(supplierInvoiceDate) : po.supplierInvoiceDate,
           receiptNumber,
           receivedBy,
           items: grItems,
@@ -325,16 +630,21 @@ export async function receivePurchaseOrderGoods(params: {
     );
 
     const allReceived = po.items.every((it: any) => (it.receivedQty || 0) >= (it.orderedQty || 0));
-    po.status = allReceived ? 'received' : 'partially_received';
+    po.status = allReceived ? 'RECEIVED' : 'PARTIALLY_RECEIVED';
     po.receivedDate = new Date();
     const prevRecPaise = po.totalReceivedAmountPaise ?? toPaise(po.totalReceivedAmount || 0);
     const nextRecPaise = prevRecPaise + grCostPaise;
     po.totalReceivedAmountPaise = nextRecPaise;
     po.totalReceivedAmount = fromPaise(nextRecPaise);
+    if (po.allocatedExpenseTotalPaise != null) {
+      po.totalLandedCostPaise = nextRecPaise + (po.allocatedExpenseTotalPaise || 0);
+    }
     if (supplierInvoiceNumber) po.supplierInvoiceNumber = supplierInvoiceNumber;
+    if (supplierInvoiceDate) po.supplierInvoiceDate = new Date(supplierInvoiceDate);
     await po.save({ session });
 
-    if (grCostPaise > 0) {
+    // Owned inward accrues supplier payable; consignment payable accrues only when sold units settle
+    if (ownershipType === 'owned' && grCostPaise > 0) {
       await Supplier.findByIdAndUpdate(
         po.supplierId,
         { $inc: { outstandingPayablePaise: grCostPaise } },
@@ -371,6 +681,7 @@ export async function createDirectReceipt(params: {
     productId: string;
     batchId?: string;
     batchNumber?: string;
+    manufactureDate?: string | Date;
     expiryDate?: string | Date;
     quantity: number;
     packSize?: number;
@@ -408,7 +719,8 @@ export async function createDirectReceipt(params: {
         Number(it.quantity),
         it.unit || prod.baseStockUnit,
         it.packSize ?? prod.packSize ?? undefined,
-        prod.baseStockUnit
+        prod.baseStockUnit,
+        prod.unitConversions
       );
 
       const batchNumber = String(it.batchNumber || `REC-${invoiceNumber}-${prod.code}`).trim();
@@ -417,6 +729,7 @@ export async function createDirectReceipt(params: {
         productId: prod._id,
         supplierId,
         batchNumber,
+        manufactureDate: it.manufactureDate,
         expiryDate: it.expiryDate,
         purchaseDate: receiptDate || new Date(),
         acceptedQtyBase: qtyBase,
@@ -513,7 +826,6 @@ export async function completeReceiptCosting(params: {
     };
     await receipt.save({ session });
 
-    // Allocate effective cost across receipt batches proportionally by base quantity
     const weights = (receipt.items || []).map((it: any) => Number(it.quantity || 0));
     const allocatedCosts = allocateProRataPaise(totalEffectiveCostPaise, weights);
 
@@ -579,9 +891,20 @@ export async function completeReceiptCosting(params: {
 export async function addPurchaseOrderExpense(params: {
   tenantId?: string;
   purchaseOrderId: string;
-  category: 'transport' | 'own_vehicle_fuel' | 'vehicle_rental' | 'loading' | 'unloading' | 'other';
+  category:
+    | 'transport'
+    | 'truck_rent'
+    | 'own_vehicle_fuel'
+    | 'vehicle_rental'
+    | 'loading'
+    | 'unloading'
+    | 'labour'
+    | 'other';
   amount: number;
   expenseDate?: string | Date;
+  paymentMethod?: 'Cash' | 'UPI' | 'Bank' | 'Cheque' | 'Credit' | 'Paid by Supplier';
+  referenceNumber?: string;
+  paidBy?: string;
   notes?: string;
   vehicleDetails?: any;
   attachmentUrl?: string;
@@ -611,6 +934,9 @@ export async function addPurchaseOrderExpense(params: {
           amountPaise,
           amount: fromPaise(amountPaise),
           expenseDate: params.expenseDate ? new Date(params.expenseDate) : new Date(),
+          paymentMethod: params.paymentMethod || 'Cash',
+          referenceNumber: params.referenceNumber,
+          paidBy: params.paidBy,
           notes: params.notes,
           vehicleDetails: params.vehicleDetails,
           attachmentUrl: params.attachmentUrl,
@@ -636,10 +962,187 @@ export async function addPurchaseOrderExpense(params: {
   });
 }
 
+/**
+ * Allocates unallocated PO transport/loading/labour expenses across PO GoodsReceipt batches
+ * using `by_value` or `by_quantity` pro-rata math. Guards against duplicate allocation.
+ */
+export async function allocatePurchaseOrderExpenses(params: {
+  tenantId?: string;
+  purchaseOrderId: string;
+  expenseIds?: string[];
+  allocationMethod?: 'by_value' | 'by_quantity';
+  idempotencyKey?: string;
+  allocatedBy: string;
+}) {
+  const {
+    tenantId = 'shop',
+    purchaseOrderId,
+    expenseIds,
+    allocationMethod = 'by_value',
+    allocatedBy,
+  } = params;
+
+  return withTransaction(async (session) => {
+    const po: any = await PurchaseOrder.findById(purchaseOrderId).session(session);
+    if (!po) throw new ErpError(404, 'PO_NOT_FOUND', 'Purchase order not found');
+
+    const grs: any[] = await GoodsReceipt.find({ purchaseOrderId: po._id }).session(session);
+    const batchIds = [...new Set(
+      grs.flatMap((gr) => (gr.items || []).map((it: any) => it.batchId).filter(Boolean).map(String))
+    )];
+
+    if (batchIds.length === 0) {
+      throw new ErpError(
+        409,
+        'NO_BATCHES_FOR_ALLOCATION',
+        'No goods receipt stock batches exist on this PO yet to absorb landed cost expenses.'
+      );
+    }
+
+    const batches: any[] = await Batch.find({ _id: { $in: batchIds } }).session(session);
+    if (batches.length === 0) {
+      throw new ErpError(404, 'BATCHES_NOT_FOUND', 'Linked batches not found for expense allocation.');
+    }
+
+    const expFilter: any = { purchaseOrderId: po._id };
+    if (Array.isArray(expenseIds) && expenseIds.length > 0) {
+      expFilter._id = { $in: expenseIds };
+    } else {
+      expFilter.allocatedToBatches = { $ne: true };
+    }
+
+    const candidateExpenses: any[] = await PurchaseExpense.find(expFilter).session(session);
+    if (candidateExpenses.length === 0) {
+      throw new ErpError(409, 'NO_UNALLOCATED_EXPENSES', 'No unallocated purchase expenses found on this PO.');
+    }
+
+    const alreadyAllocated = candidateExpenses.filter((e) => e.allocatedToBatches === true);
+    if (alreadyAllocated.length > 0) {
+      throw new ErpError(
+        409,
+        'EXPENSES_ALREADY_ALLOCATED',
+        'One or more expenses have already been allocated to batches (duplicate allocation blocked).'
+      );
+    }
+
+    const totalExpensePaise = candidateExpenses.reduce(
+      (s, e) => s + (e.amountPaise ?? toPaise(e.amount || 0)),
+      0
+    );
+
+    const weights = batches.map((b) => {
+      const qty = Number(b.receivedQuantity ?? b.quantity ?? 0);
+      if (allocationMethod === 'by_quantity') return qty;
+      const baseCost = b.purchaseRatePaise ?? b.unitCostPaise ?? 0;
+      return qty * Math.max(1, baseCost);
+    });
+
+    const allocatedPerBatch = allocateProRataPaise(totalExpensePaise, weights);
+    const batchAllocResults: any[] = [];
+
+    for (let i = 0; i < batches.length; i++) {
+      const b = batches[i];
+      const addExpensePaise = allocatedPerBatch[i] || 0;
+      const qty = Number(b.receivedQuantity ?? b.quantity ?? 0);
+      const totalExpForBatch = (b.allocatedExpensePaise || 0) + addExpensePaise;
+      const unitPurchaseCostPaise = b.purchaseRatePaise ?? b.unitCostPaise ?? 0;
+      const perUnitExpPaise = qty > 0 ? Math.round(totalExpForBatch / qty) : 0;
+      const newLandedUnitPaise = unitPurchaseCostPaise + perUnitExpPaise;
+
+      b.allocatedExpensePaise = totalExpForBatch;
+      b.allocationMethod = allocationMethod;
+      b.landedCostPaise = newLandedUnitPaise;
+      b.landedCost = fromPaise(newLandedUnitPaise);
+      b.unitCostPaise = newLandedUnitPaise;
+      b.unitCost = fromPaise(newLandedUnitPaise);
+      await b.save({ session });
+
+      await Product.findByIdAndUpdate(
+        b.productId,
+        {
+          $set: {
+            landedCostPerUnitPaise: newLandedUnitPaise,
+            landedCostPerUnit: fromPaise(newLandedUnitPaise),
+          },
+        },
+        { session }
+      );
+
+      batchAllocResults.push({
+        batchId: b._id,
+        batchNumber: b.batchNumber,
+        allocatedExpensePaise: addExpensePaise,
+        totalAllocatedExpensePaise: totalExpForBatch,
+        newLandedCostPerUnitPaise: newLandedUnitPaise,
+      });
+    }
+
+    const now = new Date();
+    const allocatedBatchObjIds = batches.map((b) => b._id);
+    for (const exp of candidateExpenses) {
+      const updated = await PurchaseExpense.findOneAndUpdate(
+        { _id: exp._id, allocatedToBatches: { $ne: true } },
+        {
+          $set: {
+            allocatedToBatches: true,
+            allocationMethod,
+            allocatedAt: now,
+            allocatedBy,
+            allocatedBatchIds: allocatedBatchObjIds,
+          },
+        },
+        { session, new: true }
+      );
+      if (!updated) {
+        throw new ErpError(
+          409,
+          'EXPENSES_ALREADY_ALLOCATED',
+          `Concurrent duplicate allocation detected on expense ${exp._id}`
+        );
+      }
+    }
+
+    const nextAllocatedTotal = (po.allocatedExpenseTotalPaise || 0) + totalExpensePaise;
+    const baseRecOrExp = po.totalReceivedAmountPaise || po.totalExpectedAmountPaise || 0;
+    po.allocatedExpenseTotalPaise = nextAllocatedTotal;
+    po.totalLandedCostPaise = baseRecOrExp + nextAllocatedTotal;
+    await po.save({ session });
+
+    await logAudit({
+      tenantId,
+      action: 'PO_EXPENSE_ALLOCATE',
+      userId: allocatedBy,
+      collection: 'purchaseorders',
+      documentId: po._id,
+      before: null,
+      after: {
+        allocationMethod,
+        totalExpensePaise,
+        expenseIds: candidateExpenses.map((e) => String(e._id)),
+        batches: batchAllocResults,
+      },
+      session,
+    });
+
+    return {
+      purchaseOrderId: po._id,
+      allocationMethod,
+      allocatedExpenseCount: candidateExpenses.length,
+      totalExpensePaise,
+      batches: batchAllocResults,
+    };
+  });
+}
+
+/**
+ * Record supplier payment with multi-PO / partial / FIFO allocation inside an atomic transaction.
+ */
 export async function recordSupplierPayment(params: {
   tenantId?: string;
   supplierId: string;
   purchaseOrderId?: string;
+  poAllocations?: Array<{ purchaseOrderId: string; amount?: number | string; amountPaise?: number }>;
+  autoAllocateFifo?: boolean;
   amount: number | string;
   method: 'Cash' | 'UPI' | 'Bank' | 'Cheque' | 'Credit Adjustment';
   referenceNumber?: string;
@@ -663,22 +1166,75 @@ export async function recordSupplierPayment(params: {
     const amountPaise = toPaise(params.amount);
     if (amountPaise <= 0) throw new ErpError(400, 'INVALID_PAYMENT_AMOUNT', 'Positive payment amount is required');
 
-    let po: any = null;
-    if (params.purchaseOrderId) {
-      po = await PurchaseOrder.findById(params.purchaseOrderId).session(session);
-      if (!po) throw new ErpError(404, 'PO_NOT_FOUND', 'Purchase order not found');
+    const appliedAllocations: Array<{ purchaseOrderId: mongoose.Types.ObjectId; allocatedAmountPaise: number; allocatedAmount: number }> = [];
+
+    const applyToPo = async (poId: string, allocPaise: number) => {
+      const po: any = await PurchaseOrder.findById(poId).session(session);
+      if (!po) throw new ErpError(404, 'PO_NOT_FOUND', `Purchase order not found: ${poId}`);
       if (String(po.supplierId) !== String(supplier._id)) {
         throw new ErpError(400, 'SUPPLIER_PO_MISMATCH', 'Purchase order belongs to a different supplier');
       }
-
+      if (normalizePoStatus(po.status) === 'CANCELLED') {
+        throw new ErpError(400, 'PO_CANCELLED', `Cannot allocate payment to cancelled PO ${po.poNumber}`);
+      }
       const expectedPaise = po.totalExpectedAmountPaise ?? toPaise(po.totalExpectedAmount || 0);
       const prevPaidPaise = po.paidAmountPaise ?? toPaise(po.paidAmount || 0);
-      const nextPaidPaise = prevPaidPaise + amountPaise;
+      const creditAdj = po.creditNoteAdjustedPaise || 0;
+      const netTotal = Math.max(0, expectedPaise - creditAdj);
+      const nextPaidPaise = prevPaidPaise + allocPaise;
       po.paidAmountPaise = nextPaidPaise;
       po.paidAmount = fromPaise(nextPaidPaise);
-      po.balancePaise = Math.max(0, expectedPaise - nextPaidPaise);
-      po.paymentStatus = nextPaidPaise >= expectedPaise && expectedPaise > 0 ? 'paid' : 'partial';
+      po.balancePaise = Math.max(0, netTotal - nextPaidPaise);
+      po.paymentStatus = netTotal > 0 && nextPaidPaise >= netTotal ? 'paid' : 'partial';
       await po.save({ session });
+
+      appliedAllocations.push({
+        purchaseOrderId: po._id,
+        allocatedAmountPaise: allocPaise,
+        allocatedAmount: fromPaise(allocPaise),
+      });
+    };
+
+    if (Array.isArray(params.poAllocations) && params.poAllocations.length > 0) {
+      let allocSum = 0;
+      for (const a of params.poAllocations) {
+        const pPaise =
+          a.amountPaise != null ? Math.round(Number(a.amountPaise)) : toPaise(a.amount ?? 0);
+        if (pPaise <= 0) throw new ErpError(400, 'INVALID_ALLOCATION', 'Each PO allocation amount must be positive');
+        allocSum += pPaise;
+      }
+      if (allocSum > amountPaise) {
+        throw new ErpError(400, 'ALLOCATION_EXCEEDS_PAYMENT', 'Sum of PO allocations exceeds payment amount');
+      }
+      for (const a of params.poAllocations) {
+        const pPaise =
+          a.amountPaise != null ? Math.round(Number(a.amountPaise)) : toPaise(a.amount ?? 0);
+        await applyToPo(a.purchaseOrderId, pPaise);
+      }
+    } else if (params.purchaseOrderId) {
+      await applyToPo(params.purchaseOrderId, amountPaise);
+    } else if (params.autoAllocateFifo !== false) {
+      const openPos: any[] = await PurchaseOrder.find({
+        supplierId: supplier._id,
+        purchaseType: { $ne: 'consignment' },
+        status: { $nin: ['CANCELLED', 'cancelled', 'DRAFT', 'draft'] },
+        paymentStatus: { $in: ['unpaid', 'partial'] },
+      })
+        .sort({ orderDate: 1, createdAt: 1 })
+        .session(session);
+
+      let remaining = amountPaise;
+      for (const po of openPos) {
+        if (remaining <= 0) break;
+        const expected = po.totalExpectedAmountPaise ?? toPaise(po.totalExpectedAmount || 0);
+        const creditAdj = po.creditNoteAdjustedPaise || 0;
+        const paid = po.paidAmountPaise ?? toPaise(po.paidAmount || 0);
+        const due = Math.max(0, expected - creditAdj - paid);
+        if (due <= 0) continue;
+        const take = Math.min(remaining, due);
+        await applyToPo(String(po._id), take);
+        remaining -= take;
+      }
     }
 
     const paymentNumber = await nextSequenceNumber('SPAY', { tenantId, dateScope: 'day', session });
@@ -688,7 +1244,8 @@ export async function recordSupplierPayment(params: {
           tenantId,
           paymentNumber,
           supplierId: supplier._id,
-          purchaseOrderId: po?._id,
+          purchaseOrderId: appliedAllocations[0]?.purchaseOrderId,
+          poAllocations: appliedAllocations,
           amountPaise,
           amount: fromPaise(amountPaise),
           method: params.method,
@@ -716,6 +1273,11 @@ export async function recordSupplierPayment(params: {
       session,
     });
 
-    return { supplierPayment, updatedSupplierPayablePaise: supplier.outstandingPayablePaise, _idempotent: false };
+    return {
+      supplierPayment,
+      poAllocations: appliedAllocations,
+      updatedSupplierPayablePaise: supplier.outstandingPayablePaise,
+      _idempotent: false,
+    };
   });
 }

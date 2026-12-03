@@ -10,10 +10,22 @@ const LicenseSchema = new mongoose.Schema(
   { _id: false }
 );
 
+const ContactPersonSchema = new mongoose.Schema(
+  {
+    name:        { type: String, required: true, trim: true },
+    designation: { type: String, trim: true },
+    phoneNumber: { type: String, trim: true },
+    email:       { type: String, trim: true, lowercase: true },
+    isPrimary:   { type: Boolean, default: false },
+  },
+  { _id: true }
+);
+
 const CompanyMasterSchema = new mongoose.Schema(
   {
     tenantId:                     { type: String, required: true, default: 'shop', index: true },
-    recordType:                   { type: String, enum: ['shop_entity', 'manufacturer'], required: true, default: 'shop_entity' },
+    recordType:                   { type: String, enum: ['shop_entity', 'manufacturer', 'brand', 'distributor'], required: true, default: 'shop_entity' },
+    parentCompanyId:              { type: mongoose.Schema.Types.ObjectId, ref: 'CompanyMaster', index: true },
     code:                         { type: String, trim: true, uppercase: true, sparse: true, unique: true },
     name:                         { type: String, required: true, trim: true },
     legalName:                    { type: String, trim: true },
@@ -23,6 +35,11 @@ const CompanyMasterSchema = new mongoose.Schema(
     address:                      { type: String, trim: true },
     phoneNumber:                  { type: String, trim: true },
     email:                        { type: String, trim: true, lowercase: true },
+    website:                      { type: String, trim: true },
+    contactPersons:               [ContactPersonSchema],
+    supplierIds:                  [{ type: mongoose.Schema.Types.ObjectId, ref: 'Supplier' }],
+    paymentTermsDays:             { type: Number, default: 0, min: 0 },
+    notes:                        { type: String },
     licenses:                     [LicenseSchema],
     bankDetails: {
       accountName:   { type: String, trim: true },
@@ -42,6 +59,7 @@ const CompanyMasterSchema = new mongoose.Schema(
 
 CompanyMasterSchema.index({ tenantId: 1, recordType: 1, isActive: 1 });
 CompanyMasterSchema.index({ name: 1, recordType: 1 });
+CompanyMasterSchema.index({ supplierIds: 1 });
 
 export const CompanyMaster =
   mongoose.models['CompanyMaster'] ?? mongoose.model('CompanyMaster', CompanyMasterSchema);

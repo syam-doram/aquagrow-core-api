@@ -47,6 +47,12 @@ export function analyzeProductCatalogReadiness(products = [], batches = []) {
     if (!p.brand) missingFields.push('brand');
     if (p.batchTracking && prodBatches.length === 0) missingFields.push('batches (0 records)');
 
+    const gstRate = p.gstRate ?? 0;
+    const taxClassificationStatus = p.taxClassificationStatus || 'unverified';
+    const taxVerified = Boolean(p.taxVerified);
+    const isZeroTaxVerified =
+      taxVerified && ['exempt', 'nil_rated', 'zero_rated'].includes(taxClassificationStatus);
+
     if (
       p.approvedSellingRate != null &&
       p.mrp != null &&
@@ -54,8 +60,9 @@ export function analyzeProductCatalogReadiness(products = [], batches = []) {
     ) {
       anomalies.push(`approvedSellingRate (${p.approvedSellingRate}) exceeds MRP (${p.mrp}) — verify pack vs base unit`);
     }
-    if ((p.gstRate ?? 0) === 0) {
-      anomalies.push('gstRate is 0% (confirm whether exempt or GST slab needs entry)');
+    if (gstRate === 0 && !isZeroTaxVerified) {
+      missingFields.push('taxClassificationStatus (UNVERIFIED_DEFAULT_ZERO_GST)');
+      anomalies.push('gstRate is 0% (unverified default — DO NOT treat as exempt; Admin must verify HSN & GST slab)');
     }
 
     return {
@@ -73,7 +80,9 @@ export function analyzeProductCatalogReadiness(products = [], batches = []) {
       mrp: p.mrp ?? null,
       approvedSellingRate: p.approvedSellingRate ?? null,
       purchaseRate: p.purchaseRate ?? null,
-      gstRate: p.gstRate ?? 0,
+      gstRate,
+      taxClassificationStatus,
+      taxVerified,
       hsnCode: p.hsnCode ?? null,
       missingFields,
       anomalies,
@@ -88,6 +97,7 @@ export function analyzeProductCatalogReadiness(products = [], batches = []) {
     missingPurchaseRateCount: rows.filter((r) => r.purchaseRate == null).length,
     missingSellingRateCount: rows.filter((r) => r.approvedSellingRate == null).length,
     missingHsnCount: rows.filter((r) => !r.hsnCode).length,
+    unverifiedZeroGstCount: rows.filter((r) => r.gstRate === 0 && !(r.taxVerified && ['exempt', 'nil_rated', 'zero_rated'].includes(r.taxClassificationStatus))).length,
     inconsistentCompanyNames,
     rows,
   };

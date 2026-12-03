@@ -2,7 +2,9 @@ import mongoose from 'mongoose';
 import { Product, Batch } from '../db.js';
 import { StockMovement } from '../models/stockMovement.js';
 import { normaliseQuantity } from '../utils/unitConversion.js';
-import { multiplyRatePaiseByQty, toPaiseOptional } from '../utils/money.js';
+import { fromPaise, multiplyRatePaiseByQty, toPaiseOptional } from '../utils/money.js';
+import { withTransaction } from '../utils/transaction.js';
+import { logAudit } from '../utils/auditLog.js';
 import { ErpError } from './erpErrors.js';
 
 export interface BatchCandidate {
@@ -169,7 +171,8 @@ export async function deductStockFEFO(params: DeductStockFefoParams) {
     requestedQuantity,
     requestedUnit || product.baseStockUnit,
     product.packSize ?? undefined,
-    product.baseStockUnit
+    product.baseStockUnit,
+    product.unitConversions
   );
   if (baseQty <= 0) {
     throw new ErpError(400, 'INVALID_QUANTITY', `Quantity must be positive for ${product.name}`);
@@ -237,6 +240,7 @@ export async function deductStockFEFO(params: DeductStockFefoParams) {
           $inc: {
             availableQuantity: -slice.quantity,
             quantity: -slice.quantity,
+            soldQuantity: slice.quantity,
           },
         },
         { session, new: true }
@@ -345,11 +349,17 @@ export interface ReceiveStockBatchParams {
   tenantId?: string;
   productId: string | mongoose.Types.ObjectId;
   supplierId?: string | mongoose.Types.ObjectId;
+  companyDealId?: string | mongoose.Types.ObjectId;
+  ownershipType?: 'owned' | 'consignment';
   batchNumber: string;
+  manufactureDate?: Date | string | null;
   expiryDate?: Date | string | null;
   purchaseDate?: Date | string | null;
+  mrpPaise?: number;
   acceptedQtyBase: number;
+  freeQtyBase?: number;
   damagedQtyBase?: number;
+  rejectedQtyBase?: number;
   purchaseRatePaise?: number;
   gstPaise?: number;
   landedCostPaise?: number;
@@ -358,6 +368,7 @@ export interface ReceiveStockBatchParams {
   referenceType: 'GoodsReceipt' | 'Receipt' | 'OpeningStock' | 'DayClose' | 'Manual' | 'Batch';
   referenceId: mongoose.Types.ObjectId;
   reason?: 'opening_stock' | 'purchase_receipt' | 'goods_receipt' | 'dayclose_adjustment' | 'manual_adjustment';
+  allowExpiredQuarantine?: boolean;
   createdBy: string;
   notes?: string;
   session: mongoose.ClientSession;
@@ -368,11 +379,17 @@ export async function receiveStockIntoBatch(params: ReceiveStockBatchParams) {
     tenantId = 'shop',
     productId,
     supplierId,
+    companyDealId,
+    ownershipType = 'owned',
     batchNumber,
+    manufactureDate,
     expiryDate,
     purchaseDate,
+    mrpPaise,
     acceptedQtyBase,
+    freeQtyBase = 0,
     damagedQtyBase = 0,
+    rejectedQtyBase = 0,
     purchaseRatePaise,
     gstPaise,
     landedCostPaise,
@@ -381,6 +398,7 @@ export async function receiveStockIntoBatch(params: ReceiveStockBatchParams) {
     referenceType,
     referenceId,
     reason = 'purchase_receipt',
+    allowExpiredQuarantine = false,
     createdBy,
     notes,
     session,
@@ -402,6 +420,21 @@ export async function receiveStockIntoBatch(params: ReceiveStockBatchParams) {
   if (expDateObj && Number.isNaN(expDateObj.getTime())) {
     throw new ErpError(400, 'INVALID_EXPIRY_DATE', 'Invalid expiryDate provided.');
   }
+  const mfgDateObj = manufactureDate ? new Date(manufactureDate) : undefined;
+  if (mfgDateObj && Number.isNaN(mfgDateObj.getTime())) {
+    throw new ErpError(400, 'INVALID_MANUFACTURE_DATE', 'Invalid manufactureDate provided.');
+  }
+  if (mfgDateObj && expDateObj && expDateObj.getTime() <= mfgDateObj.getTime()) {
+    throw new ErpError(400, 'INVALID_BATCH_DATES', 'expiryDate must be later than manufactureDate.');
+  }
+  const isExpired = Boolean(expDateObj && expDateObj.getTime() <= Date.now());
+  if (isExpired && !allowExpiredQuarantine) {
+    throw new ErpError(
+      400,
+      'EXPIRED_BATCH_NOT_ALLOWED',
+      `Batch ${String(batchNumber).trim()} is already expired and cannot be added to sellable inventory.`
+    );
+  }
 
   const cleanBatchNo = String(batchNumber).trim();
   const unitCostPaise = landedCostPaise ?? purchaseRatePaise ?? 0;
@@ -411,8 +444,17 @@ export async function receiveStockIntoBatch(params: ReceiveStockBatchParams) {
     batch.quantity = (batch.quantity || 0) + acceptedQtyBase;
     batch.availableQuantity = (batch.availableQuantity ?? 0) + acceptedQtyBase;
     batch.receivedQuantity = (batch.receivedQuantity || 0) + acceptedQtyBase;
+    batch.freeQuantity = (batch.freeQuantity || 0) + (freeQtyBase || 0);
     batch.damagedQuantity = (batch.damagedQuantity || 0) + (damagedQtyBase || 0);
+    batch.rejectedQuantity = (batch.rejectedQuantity || 0) + (rejectedQtyBase || 0);
+    if (ownershipType) batch.ownershipType = ownershipType;
+    if (companyDealId) batch.companyDealId = companyDealId;
+    if (mfgDateObj) batch.manufactureDate = mfgDateObj;
     if (expDateObj) batch.expiryDate = expDateObj;
+    if (mrpPaise != null) {
+      batch.mrpPaise = mrpPaise;
+      batch.mrp = fromPaise(mrpPaise);
+    }
     if (supplierId) batch.supplierId = supplierId;
     if (goodsReceiptId) batch.goodsReceiptId = goodsReceiptId;
     if (receiptId) batch.receiptId = receiptId;
@@ -430,7 +472,7 @@ export async function receiveStockIntoBatch(params: ReceiveStockBatchParams) {
       batch.gstPaise = gstPaise;
       batch.gst = gstPaise / 100;
     }
-    batch.status = expDateObj && expDateObj.getTime() <= Date.now() ? 'expired' : 'active';
+    batch.status = isExpired ? 'expired' : 'active';
     await batch.save({ session });
   } else {
     const [created] = await Batch.create(
@@ -440,16 +482,23 @@ export async function receiveStockIntoBatch(params: ReceiveStockBatchParams) {
           productId: product._id,
           batchNumber: cleanBatchNo,
           supplierId: supplierId || undefined,
+          companyDealId: companyDealId || undefined,
+          ownershipType,
           goodsReceiptId,
           receiptId,
+          manufactureDate: mfgDateObj,
           purchaseDate: purchaseDate ? new Date(purchaseDate) : new Date(),
           receivedDate: new Date(),
           expiryDate: expDateObj,
+          mrpPaise,
+          mrp: mrpPaise != null ? fromPaise(mrpPaise) : undefined,
           quantity: acceptedQtyBase,
-          purchasedQuantity: acceptedQtyBase + (damagedQtyBase || 0),
+          purchasedQuantity: acceptedQtyBase + (damagedQtyBase || 0) + (rejectedQtyBase || 0),
           receivedQuantity: acceptedQtyBase,
+          freeQuantity: freeQtyBase || 0,
           availableQuantity: acceptedQtyBase,
           damagedQuantity: damagedQtyBase || 0,
+          rejectedQuantity: rejectedQtyBase || 0,
           purchaseRatePaise,
           purchaseRate: purchaseRatePaise != null ? purchaseRatePaise / 100 : undefined,
           unitCostPaise: purchaseRatePaise,
@@ -458,7 +507,7 @@ export async function receiveStockIntoBatch(params: ReceiveStockBatchParams) {
           gst: gstPaise != null ? gstPaise / 100 : undefined,
           landedCostPaise,
           landedCost: landedCostPaise != null ? landedCostPaise / 100 : undefined,
-          status: expDateObj && expDateObj.getTime() <= Date.now() ? 'expired' : 'active',
+          status: isExpired ? 'expired' : 'active',
         },
       ],
       { session }
@@ -566,17 +615,24 @@ export async function restoreStockToBatches(params: RestoreStockParams) {
   }
 
   for (const slice of targetSlices) {
+    const incPatch: Record<string, number> = { availableQuantity: slice.qty, quantity: slice.qty };
+    if (reason === 'sale_return' || reason === 'sale_cancel') {
+      incPatch.soldQuantity = -slice.qty;
+    }
     const updatedBatch: any = await Batch.findByIdAndUpdate(
       slice.batchId,
-      { $inc: { availableQuantity: slice.qty, quantity: slice.qty } },
+      { $inc: incPatch },
       { session, new: true }
     );
     if (updatedBatch) {
+      if ((updatedBatch.soldQuantity ?? 0) < 0) {
+        updatedBatch.soldQuantity = 0;
+      }
       const notExpired = !updatedBatch.expiryDate || new Date(updatedBatch.expiryDate).getTime() > Date.now();
       if (updatedBatch.status === 'depleted' && notExpired && updatedBatch.availableQuantity > 0) {
         updatedBatch.status = 'active';
-        await updatedBatch.save({ session });
       }
+      await updatedBatch.save({ session });
     }
 
     const prevBal = runningStock;
@@ -637,4 +693,216 @@ export async function restoreStockToBatches(params: RestoreStockParams) {
   );
 
   return { restoredQuantity: quantityBase, damagedQuantity: 0, product: updatedProduct };
+}
+
+/**
+ * Transactional Admin stock adjustment (manual correction, damage write-off, expiry write-off, audit correction).
+ * Prevents negative stock across both Product and Batch and logs immutable StockMovement + AuditLog.
+ */
+export async function adjustBatchAndProductStock(params: {
+  tenantId?: string;
+  productId: string;
+  batchId?: string;
+  deltaQuantity: number;
+  unit?: string;
+  reason: 'manual_adjustment' | 'expiry_writeoff' | 'damage_writeoff' | 'audit_correction';
+  notes: string;
+  idempotencyKey?: string;
+  createdBy: string;
+}) {
+  const {
+    tenantId = 'shop',
+    productId,
+    batchId,
+    deltaQuantity,
+    unit,
+    reason,
+    notes,
+    idempotencyKey,
+    createdBy,
+  } = params;
+
+  if (!notes?.trim()) {
+    throw new ErpError(400, 'ADJUSTMENT_REASON_REQUIRED', 'Mandatory notes/reason explanation is required.');
+  }
+  const cleanKey = idempotencyKey ? String(idempotencyKey).trim() : undefined;
+
+  return withTransaction(async (session) => {
+    if (cleanKey) {
+      const existing: any = await StockMovement.findOne({ idempotencyKey: cleanKey }).session(session);
+      if (existing) {
+        const prod = await Product.findById(existing.productId).session(session);
+        const batch = existing.batchId ? await Batch.findById(existing.batchId).session(session) : null;
+        return { movement: existing, product: prod, batch, _idempotent: true };
+      }
+    }
+
+    const prod: any = await Product.findById(productId).session(session);
+    if (!prod) throw new ErpError(404, 'PRODUCT_NOT_FOUND', 'Product not found.');
+
+    const absBase = normaliseQuantity(
+      Math.abs(deltaQuantity),
+      unit || prod.baseStockUnit,
+      prod.packSize ?? undefined,
+      prod.baseStockUnit,
+      prod.unitConversions
+    );
+    if (absBase <= 0) {
+      throw new ErpError(400, 'INVALID_ADJUSTMENT_QTY', 'Non-zero adjustment quantity is required.');
+    }
+    const signedBase = deltaQuantity >= 0 ? absBase : -absBase;
+
+    const prevProdQty = Number(prod.stockQuantity || 0);
+    if (prevProdQty + signedBase < 0) {
+      throw new ErpError(
+        409,
+        'NEGATIVE_STOCK_PREVENTED',
+        `Adjustment would drop "${prod.name}" stock below zero (available: ${prevProdQty}).`
+      );
+    }
+
+    let updatedBatch: any = null;
+    if (batchId) {
+      const batch: any = await Batch.findById(batchId).session(session);
+      if (!batch || String(batch.productId) !== String(prod._id)) {
+        throw new ErpError(404, 'BATCH_NOT_FOUND', 'Batch not found for selected product.');
+      }
+      const prevBatchAvail = Number(batch.availableQuantity ?? batch.quantity ?? 0);
+      if (prevBatchAvail + signedBase < 0) {
+        throw new ErpError(
+          409,
+          'NEGATIVE_BATCH_STOCK_PREVENTED',
+          `Adjustment would drop batch ${batch.batchNumber} stock below zero (available: ${prevBatchAvail}).`
+        );
+      }
+      batch.availableQuantity = Math.round((prevBatchAvail + signedBase) * 1_000_000) / 1_000_000;
+      batch.quantity = Math.max(0, Math.round(((batch.quantity || 0) + signedBase) * 1_000_000) / 1_000_000);
+      if (signedBase < 0 && reason === 'damage_writeoff') {
+        batch.damagedQuantity = (batch.damagedQuantity || 0) + absBase;
+      }
+      if (reason === 'expiry_writeoff' && batch.availableQuantity <= 0) {
+        batch.status = 'expired';
+      } else if (batch.availableQuantity <= 0) {
+        batch.status = 'depleted';
+      } else if (batch.status === 'depleted' && (!batch.expiryDate || new Date(batch.expiryDate).getTime() > Date.now())) {
+        batch.status = 'active';
+      }
+      await batch.save({ session });
+      updatedBatch = batch;
+    } else if (prod.batchTracking) {
+      throw new ErpError(400, 'BATCH_ID_REQUIRED', 'batchId is required to adjust batch-tracked products.');
+    }
+
+    const updatedProd: any = await Product.findOneAndUpdate(
+      { _id: prod._id, ...(signedBase < 0 ? { stockQuantity: { $gte: absBase } } : {}) },
+      { $inc: { stockQuantity: signedBase } },
+      { session, new: true }
+    );
+    if (!updatedProd) {
+      throw new ErpError(409, 'CONCURRENT_STOCK_CONFLICT', 'Product stock changed concurrently. Retry.');
+    }
+
+    const [movement] = await StockMovement.create(
+      [
+        {
+          tenantId,
+          productId: prod._id,
+          batchId: updatedBatch?._id,
+          quantity: signedBase,
+          type: signedBase >= 0 ? 'IN' : 'OUT',
+          reason,
+          referenceType: 'Manual',
+          referenceId: updatedBatch?._id || prod._id,
+          unit: prod.baseStockUnit,
+          balanceBefore: prevProdQty,
+          balanceAfter: updatedProd.stockQuantity,
+          batchBalanceAfter: updatedBatch?.availableQuantity,
+          unitCostPaise: updatedBatch?.landedCostPaise ?? updatedBatch?.unitCostPaise ?? prod.landedCostPerUnitPaise ?? prod.purchaseRatePaise ?? 0,
+          notes: notes.trim(),
+          ...(cleanKey ? { idempotencyKey: cleanKey } : {}),
+          createdBy,
+        },
+      ],
+      { session }
+    );
+
+    await logAudit({
+      tenantId,
+      action: `STOCK_${reason.toUpperCase()}`,
+      userId: createdBy,
+      collection: 'products',
+      documentId: prod._id,
+      before: { stockQuantity: prevProdQty, batchAvailable: updatedBatch ? updatedBatch.availableQuantity - signedBase : undefined },
+      after: { stockQuantity: updatedProd.stockQuantity, batchAvailable: updatedBatch?.availableQuantity },
+      reason: notes.trim(),
+      session,
+    });
+
+    return { movement, product: updatedProd, batch: updatedBatch, _idempotent: false };
+  });
+}
+
+/**
+ * Pure non-mutating reconciliation report comparing Product.stockQuantity, Batch sums, and StockMovement net sums,
+ * separating owned inventory from consignment inventory.
+ */
+export function buildInventoryReconciliationSummary(
+  products: ReadonlyArray<any>,
+  batches: ReadonlyArray<any>,
+  movements: ReadonlyArray<any>
+) {
+  const batchesByProduct = new Map<string, { ownedAvail: number; consignmentAvail: number; totalAvail: number }>();
+  for (const b of batches) {
+    const pid = String(b.productId);
+    const entry = batchesByProduct.get(pid) || { ownedAvail: 0, consignmentAvail: 0, totalAvail: 0 };
+    const avail = Number(b.availableQuantity ?? b.quantity ?? 0);
+    if (avail > 0) {
+      if (b.ownershipType === 'consignment') entry.consignmentAvail += avail;
+      else entry.ownedAvail += avail;
+      entry.totalAvail += avail;
+    }
+    batchesByProduct.set(pid, entry);
+  }
+
+  const movementNetByProduct = new Map<string, number>();
+  for (const m of movements) {
+    const pid = String(m.productId);
+    const q = Number(m.quantity || 0);
+    const signed = m.type === 'OUT' && q > 0 ? -q : q;
+    movementNetByProduct.set(pid, (movementNetByProduct.get(pid) || 0) + signed);
+  }
+
+  const rows = products.map((p) => {
+    const pid = String(p._id);
+    const bStats = batchesByProduct.get(pid) || { ownedAvail: 0, consignmentAvail: 0, totalAvail: 0 };
+    const movNet = Math.round((movementNetByProduct.get(pid) || 0) * 1_000_000) / 1_000_000;
+    const prodQty = Math.round(Number(p.stockQuantity || 0) * 1_000_000) / 1_000_000;
+    const batchSum = Math.round(bStats.totalAvail * 1_000_000) / 1_000_000;
+    const batchDelta = Math.round((prodQty - batchSum) * 1_000_000) / 1_000_000;
+    const movementDelta = Math.round((prodQty - movNet) * 1_000_000) / 1_000_000;
+
+    return {
+      productId: pid,
+      code: p.code,
+      name: p.name,
+      company: p.company,
+      unit: p.baseStockUnit,
+      productStockQuantity: prodQty,
+      ownedBatchQuantity: Math.round(bStats.ownedAvail * 1_000_000) / 1_000_000,
+      consignmentBatchQuantity: Math.round(bStats.consignmentAvail * 1_000_000) / 1_000_000,
+      batchAvailableTotal: batchSum,
+      movementNetTotal: movNet,
+      batchDelta,
+      movementDelta,
+      isReconciled:
+        (!p.batchTracking || Math.abs(batchDelta) <= 0.0001) &&
+        (movements.length === 0 || Math.abs(movementDelta) <= 0.0001),
+    };
+  });
+
+  return {
+    totalProducts: rows.length,
+    discrepancyCount: rows.filter((r) => !r.isReconciled).length,
+    rows,
+  };
 }

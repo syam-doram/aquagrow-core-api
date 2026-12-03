@@ -38,6 +38,7 @@ import rolesRoutes from './routes/roles.js';
 import auditRoutes from './routes/audit.js';
 import whatsappRoutes from './routes/whatsapp.js';
 import companyRoutes from './routes/company.js';
+import inventoryRoutes from './routes/inventory.js';
 
 const app = express();
 app.set('trust proxy', 1);
@@ -137,6 +138,7 @@ app.get('/api/shop/permissions', authenticate, requireAnyAdmin, (_req, res) => {
 app.use(['/api/shop/audit-logs', '/api/v1/shop/audit-logs'], auditRoutes);
 app.use(['/api/shop/whatsapp', '/api/whatsapp', '/api/v1/shop/whatsapp'], whatsappRoutes);
 app.use(['/api/shop/company', '/api/v1/shop/company'], companyRoutes);
+app.use(['/api/inventory', '/api/shop/inventory', '/api/v1/shop/inventory'], inventoryRoutes);
 
 app.use('/api/admin', adminApi);
 app.use('/api/shop', shopOrders);

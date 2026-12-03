@@ -265,3 +265,122 @@ export function allocateProRataPaise(totalPaise: number, weights: ReadonlyArray<
   }
   return allocations;
 }
+
+export interface PurchaseLineCostInput {
+  ratePaise: number;
+  billedQty: number | string;
+  freeQty?: number | string;
+  discountPercent?: number | string;
+  discountAmountPaise?: number;
+  gstPercent?: number | string;
+  rateTaxBasis?: 'inclusive' | 'exclusive';
+}
+
+export interface PurchaseLineCostResult {
+  grossPaise: number;
+  discountPaise: number;
+  taxablePaise: number;
+  gstPaise: number;
+  totalPayablePaise: number;
+  billedQty: number;
+  freeQty: number;
+  totalUnitsReceived: number;
+  effectiveUnitCostPaise: number;
+}
+
+/**
+ * Exact integer-paise wholesale purchase cost calculation supporting % or flat discounts,
+ * inclusive/exclusive GST, and supplier free scheme quantities diluting per-unit landed cost.
+ */
+export function computePurchaseLineCostPaise(input: PurchaseLineCostInput): PurchaseLineCostResult {
+  const ratePaise = assertNonNegativePaise(input.ratePaise, 'ratePaise');
+  const billedQtyNum = Number(input.billedQty);
+  const freeQtyNum = Math.max(0, Number(input.freeQty ?? 0));
+  if (!Number.isFinite(billedQtyNum) || billedQtyNum < 0) {
+    throw new RangeError(`Invalid billedQty: ${input.billedQty}`);
+  }
+
+  const grossPaise = multiplyRatePaiseByQty(ratePaise, billedQtyNum);
+  const { discountPaise: pctDiscountPaise } = applyDiscountPercentPaise(grossPaise, input.discountPercent ?? 0);
+  const flatDiscountPaise = input.discountAmountPaise != null
+    ? assertNonNegativePaise(Math.round(input.discountAmountPaise), 'discountAmountPaise')
+    : 0;
+  const discountPaise = Math.min(grossPaise, pctDiscountPaise + flatDiscountPaise);
+  const netAfterDiscPaise = grossPaise - discountPaise;
+
+  const gstPctNum = Number(input.gstPercent ?? 0);
+  if (!Number.isFinite(gstPctNum) || gstPctNum < 0 || gstPctNum > 100) {
+    throw new RangeError(`Invalid gstPercent: ${input.gstPercent}`);
+  }
+
+  let taxablePaise = netAfterDiscPaise;
+  let gstPaise = 0;
+  let totalPayablePaise = netAfterDiscPaise;
+
+  if (gstPctNum > 0 && netAfterDiscPaise > 0) {
+    const { scaled: gstScaled, scalePow } = parseDecimalToScaled(gstPctNum, 'gstPercent');
+    const scaleFactor = SCALE_TEN ** BigInt(scalePow);
+    const hundredScaled = 100n * scaleFactor;
+    if (input.rateTaxBasis === 'inclusive') {
+      taxablePaise = divideBigIntHalfAway(BigInt(netAfterDiscPaise) * hundredScaled, hundredScaled + gstScaled);
+      gstPaise = netAfterDiscPaise - taxablePaise;
+      totalPayablePaise = netAfterDiscPaise;
+    } else {
+      gstPaise = divideBigIntHalfAway(BigInt(netAfterDiscPaise) * gstScaled, hundredScaled);
+      totalPayablePaise = netAfterDiscPaise + gstPaise;
+    }
+  }
+
+  const totalUnitsReceived = Math.round((billedQtyNum + freeQtyNum) * 1_000_000) / 1_000_000;
+  let effectiveUnitCostPaise = 0;
+  if (totalUnitsReceived > 0 && totalPayablePaise > 0) {
+    const { scaled: unitsScaled, scalePow: unitsScale } = parseDecimalToScaled(totalUnitsReceived, 'totalUnitsReceived');
+    const scaleMul = SCALE_TEN ** BigInt(unitsScale);
+    effectiveUnitCostPaise = divideBigIntHalfAway(BigInt(totalPayablePaise) * scaleMul, unitsScaled);
+  }
+
+  return {
+    grossPaise,
+    discountPaise,
+    taxablePaise,
+    gstPaise,
+    totalPayablePaise,
+    billedQty: billedQtyNum,
+    freeQty: freeQtyNum,
+    totalUnitsReceived,
+    effectiveUnitCostPaise,
+  };
+}
+
+export interface ProfitMetricsResult {
+  sellingPricePaise: number;
+  landedCostPaise: number;
+  grossProfitPaise: number;
+  /** Gross profit as % of selling price: ((sell - cost) / sell) * 100 */
+  profitMarginPercent: number;
+  /** Markup as % over landed cost: ((sell - cost) / cost) * 100 */
+  markupPercent: number | null;
+}
+
+/** Calculates exact gross profit and clearly separates Profit Margin % from Markup %. */
+export function computeProfitMetricsPaise(params: {
+  sellingPricePaise: number;
+  landedCostPaise: number;
+}): ProfitMetricsResult {
+  const sellingPricePaise = assertNonNegativePaise(params.sellingPricePaise, 'sellingPricePaise');
+  const landedCostPaise = assertNonNegativePaise(params.landedCostPaise, 'landedCostPaise');
+  const grossProfitPaise = sellingPricePaise - landedCostPaise;
+
+  const profitMarginPercent =
+    sellingPricePaise > 0 ? Math.round((grossProfitPaise / sellingPricePaise) * 10000) / 100 : 0;
+  const markupPercent =
+    landedCostPaise > 0 ? Math.round((grossProfitPaise / landedCostPaise) * 10000) / 100 : null;
+
+  return {
+    sellingPricePaise,
+    landedCostPaise,
+    grossProfitPaise,
+    profitMarginPercent,
+    markupPercent,
+  };
+}
