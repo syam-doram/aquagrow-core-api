@@ -763,6 +763,7 @@ router.get('/profit-by-product', requireAnyAdmin, requireFinancialAccess, requir
       .map((r) => ({
         ...r,
         grossMarginPercent: r.revenuePaise > 0 ? Math.round((r.grossProfitPaise / r.revenuePaise) * 10000) / 100 : 0,
+        markupPercent: r.costOfGoodsPaise > 0 ? Math.round((r.grossProfitPaise / r.costOfGoodsPaise) * 10000) / 100 : 0,
       }))
       .sort((a, b) => b.grossProfitPaise - a.grossProfitPaise);
 
@@ -773,5 +774,168 @@ router.get('/profit-by-product', requireAnyAdmin, requireFinancialAccess, requir
     sendErpError(res, err, '[reports/profit-by-product]');
   }
 });
+
+// ── GET /operating-profit — P&L vs Operating Overhead vs Cash Flow Separation ──
+router.get(
+  '/operating-profit',
+  requireAnyAdmin,
+  requireFinancialAccess,
+  requirePermission('finance:profit:view'),
+  async (req, res) => {
+    try {
+      const { parseIstDateRange, getIstMonthBounds } = await import('../services/sequenceService.js');
+      const { buildGeneralExpenseReport } = await import('../services/expenseService.js');
+      const { ShopPayrollRecord, ShopPayrollPayment } = await import('../models/shopPayroll.js');
+      const { ShopAttendance } = await import('../models/shopAttendance.js');
+      const { ShopFarmer } = await import('../models/shopFarmer.js');
+      const { Supplier } = await import('../models/supplier.js');
+
+      const monthQuery = req.query.month ? String(req.query.month).trim().slice(0, 7) : undefined;
+      const range = monthQuery
+        ? (() => {
+            const b = getIstMonthBounds(monthQuery);
+            return { fromStr: b.from, toStr: b.to, start: b.start, end: b.end };
+          })()
+        : parseIstDateRange(
+            req.query.from as string | undefined,
+            req.query.to as string | undefined,
+            30
+          );
+
+      const startMonthKey = range.fromStr.slice(0, 7);
+      const endMonthKey = range.toStr.slice(0, 7);
+
+      const [
+        invoices,
+        returns,
+        payments,
+        expenseReport,
+        payrollRecords,
+        payrollPayments,
+        attendanceRows,
+        farmers,
+        suppliers,
+      ] = await Promise.all([
+        Invoice.find({ createdAt: { $gte: range.start, $lte: range.end }, status: { $ne: 'cancelled' } })
+          .populate('items.productId', 'purchaseRatePaise landedCostPerUnitPaise')
+          .lean(),
+        SaleReturn.find({ createdAt: { $gte: range.start, $lte: range.end }, refundStatus: { $ne: 'rejected' } }).lean(),
+        Payment.find({ createdAt: { $gte: range.start, $lte: range.end } }).lean(),
+        buildGeneralExpenseReport({ from: range.fromStr, to: range.toStr }),
+        ShopPayrollRecord.find({
+          monthKey: { $gte: startMonthKey, $lte: endMonthKey },
+          status: { $ne: 'cancelled' },
+        }).lean(),
+        ShopPayrollPayment.find({ dateKey: { $gte: range.fromStr, $lte: range.toStr } }).lean(),
+        ShopAttendance.find({ dateKey: { $gte: range.fromStr, $lte: range.toStr } }).lean(),
+        ShopFarmer.find({ active: { $ne: false } }).select('currentOutstandingPaise creditBalance').lean(),
+        Supplier.find({ isActive: { $ne: false } }).select('currentBalancePaise').lean(),
+      ]);
+
+      let grossSalesPaise = 0;
+      let cogsPaise = 0;
+      for (const inv of invoices as any[]) {
+        grossSalesPaise += Number(inv.totalAmountPaise ?? toPaise(inv.totalAmount || 0));
+        for (const it of inv.items || []) {
+          const prod = it.productId || {};
+          const unitCostP = prod.landedCostPerUnitPaise ?? prod.purchaseRatePaise ?? 0;
+          cogsPaise +=
+            it.costSnapshotPaise != null
+              ? Number(it.costSnapshotPaise)
+              : multiplyRatePaiseByQty(unitCostP, Number(it.quantity || 0));
+        }
+      }
+
+      const returnsPaise = (returns as any[]).reduce(
+        (s, r) => s + Number(r.totalRefundPaise ?? toPaise(r.totalRefund || 0)),
+        0
+      );
+      const netRevenuePaise = Math.max(0, grossSalesPaise - returnsPaise);
+      const grossProfitPaise = netRevenuePaise - cogsPaise;
+
+      // Operating overhead (general expenses + non-overlapping DayClose petty expenses + accrued salary)
+      const accruedPayrollPaise = (payrollRecords as any[]).reduce(
+        (s, p) => s + Number(p.grossCompensationPaise ?? p.netPayablePaise ?? 0),
+        0
+      );
+      const totalPayrollPayablePaise = (payrollRecords as any[]).reduce(
+        (s, p) => s + Number(p.pendingBalancePaise || 0),
+        0
+      );
+      const operatingExpensesPaise =
+        expenseReport.totalApprovedPaise + expenseReport.dayClosePettyPaise + accruedPayrollPaise;
+      const operatingProfitEstimatePaise = grossProfitPaise - operatingExpensesPaise;
+
+      // Cash flow & balance sheet layer (strictly separated from P&L)
+      const totalCashInflowsPaise = (payments as any[]).reduce(
+        (s, p) => s + Number(p.amountPaise ?? toPaise(p.amount || 0)),
+        0
+      );
+      const salaryPaidPeriodPaise = (payrollPayments as any[]).reduce(
+        (s, p) => s + Number(p.amountPaise || 0),
+        0
+      );
+      const outstandingFarmerCreditPaise = (farmers as any[]).reduce(
+        (s, f) => s + Number(f.currentOutstandingPaise ?? toPaise(f.creditBalance || 0)),
+        0
+      );
+      const outstandingSupplierPayablePaise = (suppliers as any[]).reduce(
+        (s, sp) => s + Number(sp.currentBalancePaise || 0),
+        0
+      );
+
+      let presentDays = 0;
+      let absentDays = 0;
+      let halfDays = 0;
+      let leaveDays = 0;
+      for (const a of attendanceRows as any[]) {
+        if (a.status === 'present') presentDays += 1;
+        else if (a.status === 'absent') absentDays += 1;
+        else if (a.status === 'half_day') halfDays += 1;
+        else if (a.status === 'paid_leave' || a.status === 'unpaid_leave') leaveDays += 1;
+      }
+
+      res.json({
+        from: range.fromStr,
+        to: range.toStr,
+        pnl: {
+          grossSalesPaise,
+          returnsPaise,
+          netRevenuePaise,
+          cogsPaise,
+          grossProfitPaise,
+          grossMarginPercent: netRevenuePaise > 0 ? Math.round((grossProfitPaise / netRevenuePaise) * 10000) / 100 : 0,
+          markupPercent: cogsPaise > 0 ? Math.round((grossProfitPaise / cogsPaise) * 10000) / 100 : 0,
+          generalShopExpensesPaise: expenseReport.totalApprovedPaise,
+          dayClosePettyExpensesPaise: expenseReport.dayClosePettyPaise,
+          accruedStaffPayrollPaise: accruedPayrollPaise,
+          totalOperatingExpensesPaise: operatingExpensesPaise,
+          operatingProfitEstimatePaise,
+          operatingMarginPercent:
+            netRevenuePaise > 0 ? Math.round((operatingProfitEstimatePaise / netRevenuePaise) * 10000) / 100 : 0,
+        },
+        expensesByCategory: expenseReport.byCategory,
+        cashFlowAndBalances: {
+          collectionsInPeriodPaise: totalCashInflowsPaise,
+          salaryPaidInPeriodPaise: salaryPaidPeriodPaise,
+          outstandingFarmerReceivablePaise: outstandingFarmerCreditPaise,
+          outstandingSupplierPayablePaise,
+          outstandingSalaryPayablePaise: totalPayrollPayablePaise,
+        },
+        attendanceSnapshot: {
+          presentDays,
+          halfDays,
+          absentDays,
+          leaveDays,
+          totalEntries: attendanceRows.length,
+        },
+        accountingBasisNote:
+          'Gross Profit deducts COGS (already inclusive of capitalized purchase transport/loading expenses). Operating Profit Estimate further deducts approved shop overhead and accrued payroll. Cash payouts, receivables, and payables remain cleanly separated from accrual P&L.',
+      });
+    } catch (err) {
+      sendErpError(res, err, '[reports/operating-profit]');
+    }
+  }
+);
 
 export default router;

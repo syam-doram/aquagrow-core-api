@@ -49,6 +49,7 @@ import { Supplier } from '../models/supplier.js';
 import { PurchaseOrder } from '../models/purchaseOrder.js';
 import { GoodsReceipt } from '../models/goodsReceipt.js';
 import { PurchaseExpense } from '../models/purchaseExpense.js';
+import { PurchaseShipment } from '../models/purchaseShipment.js';
 import { SupplierPayment } from '../models/supplierPayment.js';
 import { SupplierReturn } from '../models/supplierReturn.js';
 import { ConsignmentSettlement } from '../models/consignmentSettlement.js';
@@ -367,6 +368,9 @@ function createPhase2bHarness(t: any) {
       .map((g) => attachSave(store.goodsReceipts, g));
     return wrapQuery(list);
   });
+
+  t.mock.method(PurchaseShipment, 'find', () => wrapQuery([]));
+  t.mock.method(PurchaseShipment, 'findOne', () => wrapQuery(null));
 
   t.mock.method(GoodsReceipt, 'create', async (docs: any[]) => {
     return docs.map((d) => {

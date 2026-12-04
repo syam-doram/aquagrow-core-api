@@ -378,8 +378,15 @@ export function serializePurchaseExpense(exp: any, userRole?: string): any {
     delete doc.amount;
     delete doc.amountPaise;
     delete doc.paymentMethod;
+    delete doc.paymentStatus;
     delete doc.referenceNumber;
     delete doc.attachmentUrl;
   }
   return doc;
+}
+
+/** Serialize logistics shipment operationally (zero wholesale cost/margin leakage). */
+export function serializePurchaseShipment(shipment: any): any {
+  if (!shipment) return null;
+  return toPlainObject(shipment);
 }

@@ -34,6 +34,7 @@ export const ALL_SYSTEM_PERMISSIONS = [
   'purchases:receive',
   'purchases:expenses',
   'purchases:rates:view',    // sensitive wholesale supplier rates
+  'purchases:logistics:manage', // vehicle, driver, loaded/arrived/unloaded shipment lifecycle
   // Farmers & Cultures
   'farmers:view',
   'farmers:create',
@@ -47,12 +48,17 @@ export const ALL_SYSTEM_PERMISSIONS = [
   'dayclose:approve',
   'harvests:submit',
   'harvests:review',
-  // Finance & Reports
+  // Finance, Expenses & Reports
   'finance:ledger:view',
   'finance:reports:view',
   'finance:profit:view',
-  // Administration
+  'finance:expenses:manage',
+  // Administration & Shop HRMS
   'staff:manage',
+  'attendance:view',
+  'attendance:manage',
+  'payroll:view',
+  'payroll:manage',
   'roles:manage',
   'audit:view',
   'whatsapp:manage',
@@ -72,12 +78,13 @@ export const DEFAULT_ROLE_PERMISSIONS: Record<string, string[]> = {
     'purchases:view', 'purchases:rates:view', 'purchases:expenses',
     'farmers:view', 'farmers:credit:manage', 'cultures:manage',
     'orders:view', 'dayclose:approve', 'harvests:review',
-    'finance:ledger:view', 'finance:reports:view', 'finance:profit:view',
+    'finance:ledger:view', 'finance:reports:view', 'finance:profit:view', 'finance:expenses:manage',
+    'attendance:view', 'payroll:view', 'payroll:manage',
     'audit:view',
   ],
   [ROLES.INVENTORY_ADMIN]: [
     'products:view', 'products:create', 'products:edit', 'products:pricing:manage',
-    'purchases:view', 'purchases:create', 'purchases:receive',
+    'purchases:view', 'purchases:create', 'purchases:receive', 'purchases:logistics:manage',
     'farmers:view', 'orders:view', 'orders:manage',
     'dayclose:submit', 'dayclose:approve', 'harvests:review',
   ],
@@ -92,20 +99,20 @@ export const DEFAULT_ROLE_PERMISSIONS: Record<string, string[]> = {
   [ROLES.OPERATIONS_ADMIN]: [
     'products:view', 'products:create', 'products:edit',
     'sales:view', 'sales:create', 'sales:return',
-    'purchases:view', 'purchases:create', 'purchases:receive',
+    'purchases:view', 'purchases:create', 'purchases:receive', 'purchases:logistics:manage',
     'farmers:view', 'farmers:create', 'farmers:edit', 'farmers:credit:manage', 'cultures:manage',
     'orders:view', 'orders:manage', 'dayclose:submit', 'dayclose:approve',
     'harvests:submit', 'harvests:review',
     'finance:ledger:view', 'finance:reports:view',
-    'staff:manage', 'whatsapp:manage',
+    'staff:manage', 'attendance:view', 'attendance:manage', 'whatsapp:manage',
   ],
   [ROLES.SHOP_MANAGER]: [
     'products:view', 'products:create', 'products:edit',
     'sales:view', 'sales:create', 'sales:return',
-    'purchases:view', 'purchases:receive',
+    'purchases:view', 'purchases:receive', 'purchases:logistics:manage',
     'farmers:view', 'farmers:create', 'farmers:edit', 'farmers:credit:manage', 'cultures:manage',
     'orders:view', 'orders:manage', 'dayclose:submit', 'harvests:submit',
-    'finance:ledger:view',
+    'finance:ledger:view', 'attendance:view',
   ],
   [ROLES.BILLING_STAFF]: [
     'products:view',
@@ -118,11 +125,12 @@ export const DEFAULT_ROLE_PERMISSIONS: Record<string, string[]> = {
     'products:view',
     'purchases:view',
     'purchases:receive',
+    'purchases:logistics:manage',
     'dayclose:submit',
     'orders:view',
   ],
   [ROLES.SUPPORT_ADMIN]: ['farmers:view', 'orders:view'],
-  [ROLES.HR_ADMIN]: ['staff:manage'],
+  [ROLES.HR_ADMIN]: ['staff:manage', 'attendance:view', 'attendance:manage'],
   [ROLES.TECHNICAL_ADMIN]: ['audit:view'],
 };
 

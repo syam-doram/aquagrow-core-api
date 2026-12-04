@@ -531,7 +531,10 @@ export const connectDB = async () => {
   if (!uri?.trim()) throw new Error('MONGODB_URI is required');
 
   try {
-    await mongoose.connect(uri, { serverSelectionTimeoutMS: 8000 });
+    await mongoose.connect(uri, {
+    serverSelectionTimeoutMS: 8000,
+    ...(process.env.DISABLE_AUTO_INDEX === 'true' ? { autoIndex: false } : {}),
+  });
     console.log('✅ MongoDB Connected — Production Mode');
   } catch (error) {
     console.error('❌ CRITICAL: MongoDB connection failed. Exiting process so the host can restart.');
@@ -823,6 +826,8 @@ const DayCloseSchema = new mongoose.Schema({
   cashCreditRecoveriesPaise: { type: Number, default: 0, min: 0 },
   cashRefundsPaise: { type: Number, default: 0, min: 0 },
   authorizedExpensesPaise: { type: Number, default: 0, min: 0 },
+  generalCashExpensesPaise: { type: Number, default: 0, min: 0 },
+  salaryCashPayoutsPaise: { type: Number, default: 0, min: 0 },
   dailyExpenses: [{
     category: { type: String, trim: true },
     description: { type: String, trim: true },

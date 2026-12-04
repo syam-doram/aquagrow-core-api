@@ -3,6 +3,7 @@ import { CompanyMaster } from '../models/companyMaster.js';
 import { PurchaseOrder } from '../models/purchaseOrder.js';
 import { GoodsReceipt } from '../models/goodsReceipt.js';
 import { PurchaseExpense } from '../models/purchaseExpense.js';
+import { PurchaseShipment, type LogisticsStage } from '../models/purchaseShipment.js';
 import { Supplier } from '../models/supplier.js';
 import { SupplierPayment } from '../models/supplierPayment.js';
 import { Batch, Product, Receipt } from '../db.js';
@@ -641,7 +642,33 @@ export async function receivePurchaseOrderGoods(params: {
     }
     if (supplierInvoiceNumber) po.supplierInvoiceNumber = supplierInvoiceNumber;
     if (supplierInvoiceDate) po.supplierInvoiceDate = new Date(supplierInvoiceDate);
+    if (allReceived) {
+      po.logisticsStatus = 'grn_completed';
+      po.grnCompletedAt = new Date();
+    }
     await po.save({ session });
+
+    // Link GRN cleanly to active shipments; only mark shipment grn_completed when full PO received
+    const shipments: any[] = await PurchaseShipment.find({
+      purchaseOrderId: po._id,
+      logisticsStatus: { $ne: 'grn_completed' },
+    }).session(session);
+    for (const sh of shipments) {
+      sh.linkedGrnIds = sh.linkedGrnIds || [];
+      sh.linkedGrnIds.push(goodsReceipt._id);
+      if (allReceived) {
+        sh.logisticsStatus = 'grn_completed';
+        sh.grnCompletedAt = new Date();
+        sh.statusHistory = sh.statusHistory || [];
+        sh.statusHistory.push({
+          status: 'grn_completed',
+          eventAt: new Date(),
+          updatedBy: receivedBy,
+          notes: `Completed via GRN ${receiptNumber}`,
+        });
+      }
+      await sh.save({ session });
+    }
 
     // Owned inward accrues supplier payable; consignment payable accrues only when sold units settle
     if (ownershipType === 'owned' && grCostPaise > 0) {
@@ -891,7 +918,9 @@ export async function completeReceiptCosting(params: {
 export async function addPurchaseOrderExpense(params: {
   tenantId?: string;
   purchaseOrderId: string;
+  shipmentId?: string;
   category:
+    | 'freight'
     | 'transport'
     | 'truck_rent'
     | 'own_vehicle_fuel'
@@ -903,6 +932,7 @@ export async function addPurchaseOrderExpense(params: {
   amount: number;
   expenseDate?: string | Date;
   paymentMethod?: 'Cash' | 'UPI' | 'Bank' | 'Cheque' | 'Credit' | 'Paid by Supplier';
+  paymentStatus?: 'paid' | 'unpaid' | 'partial';
   referenceNumber?: string;
   paidBy?: string;
   notes?: string;
@@ -930,11 +960,13 @@ export async function addPurchaseOrderExpense(params: {
         {
           tenantId: params.tenantId || 'shop',
           purchaseOrderId: po._id,
+          ...(params.shipmentId && mongoose.Types.ObjectId.isValid(params.shipmentId) ? { shipmentId: params.shipmentId } : {}),
           category: params.category,
           amountPaise,
           amount: fromPaise(amountPaise),
           expenseDate: params.expenseDate ? new Date(params.expenseDate) : new Date(),
           paymentMethod: params.paymentMethod || 'Cash',
+          paymentStatus: params.paymentStatus || 'paid',
           referenceNumber: params.referenceNumber,
           paidBy: params.paidBy,
           notes: params.notes,
@@ -1279,5 +1311,160 @@ export async function recordSupplierPayment(params: {
       updatedSupplierPayablePaise: supplier.outstandingPayablePaise,
       _idempotent: false,
     };
+  });
+}
+
+// ── Phase 3B Logistics & Shipment Lifecycle (strictly separate from inventory qty) ─
+
+const LOGISTICS_TRANSITIONS: Record<LogisticsStage, LogisticsStage[]> = {
+  awaiting_loading: ['loaded_at_supplier', 'dispatched', 'arrived_at_shop', 'unloaded'],
+  loaded_at_supplier: ['dispatched', 'arrived_at_shop', 'unloaded'],
+  dispatched: ['arrived_at_shop', 'unloaded'],
+  arrived_at_shop: ['unloaded'],
+  unloaded: [],
+  grn_completed: [],
+};
+
+/** Create or update a PO shipment/vehicle record without increasing sellable stock. */
+export async function upsertPurchaseShipmentLogistics(params: {
+  tenantId?: string;
+  purchaseOrderId: string;
+  shipmentId?: string;
+  logisticsStatus?: LogisticsStage;
+  ownership?: 'own' | 'hired';
+  vehicleType?: 'auto' | 'mini_lorry' | 'lorry' | 'truck' | 'pickup' | 'other';
+  vehicleNumber?: string;
+  driverName?: string;
+  driverPhone?: string;
+  supplierLoadingLocation?: string;
+  shopUnloadingLocation?: string;
+  loadingAt?: string | Date;
+  dispatchedAt?: string | Date;
+  arrivedAt?: string | Date;
+  unloadedAt?: string | Date;
+  notes?: string;
+  actedBy: string;
+}) {
+  const { tenantId = 'shop', purchaseOrderId, shipmentId, actedBy } = params;
+  const targetStage = params.logisticsStatus;
+  if (targetStage === 'grn_completed') {
+    throw new ErpError(
+      422,
+      'GRN_REQUIRED_FOR_STOCK',
+      'grn_completed status is set automatically upon accepted Goods Receipt (stock cannot increase on arrival/unloading alone)'
+    );
+  }
+
+  return withTransaction(async (session) => {
+    const po: any = await PurchaseOrder.findById(purchaseOrderId).session(session);
+    if (!po) throw new ErpError(404, 'PO_NOT_FOUND', 'Purchase order not found');
+    if (po.status === 'CANCELLED' || po.status === 'cancelled') {
+      throw new ErpError(409, 'PO_CANCELLED', 'Cannot update logistics on a cancelled Purchase Order');
+    }
+
+    let shipment: any = shipmentId
+      ? await PurchaseShipment.findOne({ _id: shipmentId, purchaseOrderId: po._id }).session(session)
+      : await PurchaseShipment.findOne({ purchaseOrderId: po._id, logisticsStatus: { $ne: 'grn_completed' } })
+          .sort({ createdAt: -1 })
+          .session(session);
+
+    const now = new Date();
+    const nextStage: LogisticsStage = targetStage || shipment?.logisticsStatus || 'awaiting_loading';
+
+    if (shipment && targetStage && targetStage !== shipment.logisticsStatus) {
+      const allowed = LOGISTICS_TRANSITIONS[shipment.logisticsStatus as LogisticsStage] || [];
+      if (!allowed.includes(targetStage)) {
+        throw new ErpError(
+          409,
+          'INVALID_LOGISTICS_TRANSITION',
+          `Cannot move shipment ${shipment.shipmentNumber} from ${shipment.logisticsStatus} to ${targetStage}`
+        );
+      }
+    }
+
+    const before = shipment ? shipment.toObject() : null;
+    if (!shipment) {
+      const shipmentNumber = await nextSequenceNumber('SHIP', { tenantId, dateScope: 'day', session });
+      const createdArr = await PurchaseShipment.create(
+        [
+          {
+            tenantId,
+            shipmentNumber,
+            purchaseOrderId: po._id,
+            supplierId: po.supplierId,
+            logisticsStatus: nextStage,
+            ownership: params.ownership || 'hired',
+            vehicleType: params.vehicleType || 'lorry',
+            vehicleNumber: params.vehicleNumber?.trim(),
+            driverName: params.driverName?.trim(),
+            driverPhone: params.driverPhone?.trim(),
+            supplierLoadingLocation: params.supplierLoadingLocation?.trim(),
+            shopUnloadingLocation: params.shopUnloadingLocation?.trim() || 'Kakatiya Aqua Needs Main Godown',
+            loadingAt: params.loadingAt ? new Date(params.loadingAt) : nextStage === 'loaded_at_supplier' ? now : undefined,
+            dispatchedAt: params.dispatchedAt ? new Date(params.dispatchedAt) : nextStage === 'dispatched' ? now : undefined,
+            arrivedAt: params.arrivedAt ? new Date(params.arrivedAt) : nextStage === 'arrived_at_shop' ? now : undefined,
+            unloadedAt: params.unloadedAt ? new Date(params.unloadedAt) : nextStage === 'unloaded' ? now : undefined,
+            statusHistory: [{ status: nextStage, eventAt: now, updatedBy: actedBy, notes: params.notes?.trim() }],
+            notes: params.notes?.trim(),
+            createdBy: actedBy,
+          },
+        ],
+        { session }
+      );
+      shipment = createdArr[0];
+    } else {
+      if (params.ownership) shipment.ownership = params.ownership;
+      if (params.vehicleType) shipment.vehicleType = params.vehicleType;
+      if (params.vehicleNumber !== undefined) shipment.vehicleNumber = params.vehicleNumber.trim();
+      if (params.driverName !== undefined) shipment.driverName = params.driverName.trim();
+      if (params.driverPhone !== undefined) shipment.driverPhone = params.driverPhone.trim();
+      if (params.supplierLoadingLocation !== undefined) shipment.supplierLoadingLocation = params.supplierLoadingLocation.trim();
+      if (params.shopUnloadingLocation !== undefined) shipment.shopUnloadingLocation = params.shopUnloadingLocation.trim();
+      if (params.loadingAt) shipment.loadingAt = new Date(params.loadingAt);
+      if (params.dispatchedAt) shipment.dispatchedAt = new Date(params.dispatchedAt);
+      if (params.arrivedAt) shipment.arrivedAt = new Date(params.arrivedAt);
+      if (params.unloadedAt) shipment.unloadedAt = new Date(params.unloadedAt);
+      if (params.notes !== undefined) shipment.notes = params.notes.trim();
+      if (targetStage && targetStage !== shipment.logisticsStatus) {
+        shipment.logisticsStatus = targetStage;
+        if (targetStage === 'loaded_at_supplier' && !shipment.loadingAt) shipment.loadingAt = now;
+        if (targetStage === 'dispatched' && !shipment.dispatchedAt) shipment.dispatchedAt = now;
+        if (targetStage === 'arrived_at_shop' && !shipment.arrivedAt) shipment.arrivedAt = now;
+        if (targetStage === 'unloaded' && !shipment.unloadedAt) shipment.unloadedAt = now;
+        shipment.statusHistory.push({ status: targetStage, eventAt: now, updatedBy: actedBy, notes: params.notes?.trim() });
+      }
+      shipment.updatedBy = actedBy;
+      await shipment.save({ session });
+    }
+
+    // Mirror non-inventory summary on PO without disturbing PO financial status transitions
+    po.logisticsStatus = shipment.logisticsStatus;
+    if (shipment.supplierLoadingLocation) po.supplierLoadingLocation = shipment.supplierLoadingLocation;
+    if (shipment.shopUnloadingLocation) po.shopUnloadingLocation = shipment.shopUnloadingLocation;
+    if (shipment.loadingAt) po.loadedAt = shipment.loadingAt;
+    if (shipment.arrivedAt) po.arrivedAt = shipment.arrivedAt;
+    if (shipment.unloadedAt) po.unloadedAt = shipment.unloadedAt;
+    if (shipment.dispatchedAt && !po.dispatchedAt) po.dispatchedAt = shipment.dispatchedAt;
+    po.vehicleDetails = {
+      ownership: shipment.ownership,
+      vehicleType: shipment.vehicleType,
+      vehicleNumber: shipment.vehicleNumber,
+      driverName: shipment.driverName,
+      driverPhone: shipment.driverPhone,
+    };
+    await po.save({ session });
+
+    await logAudit({
+      tenantId,
+      action: 'PO_LOGISTICS_UPDATE',
+      userId: actedBy,
+      collection: 'purchaseshipments',
+      documentId: shipment._id,
+      before,
+      after: shipment.toObject(),
+      session,
+    });
+
+    return { shipment, po };
   });
 }

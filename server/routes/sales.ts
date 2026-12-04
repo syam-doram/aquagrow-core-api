@@ -5,6 +5,7 @@
 import express from 'express';
 import { Invoice, Payment } from '../db.js';
 import { SaleReturn } from '../models/saleReturn.js';
+import { CompanyMaster } from '../models/companyMaster.js';
 import { authenticate, requireAnyAdmin, requirePermission } from '../middleware/auth.js';
 import { serializeInvoice, serializeInvoices } from '../utils/serializer.js';
 import { fromPaise, toPaise } from '../utils/money.js';
@@ -17,159 +18,349 @@ import {
 } from '../services/billingService.js';
 import { logAudit } from '../utils/auditLog.js';
 import { sendErpError } from '../services/erpErrors.js';
+import {
+  getIstDateKey,
+  getIstDayBounds,
+  getIstMonthBounds,
+  getIstMonthKey,
+  parseIstDateRange,
+} from '../services/sequenceService.js';
 
 const router = express.Router();
 router.use(authenticate);
 
-// ── GET /calendar — daily sales calendar breakdown (integer paise precision) ─
+// ── GET /calendar — IST daily sales calendar breakdown (paise exact, zero recovery double-counting) ─
 router.get('/calendar', requirePermission('sales:view'), async (req, res) => {
   try {
-    const fromStr = (req.query.from as string) || new Date(Date.now() - 30 * 24 * 3600 * 1000).toISOString().slice(0, 10);
-    const toStr = (req.query.to as string) || new Date().toISOString().slice(0, 10);
+    const monthParam = req.query.month ? String(req.query.month).trim() : undefined;
+    const yearParam = req.query.year ? String(req.query.year).trim() : undefined;
 
-    const fromDate = new Date(`${fromStr}T00:00:00.000Z`);
-    const toDate = new Date(`${toStr}T23:59:59.999Z`);
+    let fromStr: string;
+    let toStr: string;
+    let fromDate: Date;
+    let toDate: Date;
+    let monthKey = getIstMonthKey();
+    let emptyDateKeys: string[] = [];
 
-    const [invoices, payments, returns] = await Promise.all([
-      Invoice.find({ createdAt: { $gte: fromDate, $lte: toDate }, status: { $ne: 'cancelled' } }),
-      Payment.find({ createdAt: { $gte: fromDate, $lte: toDate } }),
-      SaleReturn.find({ createdAt: { $gte: fromDate, $lte: toDate } }),
-    ]);
-
-    const invoiceDayById = new Map<string, string>();
-    for (const inv of invoices) {
-      invoiceDayById.set(String(inv._id), inv.createdAt.toISOString().slice(0, 10));
+    if (yearParam && monthParam && /^\d{4}$/.test(yearParam)) {
+      const mPadded = monthParam.padStart(2, '0');
+      const b = getIstMonthBounds(`${yearParam}-${mPadded}`);
+      monthKey = b.monthKey;
+      fromStr = b.from;
+      toStr = b.to;
+      fromDate = b.start;
+      toDate = b.end;
+      emptyDateKeys = b.dateKeys;
+    } else if (monthParam && /^\d{4}-\d{2}$/.test(monthParam)) {
+      const b = getIstMonthBounds(monthParam);
+      monthKey = b.monthKey;
+      fromStr = b.from;
+      toStr = b.to;
+      fromDate = b.start;
+      toDate = b.end;
+      emptyDateKeys = b.dateKeys;
+    } else {
+      const r = parseIstDateRange(req.query.from as string | undefined, req.query.to as string | undefined, 30);
+      fromStr = r.fromStr;
+      toStr = r.toStr;
+      fromDate = r.start;
+      toDate = r.end;
+      monthKey = toStr.slice(0, 7);
     }
 
-    const calendar: Record<string, {
-      date: string;
-      cashSalesPaise: number;
-      upiSalesPaise: number;
-      creditSalesPaise: number;
-      totalSalesPaise: number;
-      collectionReceivedPaise: number;
-      creditRecoveredPaise: number;
-      returnsPaise: number;
-      billCount: number;
-    }> = {};
+    const [invoices, payments, returns] = await Promise.all([
+      Invoice.find({ createdAt: { $gte: fromDate, $lte: toDate }, status: { $ne: 'cancelled' } }).lean(),
+      Payment.find({ createdAt: { $gte: fromDate, $lte: toDate } }).lean(),
+      SaleReturn.find({ createdAt: { $gte: fromDate, $lte: toDate }, refundStatus: { $ne: 'rejected' } }).lean(),
+    ]);
+
+    const invoiceMetaById = new Map<string, { istDay: string; paymentMode: string }>();
+    for (const inv of invoices as any[]) {
+      invoiceMetaById.set(String(inv._id), {
+        istDay: getIstDateKey(new Date(inv.createdAt)),
+        paymentMode: inv.paymentMode || inv.paymentType || 'Cash',
+      });
+    }
+
+    const createEmptyDay = (date: string) => ({
+      date,
+      cashSalesPaise: 0,
+      upiSalesPaise: 0,
+      bankSalesPaise: 0,
+      creditSalesPaise: 0,
+      mixedSalesPaise: 0,
+      mixedInvoiceCount: 0,
+      totalSalesPaise: 0,
+      collectionReceivedPaise: 0,
+      creditRecoveredPaise: 0,
+      recoveryCashPaise: 0,
+      recoveryUpiPaise: 0,
+      recoveryBankPaise: 0,
+      returnsPaise: 0,
+      billCount: 0,
+    });
+
+    const calendar: Record<string, ReturnType<typeof createEmptyDay>> = {};
+    for (const dk of emptyDateKeys) calendar[dk] = createEmptyDay(dk);
 
     const ensureDay = (day: string) => {
-      if (!calendar[day]) {
-        calendar[day] = {
-          date: day,
-          cashSalesPaise: 0,
-          upiSalesPaise: 0,
-          creditSalesPaise: 0,
-          totalSalesPaise: 0,
-          collectionReceivedPaise: 0,
-          creditRecoveredPaise: 0,
-          returnsPaise: 0,
-          billCount: 0,
-        };
-      }
+      if (!calendar[day]) calendar[day] = createEmptyDay(day);
       return calendar[day];
     };
 
-    for (const inv of invoices) {
-      const bucket = ensureDay(inv.createdAt.toISOString().slice(0, 10));
-      bucket.totalSalesPaise += (inv as any).totalAmountPaise ?? toPaise(inv.totalAmount || 0);
+    for (const inv of invoices as any[]) {
+      const day = getIstDateKey(new Date(inv.createdAt));
+      const bucket = ensureDay(day);
+      const totalP = Number(inv.totalAmountPaise ?? toPaise(inv.totalAmount || 0));
+      const creditP = Number(inv.creditAmountPaise ?? toPaise(inv.creditAmount || 0));
+      bucket.totalSalesPaise += totalP;
+      bucket.creditSalesPaise += creditP;
       bucket.billCount += 1;
+      if (inv.paymentMode === 'Mixed') {
+        bucket.mixedInvoiceCount += 1;
+        bucket.mixedSalesPaise += totalP;
+      }
     }
 
-    for (const pmt of payments) {
-      const day = pmt.createdAt.toISOString().slice(0, 10);
+    for (const pmt of payments as any[]) {
+      const day = getIstDateKey(new Date(pmt.createdAt));
       const bucket = ensureDay(day);
-      const pmtPaise = (pmt as any).amountPaise ?? toPaise(pmt.amount || 0);
+      const pmtPaise = Number(pmt.amountPaise ?? toPaise(pmt.amount || 0));
+      const invMeta = pmt.invoiceId ? invoiceMetaById.get(String(pmt.invoiceId)) : undefined;
+      const isRecovery =
+        pmt.paymentType === 'credit_recovery' ||
+        !pmt.invoiceId ||
+        (invMeta && invMeta.istDay !== day);
 
-      if (Array.isArray((pmt as any).allocations) && (pmt as any).allocations.length > 0) {
-        for (const slice of (pmt as any).allocations) {
-          const sp = slice.amountPaise ?? toPaise(slice.amount || 0);
-          if (slice.method === 'Cash') bucket.cashSalesPaise += sp;
-          else if (slice.method === 'UPI') bucket.upiSalesPaise += sp;
+      const slices =
+        Array.isArray(pmt.allocations) && pmt.allocations.length > 0
+          ? pmt.allocations
+          : [{ method: pmt.method, amountPaise: pmtPaise }];
+
+      if (isRecovery) {
+        bucket.creditRecoveredPaise += pmtPaise;
+        for (const s of slices) {
+          const sp = Number(s.amountPaise ?? toPaise(s.amount || 0));
+          if (s.method === 'Cash') bucket.recoveryCashPaise += sp;
+          else if (s.method === 'UPI') bucket.recoveryUpiPaise += sp;
+          else if (s.method === 'Bank') bucket.recoveryBankPaise += sp;
         }
       } else {
-        if (pmt.method === 'Cash') bucket.cashSalesPaise += pmtPaise;
-        else if (pmt.method === 'UPI') bucket.upiSalesPaise += pmtPaise;
+        for (const s of slices) {
+          const sp = Number(s.amountPaise ?? toPaise(s.amount || 0));
+          if (s.method === 'Cash') bucket.cashSalesPaise += sp;
+          else if (s.method === 'UPI') bucket.upiSalesPaise += sp;
+          else if (s.method === 'Bank') bucket.bankSalesPaise += sp;
+        }
       }
 
       bucket.collectionReceivedPaise += pmtPaise;
-      const isRecovery =
-        (pmt as any).paymentType === 'credit_recovery' ||
-        !pmt.invoiceId ||
-        invoiceDayById.get(String(pmt.invoiceId)) !== day;
-      if (isRecovery) {
-        bucket.creditRecoveredPaise += pmtPaise;
-      }
     }
 
-    for (const ret of returns) {
-      const day = ret.createdAt.toISOString().slice(0, 10);
+    for (const ret of returns as any[]) {
+      const day = getIstDateKey(new Date(ret.createdAt));
       const bucket = ensureDay(day);
-      bucket.returnsPaise += (ret as any).totalRefundPaise ?? toPaise(ret.totalRefund || 0);
+      bucket.returnsPaise += Number(ret.totalRefundPaise ?? toPaise(ret.totalRefund || 0));
     }
 
-    const result = Object.values(calendar)
+    const days = Object.values(calendar)
       .map((c) => {
-        const creditSalesPaise = Math.max(0, c.totalSalesPaise - (c.cashSalesPaise + c.upiSalesPaise));
         const netSalesPaise = c.totalSalesPaise - c.returnsPaise;
         return {
           date: c.date,
+          dateKey: c.date,
           cashSales: fromPaise(c.cashSalesPaise),
           upiSales: fromPaise(c.upiSalesPaise),
-          creditSales: fromPaise(creditSalesPaise),
+          bankSales: fromPaise(c.bankSalesPaise),
+          creditSales: fromPaise(c.creditSalesPaise),
+          mixedSales: fromPaise(c.mixedSalesPaise),
           totalSales: fromPaise(c.totalSalesPaise),
           collectionReceived: fromPaise(c.collectionReceivedPaise),
           creditRecovered: fromPaise(c.creditRecoveredPaise),
           returns: fromPaise(c.returnsPaise),
           netSales: fromPaise(netSalesPaise),
+          cashSalesPaise: c.cashSalesPaise,
+          upiSalesPaise: c.upiSalesPaise,
+          bankSalesPaise: c.bankSalesPaise,
+          creditSalesPaise: c.creditSalesPaise,
+          mixedSalesPaise: c.mixedSalesPaise,
+          mixedInvoiceCount: c.mixedInvoiceCount,
           totalSalesPaise: c.totalSalesPaise,
+          collectionReceivedPaise: c.collectionReceivedPaise,
+          creditRecoveredPaise: c.creditRecoveredPaise,
+          recoveryByMethod: {
+            cashPaise: c.recoveryCashPaise,
+            upiPaise: c.recoveryUpiPaise,
+            bankPaise: c.recoveryBankPaise,
+          },
+          returnsPaise: c.returnsPaise,
           netSalesPaise,
-          creditSalesPaise,
           billCount: c.billCount,
         };
       })
       .sort((a, b) => b.date.localeCompare(a.date));
 
-    res.json(result);
+    if (req.query.format === 'calendar' || (req.query.month && req.query.format !== 'array')) {
+      const summary = days.reduce(
+        (acc, d) => {
+          acc.billCount += d.billCount;
+          acc.totalSalesPaise += d.totalSalesPaise;
+          acc.cashSalesPaise += d.cashSalesPaise;
+          acc.upiSalesPaise += d.upiSalesPaise;
+          acc.bankSalesPaise += d.bankSalesPaise;
+          acc.creditSalesPaise += d.creditSalesPaise;
+          acc.mixedSalesPaise += d.mixedSalesPaise;
+          acc.creditRecoveredPaise += d.creditRecoveredPaise;
+          acc.collectionReceivedPaise += d.collectionReceivedPaise;
+          acc.returnsPaise += d.returnsPaise;
+          acc.netSalesPaise += d.netSalesPaise;
+          return acc;
+        },
+        {
+          billCount: 0,
+          totalSalesPaise: 0,
+          cashSalesPaise: 0,
+          upiSalesPaise: 0,
+          bankSalesPaise: 0,
+          creditSalesPaise: 0,
+          mixedSalesPaise: 0,
+          creditRecoveredPaise: 0,
+          collectionReceivedPaise: 0,
+          returnsPaise: 0,
+          netSalesPaise: 0,
+        }
+      );
+      return res.json({
+        monthKey,
+        from: fromStr,
+        to: toStr,
+        summary,
+        days,
+      });
+    }
+
+    res.json(days);
   } catch (err) {
     sendErpError(res, err, '[sales/calendar]');
   }
 });
 
-// ── GET /daily/:date ──────────────────────────────────────────────────────────
+// ── GET /daily/:date — IST daily sales detail & printable report ───────────────
 router.get('/daily/:date', requirePermission('sales:view'), async (req: any, res) => {
   try {
-    const { date } = req.params;
-    const start = new Date(`${date}T00:00:00.000Z`);
-    const end = new Date(`${date}T23:59:59.999Z`);
+    const { dateKey, start, end } = getIstDayBounds(String(req.params.date).slice(0, 10));
 
-    const invoices = await Invoice.find({ createdAt: { $gte: start, $lte: end } })
-      .populate('items.productId', 'name code unit baseStockUnit category company')
-      .sort({ createdAt: -1 });
-
-    const invoiceIds = invoices.map((i) => i._id);
-    const [payments, returns] = await Promise.all([
-      Payment.find({ $or: [{ invoiceId: { $in: invoiceIds } }, { createdAt: { $gte: start, $lte: end } }] }),
-      SaleReturn.find({ createdAt: { $gte: start, $lte: end } }),
+    const [invoices, dayPayments, returns, shopEntity] = await Promise.all([
+      Invoice.find({ createdAt: { $gte: start, $lte: end } })
+        .populate('items.productId', 'name code unit baseStockUnit category company')
+        .sort({ createdAt: -1 }),
+      Payment.find({ createdAt: { $gte: start, $lte: end } }).sort({ createdAt: -1 }).lean(),
+      SaleReturn.find({ createdAt: { $gte: start, $lte: end }, refundStatus: { $ne: 'rejected' } }).lean(),
+      CompanyMaster.findOne({ recordType: 'shop_entity', isActive: true }).sort({ isDefault: -1 }).lean(),
     ]);
 
-    const totalSalesPaise = invoices
-      .filter((i) => i.status !== 'cancelled')
-      .reduce((s, i) => s + ((i as any).totalAmountPaise ?? toPaise(i.totalAmount || 0)), 0);
-    const totalCollectedPaise = payments.reduce((s, p) => s + ((p as any).amountPaise ?? toPaise(p.amount || 0)), 0);
-    const totalReturnsPaise = returns.reduce((s, r) => s + ((r as any).totalRefundPaise ?? toPaise(r.totalRefund || 0)), 0);
+    const activeInvoices = invoices.filter((i: any) => i.status !== 'cancelled');
+    const invoiceDayIds = new Set(activeInvoices.map((i: any) => String(i._id)));
+
+    let totalSalesPaise = 0;
+    let creditSalesPaise = 0;
+    let mixedSalesPaise = 0;
+    let cashSalesPaise = 0;
+    let upiSalesPaise = 0;
+    let bankSalesPaise = 0;
+    let totalCollectedPaise = 0;
+    let creditRecoveredPaise = 0;
+    let recoveryCashPaise = 0;
+    let recoveryUpiPaise = 0;
+    let recoveryBankPaise = 0;
+    const productMix = new Map<string, { name: string; quantity: number; revenuePaise: number; count: number }>();
+
+    for (const inv of activeInvoices as any[]) {
+      const tp = Number(inv.totalAmountPaise ?? toPaise(inv.totalAmount || 0));
+      totalSalesPaise += tp;
+      creditSalesPaise += Number(inv.creditAmountPaise ?? toPaise(inv.creditAmount || 0));
+      if (inv.paymentMode === 'Mixed') mixedSalesPaise += tp;
+      for (const it of inv.items || []) {
+        const name = it.productName || it.productId?.name || 'Product';
+        const cur = productMix.get(name) || { name, quantity: 0, revenuePaise: 0, count: 0 };
+        cur.quantity += Number(it.quantity || 0);
+        cur.revenuePaise += Number(it.totalPaise ?? toPaise(it.total || 0));
+        cur.count += 1;
+        productMix.set(name, cur);
+      }
+    }
+
+    const salePayments: any[] = [];
+    const recoveries: any[] = [];
+    for (const pmt of dayPayments as any[]) {
+      const pmtP = Number(pmt.amountPaise ?? toPaise(pmt.amount || 0));
+      totalCollectedPaise += pmtP;
+      const isRecovery =
+        pmt.paymentType === 'credit_recovery' ||
+        !pmt.invoiceId ||
+        !invoiceDayIds.has(String(pmt.invoiceId));
+      const slices =
+        Array.isArray(pmt.allocations) && pmt.allocations.length > 0
+          ? pmt.allocations
+          : [{ method: pmt.method, amountPaise: pmtP }];
+      if (isRecovery) {
+        creditRecoveredPaise += pmtP;
+        recoveries.push(pmt);
+        for (const s of slices) {
+          const sp = Number(s.amountPaise ?? toPaise(s.amount || 0));
+          if (s.method === 'Cash') recoveryCashPaise += sp;
+          else if (s.method === 'UPI') recoveryUpiPaise += sp;
+          else if (s.method === 'Bank') recoveryBankPaise += sp;
+        }
+      } else {
+        salePayments.push(pmt);
+        for (const s of slices) {
+          const sp = Number(s.amountPaise ?? toPaise(s.amount || 0));
+          if (s.method === 'Cash') cashSalesPaise += sp;
+          else if (s.method === 'UPI') upiSalesPaise += sp;
+          else if (s.method === 'Bank') bankSalesPaise += sp;
+        }
+      }
+    }
+
+    const totalReturnsPaise = returns.reduce(
+      (s, r: any) => s + Number(r.totalRefundPaise ?? toPaise(r.totalRefund || 0)),
+      0
+    );
+    const netSalesPaise = totalSalesPaise - totalReturnsPaise;
+    const topProducts = [...productMix.values()].sort((a, b) => b.revenuePaise - a.revenuePaise).slice(0, 20);
 
     res.json({
-      date,
+      date: dateKey,
+      dateKey,
+      documentType: 'DAILY_SALES_REPORT',
+      generatedAt: new Date().toISOString(),
+      shop: shopEntity || { name: 'Kakatiya Aqua Needs' },
+      billCount: activeInvoices.length,
       totalSales: fromPaise(totalSalesPaise),
       totalCollected: fromPaise(totalCollectedPaise),
       totalReturns: fromPaise(totalReturnsPaise),
-      netSales: fromPaise(totalSalesPaise - totalReturnsPaise),
+      netSales: fromPaise(netSalesPaise),
       totalSalesPaise,
+      cashSalesPaise,
+      upiSalesPaise,
+      bankSalesPaise,
+      creditSalesPaise,
+      mixedSalesPaise,
       totalCollectedPaise,
+      creditRecoveredPaise,
+      recoveryByMethod: {
+        cashPaise: recoveryCashPaise,
+        upiPaise: recoveryUpiPaise,
+        bankPaise: recoveryBankPaise,
+      },
       totalReturnsPaise,
+      netSalesPaise,
+      topProducts,
       invoices: serializeInvoices(invoices, req.user?.role),
-      payments,
+      payments: dayPayments,
+      salePayments,
+      recoveries,
       returns,
     });
   } catch (err) {

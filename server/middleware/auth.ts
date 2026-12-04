@@ -39,7 +39,7 @@ export const apiLimiter = rateLimit({
 });
 
 // ── Short-lived cache for ShopRole permissions in DB ──────────────────────────
-const rolePermCache = new Map<string, { perms: Set<string>; expiresAt: number }>();
+const rolePermCache = new Map<string, { perms: Set<string>; expiresAt: number; isErp?: boolean }>();
 const CACHE_TTL_MS = 30 * 1000;
 
 export function invalidateRolePermissionCache(): void {
@@ -187,11 +187,28 @@ export const requireOwner = (req: any, res: any, next: any) => {
   next();
 };
 
+async function checkCustomErpRole(req: any): Promise<boolean> {
+  if (!req.user || !req.user.role || EXTERNAL_MOBILE_ROLES.has(req.user.role) || req.user.col === 'user') {
+    return false;
+  }
+  if (isErpRole(req.user.role)) return true;
+  if (mongoose.connection.readyState !== 1) return false;
+  const cached = rolePermCache.get(req.user.role);
+  if (cached && cached.expiresAt > Date.now()) {
+    return cached.perms.size > 0 || cached.isErp === true;
+  }
+  const dbRole = await ShopRole.findOne({ roleKey: req.user.role, isActive: true }).select('permissions').lean() as any;
+  if (!dbRole) return false;
+  const perms = new Set<string>(Array.isArray(dbRole.permissions) ? dbRole.permissions : []);
+  rolePermCache.set(req.user.role, { perms, isErp: true, expiresAt: Date.now() + CACHE_TTL_MS } as any);
+  return true;
+}
+
 /**
  * requireErpAccess — blocks external mobile users (farmer / provider) from ALL private Shop ERP routes.
  */
-export const requireErpAccess = (req: any, res: any, next: any) => {
-  if (!req.user || !isErpRole(req.user.role)) {
+export const requireErpAccess = async (req: any, res: any, next: any) => {
+  if (!await checkCustomErpRole(req)) {
     return res.status(403).json({ error: 'Shop ERP access required. Mobile farmer and provider accounts are not permitted.' });
   }
   next();
@@ -211,7 +228,7 @@ export const requireFinancialAccess = (req: any, res: any, next: any) => {
  * requirePermission — enforces ShopRole granular permissions on Shop ERP routes.
  */
 export const requirePermission = (...requiredPermissions: string[]) => async (req: any, res: any, next: any) => {
-  if (!req.user || !isErpRole(req.user.role)) {
+  if (!await checkCustomErpRole(req)) {
     return res.status(403).json({ error: 'Shop ERP access required.' });
   }
 
@@ -232,7 +249,7 @@ export const requirePermission = (...requiredPermissions: string[]) => async (re
  * requireAnyPermission — passes if caller holds at least one of the listed Shop ERP permissions.
  */
 export const requireAnyPermission = (...allowedPermissions: string[]) => async (req: any, res: any, next: any) => {
-  if (!req.user || !isErpRole(req.user.role)) {
+  if (!await checkCustomErpRole(req)) {
     return res.status(403).json({ error: 'Shop ERP access required.' });
   }
 

@@ -3,6 +3,10 @@
  * Mounted at /api/purchase-orders, /api/shop/purchases, and /api/v1/shop/purchases
  */
 import express from 'express';
+import { PurchaseShipment } from '../models/purchaseShipment.js';
+import { serializePurchaseShipment } from '../utils/serializer.js';
+import { FINANCIAL_AUTHORIZED_ROLES } from '../constants/roles.js';
+import { getIstDateKey, getIstDayBounds, getIstMonthBounds, getIstMonthKey } from '../services/sequenceService.js';
 import { PurchaseOrder } from '../models/purchaseOrder.js';
 import { GoodsReceipt } from '../models/goodsReceipt.js';
 import { PurchaseExpense } from '../models/purchaseExpense.js';
@@ -10,6 +14,7 @@ import { CompanyMaster } from '../models/companyMaster.js';
 import {
   authenticate,
   requireAnyAdmin,
+  requireAnyPermission,
   requireFinancialAccess,
   requirePermission,
 } from '../middleware/auth.js';
@@ -29,11 +34,232 @@ import {
   createPurchaseOrder,
   receivePurchaseOrderGoods,
   transitionPurchaseOrderStatus,
+  upsertPurchaseShipmentLogistics,
 } from '../services/procurementService.js';
 import { sendErpError } from '../services/erpErrors.js';
 
 const router = express.Router();
 router.use(authenticate);
+
+router.get('/calendar', requireAnyAdmin, requirePermission('purchases:view'), async (req: any, res) => {
+  try {
+    const monthKey = String(req.query.month || getIstMonthKey()).slice(0, 7);
+    const bounds = getIstMonthBounds(monthKey);
+    const isFinancial = FINANCIAL_AUTHORIZED_ROLES.has(req.user?.role);
+
+    const pos: any[] = await PurchaseOrder.find({
+      orderDate: { $gte: bounds.start, $lte: bounds.end },
+    })
+      .populate('supplierId', 'name supplierCode')
+      .sort({ orderDate: 1 })
+      .lean();
+
+    const poIds = pos.map((p) => p._id);
+    const [shipments, expenses] = await Promise.all([
+      poIds.length > 0 ? PurchaseShipment.find({ purchaseOrderId: { $in: poIds } }).lean() : [],
+      poIds.length > 0 && isFinancial
+        ? PurchaseExpense.find({ purchaseOrderId: { $in: poIds } }).lean()
+        : [],
+    ]);
+
+    const expByPo = new Map<string, number>();
+    for (const e of expenses as any[]) {
+      const k = String(e.purchaseOrderId);
+      expByPo.set(k, (expByPo.get(k) || 0) + Number(e.amountPaise ?? toPaise(e.amount || 0)));
+    }
+
+    const shipByPo = new Map<string, any>();
+    for (const s of shipments as any[]) {
+      const k = String(s.purchaseOrderId);
+      if (!shipByPo.has(k)) shipByPo.set(k, s);
+    }
+
+    const dayMap = new Map<string, any>();
+    for (const dk of bounds.dateKeys) {
+      dayMap.set(dk, {
+        dateKey: dk,
+        poCount: 0,
+        orderedCount: 0,
+        dispatchedCount: 0,
+        receivedCount: 0,
+        cancelledCount: 0,
+        ...(isFinancial
+          ? {
+              totalAmountPaise: 0,
+              totalAmount: 0,
+              paidAmountPaise: 0,
+              pendingAmountPaise: 0,
+              transportExpensesPaise: 0,
+            }
+          : {}),
+        orders: [] as any[],
+      });
+    }
+
+    let monthPoCount = 0;
+    let monthTotalPaise = 0;
+    let monthPaidPaise = 0;
+    let monthExpensesPaise = 0;
+
+    for (const po of pos) {
+      const dk = getIstDateKey(new Date(po.orderDate || po.createdAt));
+      const day = dayMap.get(dk);
+      if (!day) continue;
+      monthPoCount += 1;
+      day.poCount += 1;
+      if (po.status === 'ordered' || po.status === 'draft') day.orderedCount += 1;
+      else if (po.status === 'dispatched' || po.status === 'partially_received') day.dispatchedCount += 1;
+      else if (po.status === 'received' || po.status === 'closed') day.receivedCount += 1;
+      else if (po.status === 'cancelled') day.cancelledCount += 1;
+
+      const ship = shipByPo.get(String(po._id));
+      const totalP = Number(
+        po.totalExpectedAmountPaise ??
+          po.totalAmountPaise ??
+          toPaise(po.totalExpectedAmount ?? po.totalAmount ?? 0)
+      );
+      const paidP = Number(po.paidAmountPaise ?? toPaise(po.paidAmount || 0));
+      const expP = expByPo.get(String(po._id)) || 0;
+
+      if (isFinancial && po.status !== 'cancelled') {
+        day.totalAmountPaise += totalP;
+        day.totalAmount = fromPaise(day.totalAmountPaise);
+        day.paidAmountPaise += paidP;
+        day.pendingAmountPaise += Math.max(0, totalP - paidP);
+        day.transportExpensesPaise += expP;
+        monthTotalPaise += totalP;
+        monthPaidPaise += paidP;
+        monthExpensesPaise += expP;
+      }
+
+      day.orders.push({
+        _id: po._id,
+        poNumber: po.poNumber,
+        status: po.status,
+        logisticsStatus: ship?.logisticsStatus || po.logisticsStatus || 'awaiting_loading',
+        vehicleOwnership:
+          ship?.ownership ||
+          ship?.vehicleOwnership ||
+          po.vehicleDetails?.ownership ||
+          po.vehicleDetails?.vehicleOwnership,
+        vehicleNumber: ship?.vehicleNumber || po.vehicleDetails?.vehicleNumber,
+        supplierName: po.supplierId?.name || po.supplierName || 'Supplier',
+        itemCount: (po.items || []).length,
+        ...(isFinancial
+          ? {
+              totalAmountPaise: totalP,
+              totalAmount: fromPaise(totalP),
+              paidAmountPaise: paidP,
+              paymentStatus: po.paymentStatus,
+              transportExpensesPaise: expP,
+            }
+          : { redactedFinancials: true }),
+      });
+    }
+
+    res.json({
+      monthKey: bounds.monthKey,
+      from: bounds.from,
+      to: bounds.to,
+      redactedFinancials: !isFinancial,
+      summary: isFinancial
+        ? {
+            poCount: monthPoCount,
+            totalAmountPaise: monthTotalPaise,
+            totalAmount: fromPaise(monthTotalPaise),
+            paidAmountPaise: monthPaidPaise,
+            pendingAmountPaise: Math.max(0, monthTotalPaise - monthPaidPaise),
+            transportExpensesPaise: monthExpensesPaise,
+          }
+        : {
+            poCount: monthPoCount,
+            redactedFinancials: true,
+          },
+      days: [...dayMap.values()],
+    });
+  } catch (err) {
+    sendErpError(res, err, '[purchaseOrders calendar GET]');
+  }
+});
+
+router.get('/daily/:date', requireAnyAdmin, requirePermission('purchases:view'), async (req: any, res) => {
+  try {
+    const bounds = getIstDayBounds(String(req.params.date).slice(0, 10));
+    const isFinancial = FINANCIAL_AUTHORIZED_ROLES.has(req.user?.role);
+    const pos: any[] = await PurchaseOrder.find({
+      orderDate: { $gte: bounds.start, $lte: bounds.end },
+    })
+      .populate('supplierId', 'name supplierCode phoneNumber')
+      .sort({ orderDate: 1, createdAt: 1 })
+      .lean();
+
+    const poIds = pos.map((p) => p._id);
+    const [shipments, expenses] = await Promise.all([
+      poIds.length > 0 ? PurchaseShipment.find({ purchaseOrderId: { $in: poIds } }).lean() : [],
+      poIds.length > 0 && isFinancial
+        ? PurchaseExpense.find({ purchaseOrderId: { $in: poIds } }).lean()
+        : [],
+    ]);
+
+    const orders = pos.map((po) => {
+      const poShipments = (shipments as any[])
+        .filter((s) => String(s.purchaseOrderId) === String(po._id))
+        .map((s) => serializePurchaseShipment(s));
+      const poExpenses = (expenses as any[]).filter((e) => String(e.purchaseOrderId) === String(po._id));
+      const base: any = {
+        _id: po._id,
+        poNumber: po.poNumber,
+        orderDate: po.orderDate,
+        expectedDeliveryDate: po.expectedDeliveryDate,
+        status: po.status,
+        logisticsStatus: poShipments[0]?.logisticsStatus || po.logisticsStatus || 'awaiting_loading',
+        supplier: po.supplierId,
+        shipments: poShipments,
+        items: (po.items || []).map((it: any) => ({
+          productId: it.productId,
+          productName: it.productName,
+          sku: it.sku,
+          orderedQty: it.orderedQty,
+          receivedQty: it.receivedQty,
+          unit: it.unit,
+          ...(isFinancial
+            ? {
+                unitPricePaise: it.unitPricePaise,
+                unitPrice: fromPaise(it.unitPricePaise || 0),
+                totalAmountPaise: it.totalAmountPaise,
+                totalAmount: fromPaise(it.totalAmountPaise || 0),
+              }
+            : {}),
+        })),
+      };
+      if (isFinancial) {
+        const totalP = Number(
+          po.totalExpectedAmountPaise ??
+            po.totalAmountPaise ??
+            toPaise(po.totalExpectedAmount ?? po.totalAmount ?? 0)
+        );
+        const paidP = Number(po.paidAmountPaise ?? toPaise(po.paidAmount || 0));
+        base.totalAmountPaise = totalP;
+        base.totalAmount = fromPaise(totalP);
+        base.paidAmountPaise = paidP;
+        base.paymentStatus = po.paymentStatus;
+        base.expenses = poExpenses;
+      } else {
+        base.redactedFinancials = true;
+      }
+      return base;
+    });
+
+    res.json({
+      dateKey: bounds.dateKey,
+      redactedFinancials: !isFinancial,
+      orders,
+      count: orders.length,
+    });
+  } catch (err) {
+    sendErpError(res, err, '[purchaseOrders daily GET]');
+  }
+});
 
 router.get('/pending-deliveries', requireAnyAdmin, requirePermission('purchases:view'), async (req: any, res) => {
   try {
@@ -421,5 +647,129 @@ router.get('/:id/expenses', requireAnyAdmin, requireFinancialAccess, requirePerm
     sendErpError(res, err, '[purchaseOrders expenses GET]');
   }
 });
+
+// ── GET /:id/logistics — shipments, vehicle, driver & stage history ──────────
+router.get(
+  '/:id/logistics',
+  requireAnyAdmin,
+  requireAnyPermission('purchases:view', 'purchases:logistics:manage'),
+  async (req: any, res) => {
+    try {
+      const po: any = await PurchaseOrder.findById(req.params.id).lean();
+      if (!po) return res.status(404).json({ error: 'Purchase order not found' });
+      const shipments = await PurchaseShipment.find({ purchaseOrderId: po._id })
+        .sort({ createdAt: -1 })
+        .lean();
+
+      res.json({
+        purchaseOrderId: po._id,
+        poNumber: po.poNumber,
+        poStatus: po.status,
+        logisticsStatus: po.logisticsStatus || shipments[0]?.logisticsStatus || 'awaiting_loading',
+        supplierLoadingLocation: po.supplierLoadingLocation || shipments[0]?.supplierLoadingLocation,
+        shopUnloadingLocation: po.shopUnloadingLocation || shipments[0]?.shopUnloadingLocation,
+        loadedAt: po.loadedAt || shipments[0]?.loadedAt,
+        arrivedAt: po.arrivedAt || shipments[0]?.arrivedAt,
+        unloadedAt: po.unloadedAt || shipments[0]?.unloadedAt,
+        grnCompletedAt: po.grnCompletedAt || shipments[0]?.grnCompletedAt,
+        vehicleDetails: po.vehicleDetails || null,
+        shipments: shipments.map((s) => serializePurchaseShipment(s)),
+      });
+    } catch (err) {
+      sendErpError(res, err, '[purchaseOrders logistics GET]');
+    }
+  }
+);
+
+// ── POST / PUT /:id/logistics — manage vehicle & delivery stages (no stock increase) ─
+async function handleUpsertLogistics(req: any, res: any) {
+  try {
+    const isFinancial = FINANCIAL_AUTHORIZED_ROLES.has(req.user?.role);
+    const expenseFields: Array<{ key: string; paiseKey: string; category: 'freight' | 'own_vehicle_fuel' | 'loading' | 'unloading' | 'other' }> = [
+      { key: 'freightCost', paiseKey: 'freightCostPaise', category: 'freight' },
+      { key: 'fuelCost', paiseKey: 'fuelCostPaise', category: 'own_vehicle_fuel' },
+      { key: 'loadingCost', paiseKey: 'loadingCostPaise', category: 'loading' },
+      { key: 'unloadingCost', paiseKey: 'unloadingCostPaise', category: 'unloading' },
+      { key: 'otherTransportCost', paiseKey: 'otherTransportCostPaise', category: 'other' },
+    ];
+    const hasExpensePayload = expenseFields.some(
+      (f) => Number(req.body?.[f.key] || 0) > 0 || Number(req.body?.[f.paiseKey] || 0) > 0
+    );
+
+    if (hasExpensePayload && !isFinancial) {
+      return res.status(403).json({
+        error: 'Financial authorization required to record transport freight/cost amounts.',
+        code: 'FINANCIAL_ACCESS_REQUIRED',
+      });
+    }
+
+    const { shipment }: any = await upsertPurchaseShipmentLogistics({
+      tenantId: req.user?.tenantId || 'shop',
+      purchaseOrderId: req.params.id,
+      shipmentId: req.body?.shipmentId,
+      ownership: req.body?.ownership || req.body?.vehicleOwnership,
+      vehicleType: req.body?.vehicleType,
+      vehicleNumber: req.body?.vehicleNumber,
+      driverName: req.body?.driverName,
+      driverPhone: req.body?.driverPhone,
+      supplierLoadingLocation: req.body?.supplierLoadingLocation,
+      shopUnloadingLocation: req.body?.shopUnloadingLocation,
+      logisticsStatus: req.body?.logisticsStatus,
+      loadingAt: req.body?.loadingAt || req.body?.loadedAt,
+      dispatchedAt: req.body?.dispatchedAt,
+      arrivedAt: req.body?.arrivedAt,
+      unloadedAt: req.body?.unloadedAt,
+      notes: req.body?.notes,
+      actedBy: req.user.id,
+    });
+
+    const createdExpenses: any[] = [];
+    if (hasExpensePayload && isFinancial) {
+      for (const f of expenseFields) {
+        const valRupees =
+          req.body?.[f.paiseKey] != null
+            ? Number(req.body[f.paiseKey]) / 100
+            : Number(req.body?.[f.key] || 0);
+        if (valRupees > 0) {
+          const { expense } = await addPurchaseOrderExpense({
+            tenantId: req.user?.tenantId || 'shop',
+            purchaseOrderId: req.params.id,
+            category: f.category,
+            amount: valRupees,
+            paymentMethod: req.body?.paymentMethod || 'Cash',
+            paymentStatus: req.body?.paymentStatus || 'paid',
+            paidBy: req.body?.paidBy || 'shop',
+            shipmentId: String(shipment._id),
+            vehicleDetails: req.body?.vehicleNumber,
+            notes: req.body?.notes ? `Logistics (${shipment.shipmentNumber}): ${req.body.notes}` : `Logistics (${shipment.shipmentNumber})`,
+            idempotencyKey: req.body?.idempotencyKey ? `${req.body.idempotencyKey}:${f.category}` : undefined,
+            createdBy: req.user.id,
+          });
+          createdExpenses.push(expense);
+        }
+      }
+    }
+
+    res.status(req.method === 'POST' ? 201 : 200).json({
+      shipment: serializePurchaseShipment(shipment),
+      ...(createdExpenses.length > 0 ? { createdExpenses } : {}),
+    });
+  } catch (err) {
+    sendErpError(res, err, `[purchaseOrders logistics ${req.method}]`);
+  }
+}
+
+router.post(
+  '/:id/logistics',
+  requireAnyAdmin,
+  requirePermission('purchases:logistics:manage'),
+  handleUpsertLogistics
+);
+router.put(
+  '/:id/logistics',
+  requireAnyAdmin,
+  requirePermission('purchases:logistics:manage'),
+  handleUpsertLogistics
+);
 
 export default router;

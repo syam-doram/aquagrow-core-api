@@ -27,15 +27,20 @@ function toPlainNumberRecord(raw: any): Record<string, number> {
 }
 
 /** Aggregates authoritative daily cash/UPI/bank/credit sales, recoveries, and cash refunds from DB records. */
+import { getApprovedCashGeneralExpensesForDay } from '../services/expenseService.js';
+import { getApprovedCashSalaryOutflowsForDay } from '../services/hrmsShopService.js';
+
 export async function computeDailyCashSummary(dateKey: string) {
   const IST_OFFSET_MS = 5.5 * 60 * 60 * 1000;
   const start = new Date(new Date(`${dateKey}T00:00:00.000Z`).getTime() - IST_OFFSET_MS);
   const end = new Date(start.getTime() + 24 * 60 * 60 * 1000);
 
-  const [invoices, payments, returns] = await Promise.all([
+  const [invoices, payments, returns, cashGeneral, cashSalary] = await Promise.all([
     Invoice.find({ createdAt: { $gte: start, $lt: end }, status: { $ne: 'cancelled' } }).lean(),
     Payment.find({ createdAt: { $gte: start, $lt: end } }).lean(),
     SaleReturn.find({ createdAt: { $gte: start, $lt: end }, refundStatus: { $ne: 'rejected' } }).lean(),
+    getApprovedCashGeneralExpensesForDay(dateKey),
+    getApprovedCashSalaryOutflowsForDay(dateKey),
   ]);
 
   let salesTotalPaise = 0;
@@ -91,6 +96,15 @@ export async function computeDailyCashSummary(dateKey: string) {
     creditRecoveriesPaise,
     cashCreditRecoveriesPaise,
     cashRefundsPaise,
+    generalCashExpensesPaise: cashGeneral.totalPaise,
+    generalCashExpenses: cashGeneral.items,
+    salaryCashPayoutsPaise: cashSalary.totalPaise,
+    salaryCashAdvancesPaise: cashSalary.advanceCashPaise,
+    salaryCashPaymentsPaise: cashSalary.salaryPaymentCashPaise,
+    salaryCashPayouts: {
+      advances: cashSalary.advances,
+      payments: cashSalary.payments,
+    },
   };
 }
 
@@ -150,6 +164,8 @@ router.get('/preview', requirePermission('dayclose:submit'), async (req, res) =>
       creditRecoveries: fromPaise(summary.creditRecoveriesPaise),
       cashCreditRecoveries: fromPaise(summary.cashCreditRecoveriesPaise),
       cashRefunds: fromPaise(summary.cashRefundsPaise),
+      generalCashExpenses: fromPaise(summary.generalCashExpensesPaise),
+      salaryCashPayouts: fromPaise(summary.salaryCashPayoutsPaise),
     });
   } catch (err) {
     sendErpError(res, err, '[dayclose/preview]');
@@ -234,14 +250,18 @@ router.post('/', requirePermission('dayclose:submit'), async (req: any, res) => 
         }))
       : [];
     const totalExpensesP = normExpenses.reduce((s, e) => s + e.amountPaise, 0);
-    const cashExpensesP = normExpenses.filter((e) => e.paidFromCash).reduce((s, e) => s + e.amountPaise, 0);
+    const cashExpensesP = normExpenses
+      .filter((e: any) => e.paidFromCash && e.source !== 'general_expense' && e.source !== 'payroll')
+      .reduce((s, e) => s + e.amountPaise, 0);
 
     const expectedCashP =
       openCashP +
       cashSummary.cashSalesPaise +
       cashSummary.cashCreditRecoveriesPaise -
       cashSummary.cashRefundsPaise -
-      cashExpensesP;
+      cashExpensesP -
+      cashSummary.generalCashExpensesPaise -
+      cashSummary.salaryCashPayoutsPaise;
     const actualCashP =
       actualCashBalancePaise != null
         ? Math.max(0, Math.round(Number(actualCashBalancePaise)))
@@ -276,6 +296,8 @@ router.post('/', requirePermission('dayclose:submit'), async (req: any, res) => 
       existing.authorizedExpensesPaise = totalExpensesP;
       existing.dailyExpenses = normExpenses;
       existing.expectedCashBalancePaise = expectedCashP;
+      existing.generalCashExpensesPaise = cashSummary.generalCashExpensesPaise;
+      existing.salaryCashPayoutsPaise = cashSummary.salaryCashPayoutsPaise;
       existing.actualCashBalancePaise = actualCashP;
       existing.cashVariancePaise = cashVarP;
       existing.staffNotes = staffNotes ?? existing.staffNotes;
@@ -316,6 +338,8 @@ router.post('/', requirePermission('dayclose:submit'), async (req: any, res) => 
       cashCreditRecoveriesPaise: cashSummary.cashCreditRecoveriesPaise,
       cashRefundsPaise: cashSummary.cashRefundsPaise,
       authorizedExpensesPaise: totalExpensesP,
+      generalCashExpensesPaise: cashSummary.generalCashExpensesPaise,
+      salaryCashPayoutsPaise: cashSummary.salaryCashPayoutsPaise,
       dailyExpenses: normExpenses,
       expectedCashBalancePaise: expectedCashP,
       actualCashBalancePaise: actualCashP,

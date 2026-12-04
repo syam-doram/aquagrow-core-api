@@ -4,6 +4,9 @@
  */
 import express from 'express';
 import { ShopFarmer } from '../models/shopFarmer.js';
+import { ShopCulture } from '../models/culture.js';
+import { CompanyMaster } from '../models/companyMaster.js';
+import { SaleReturn } from '../models/saleReturn.js';
 import { LedgerEntry, Invoice, Payment } from '../db.js';
 import { AuditLog } from '../utils/auditLog.js';
 import {
@@ -27,7 +30,7 @@ import {
   updateFarmerCreditApproval,
 } from '../services/farmerCreditService.js';
 import { recordPaymentOrCreditCollection } from '../services/billingService.js';
-import { nextSequenceNumber } from '../services/sequenceService.js';
+import { getIstDateKey, nextSequenceNumber, parseIstDateRange } from '../services/sequenceService.js';
 import { sendErpError } from '../services/erpErrors.js';
 
 const router = express.Router();
@@ -422,36 +425,196 @@ router.get(
   }
 );
 
-// ── GET /:id/purchases — purchase history (cost redacted for staff) ───────────
+// ── GET /:id/purchases — filtered date-wise & culture-wise purchase history ─────
+async function buildFarmerPurchaseHistory(farmerId: string, query: any, userRole?: string) {
+  const farmer = await ShopFarmer.findById(farmerId).select('name farmerCode phoneNumber village');
+  if (!farmer) return null;
+
+  const cultures: any[] = await ShopCulture.find({ farmerId: farmer._id })
+    .select('cultureId species pondId pondName startDate endDate status')
+    .sort({ startDate: -1, createdAt: -1 })
+    .lean();
+
+  const cultureMap = new Map<string, any>();
+  for (const c of cultures) cultureMap.set(String(c._id), c);
+
+  const filter: any = { farmerId: String(farmer._id), status: { $ne: 'cancelled' } };
+  const rawCulture = String(query.cultureId || '').trim();
+  if (rawCulture && rawCulture !== 'all') {
+    filter.cultureId = rawCulture;
+  }
+
+  let fromStr: string | undefined;
+  let toStr: string | undefined;
+  if (query.from || query.to) {
+    const r = parseIstDateRange(query.from ? String(query.from) : undefined, query.to ? String(query.to) : undefined, 365);
+    fromStr = r.fromStr;
+    toStr = r.toStr;
+    filter.createdAt = { $gte: r.start, $lte: r.end };
+  }
+
+  const categoryFilter = String(query.category || '').trim().toLowerCase();
+  const searchQ = String(query.q || '').trim().toLowerCase();
+
+  const [invoices, returns] = await Promise.all([
+    Invoice.find(filter)
+      .populate('items.productId', 'name code category baseStockUnit company')
+      .sort({ createdAt: -1 })
+      .limit(Math.min(1000, Number(query.limit) || 500)),
+    SaleReturn.find({
+      farmerId: String(farmer._id),
+      ...(filter.createdAt ? { createdAt: filter.createdAt } : {}),
+    })
+      .select('totalRefundPaise totalRefund invoiceId createdAt creditNoteNumber')
+      .lean(),
+  ]);
+
+  const safeInvoices = serializeInvoices(invoices, userRole);
+  const filteredInvoices: any[] = [];
+  const productRows: any[] = [];
+
+  let totalPurchasedPaise = 0;
+  let totalPaidPaise = 0;
+  let totalCreditPaise = 0;
+  let totalOutstandingPaise = 0;
+
+  for (let idx = 0; idx < safeInvoices.length; idx++) {
+    const inv: any = safeInvoices[idx];
+    const rawInv: any = invoices[idx];
+    const invCultureId = inv.cultureId ? String(inv.cultureId) : undefined;
+    const cMeta = invCultureId ? cultureMap.get(invCultureId) : undefined;
+    const dateKey = getIstDateKey(new Date(inv.createdAt || Date.now()));
+    const matchedItems: any[] = [];
+
+    for (const it of inv.items || []) {
+      const prodObj = it.productId && typeof it.productId === 'object' ? it.productId : {};
+      const itemCategory = String(prodObj.category || it.category || '').trim();
+      const itemName = String(it.productName || prodObj.name || '').trim();
+      const itemCode = String(it.productCode || prodObj.code || '').trim();
+
+      if (categoryFilter && categoryFilter !== 'all' && itemCategory.toLowerCase() !== categoryFilter) {
+        continue;
+      }
+      if (searchQ) {
+        const hay = `${itemName} ${itemCode} ${inv.invoiceNumber || ''} ${it.batchNumber || ''}`.toLowerCase();
+        if (!hay.includes(searchQ)) continue;
+      }
+
+      matchedItems.push(it);
+      productRows.push({
+        invoiceId: inv._id,
+        invoiceNumber: inv.invoiceNumber,
+        dateKey,
+        createdAt: inv.createdAt,
+        cultureId: invCultureId || null,
+        cultureCode: cMeta?.cultureId || null,
+        productId: prodObj._id || it.productId,
+        productName: itemName,
+        productCode: itemCode,
+        category: itemCategory || 'General',
+        batchNumber: it.batchNumber || null,
+        quantity: Number(it.quantity || 0),
+        unit: it.unit || prodObj.baseStockUnit || 'unit',
+        unitPricePaise: Number(it.ratePaise ?? toPaise(it.unitPrice || it.rate || 0)),
+        discountPaise: Number(it.discountPaise || 0),
+        gstPaise: Number(it.gstPaise ?? it.taxPaise ?? 0),
+        lineTotalPaise: Number(it.totalPaise ?? toPaise(it.total || 0)),
+        paymentMode: inv.paymentMode || inv.paymentType,
+        balanceDuePaise: Number(inv.balanceDuePaise ?? toPaise(inv.balanceDue || 0)),
+      });
+    }
+
+    // If category or item search active, include only invoices with matching items (or invoiceNumber match when category unset)
+    const invoiceMatch = !categoryFilter && (!searchQ || String(inv.invoiceNumber || '').toLowerCase().includes(searchQ));
+    if (matchedItems.length > 0 || invoiceMatch) {
+      const invTotalP = Number((rawInv as any).totalAmountPaise ?? toPaise(rawInv.totalAmount || 0));
+      const invPaidP = Number((rawInv as any).paidAmountPaise ?? toPaise(rawInv.paidAmount || 0));
+      const invCredP = Number((rawInv as any).creditAmountPaise ?? toPaise(rawInv.creditAmount || 0));
+      const invBalP = Number((rawInv as any).balanceDuePaise ?? Math.max(0, invTotalP - invPaidP));
+
+      totalPurchasedPaise += invTotalP;
+      totalPaidPaise += invPaidP;
+      totalCreditPaise += invCredP;
+      totalOutstandingPaise += invBalP;
+
+      filteredInvoices.push({
+        ...inv,
+        dateKey,
+        cultureCode: cMeta?.cultureId || null,
+        items: matchedItems.length > 0 ? matchedItems : inv.items,
+      });
+    }
+  }
+
+  const totalReturnedPaise = (returns as any[]).reduce(
+    (s, r) => s + Number(r.totalRefundPaise ?? toPaise(r.totalRefund || 0)),
+    0
+  );
+
+  return {
+    farmerId: farmer._id,
+    farmerCode: (farmer as any).farmerCode,
+    farmerName: (farmer as any).name,
+    phoneNumber: (farmer as any).phoneNumber,
+    village: (farmer as any).village,
+    filters: {
+      from: fromStr || null,
+      to: toStr || null,
+      cultureId: rawCulture || 'all',
+      category: query.category || 'all',
+      q: query.q || '',
+    },
+    cultures,
+    billCount: filteredInvoices.length,
+    totalPurchasedPaise,
+    totalPurchased: fromPaise(totalPurchasedPaise),
+    totalPaidPaise,
+    totalPaid: fromPaise(totalPaidPaise),
+    totalCreditPaise,
+    totalCredit: fromPaise(totalCreditPaise),
+    totalOutstandingPaise,
+    totalOutstanding: fromPaise(totalOutstandingPaise),
+    totalReturnedPaise,
+    totalReturned: fromPaise(totalReturnedPaise),
+    summary: {
+      invoiceCount: filteredInvoices.length,
+      itemCount: productRows.length,
+      totalPurchasedPaise,
+      totalPaidPaise,
+      totalCreditPaise,
+      totalOutstandingPaise,
+      totalReturnedPaise,
+    },
+    invoices: filteredInvoices,
+    productRows,
+  };
+}
+
 router.get('/:id/purchases', requirePermission('farmers:view'), async (req: any, res) => {
   try {
-    const farmer = await ShopFarmer.findById(req.params.id).select('name farmerCode phoneNumber');
-    if (!farmer) return res.status(404).json({ error: 'Farmer not found' });
-
-    const filter: any = { farmerId: String(farmer._id), status: { $ne: 'cancelled' } };
-    if (req.query.cultureId) filter.cultureId = req.query.cultureId;
-
-    const invoices = await Invoice.find(filter)
-      .populate('items.productId', 'name code category baseStockUnit')
-      .sort({ createdAt: -1 })
-      .limit(Math.min(500, Number(req.query.limit) || 200));
-
-    const safeInvoices = serializeInvoices(invoices, req.user?.role);
-    const totalPurchasedPaise = invoices.reduce((s, i: any) => s + (i.totalAmountPaise ?? toPaise(i.totalAmount || 0)), 0);
-    const totalPaidPaise = invoices.reduce((s, i: any) => s + (i.paidAmountPaise ?? toPaise(i.paidAmount || 0)), 0);
-
-    res.json({
-      farmerId: farmer._id,
-      farmerName: (farmer as any).name,
-      billCount: safeInvoices.length,
-      totalPurchasedPaise,
-      totalPurchased: fromPaise(totalPurchasedPaise),
-      totalPaidPaise,
-      totalPaid: fromPaise(totalPaidPaise),
-      invoices: safeInvoices,
-    });
+    const history = await buildFarmerPurchaseHistory(req.params.id, req.query, req.user?.role);
+    if (!history) return res.status(404).json({ error: 'Farmer not found' });
+    res.json(history);
   } catch (err) {
     sendErpError(res, err, '[shopFarmers purchases]');
+  }
+});
+
+router.get('/:id/purchases/statement', requirePermission('farmers:view'), async (req: any, res) => {
+  try {
+    const [history, shopEntity] = await Promise.all([
+      buildFarmerPurchaseHistory(req.params.id, req.query, req.user?.role),
+      CompanyMaster.findOne({ recordType: 'shop_entity', isActive: true }).sort({ isDefault: -1 }).lean(),
+    ]);
+    if (!history) return res.status(404).json({ error: 'Farmer not found' });
+    res.json({
+      documentType: 'FARMER_PURCHASE_HISTORY_STATEMENT',
+      generatedAt: new Date().toISOString(),
+      shop: shopEntity || { name: 'Kakatiya Aqua Needs' },
+      ...history,
+    });
+  } catch (err) {
+    sendErpError(res, err, '[shopFarmers purchases/statement]');
   }
 });
 

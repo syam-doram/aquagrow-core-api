@@ -18,15 +18,17 @@ const PurchaseExpenseSchema = new mongoose.Schema(
   {
     tenantId:           { type: String, default: 'shop', index: true },
     purchaseOrderId:    { type: mongoose.Schema.Types.ObjectId, ref: 'PurchaseOrder', required: true, index: true },
+    shipmentId:         { type: mongoose.Schema.Types.ObjectId, ref: 'PurchaseShipment', index: true },
     category: {
       type: String,
-      enum: ['transport', 'truck_rent', 'own_vehicle_fuel', 'vehicle_rental', 'loading', 'unloading', 'labour', 'other'],
+      enum: ['freight', 'transport', 'truck_rent', 'own_vehicle_fuel', 'vehicle_rental', 'loading', 'unloading', 'labour', 'other'],
       required: true,
     },
     amountPaise:        { type: Number, min: 0 },
     amount:             { type: Number, required: true, min: 0 },
     expenseDate:        { type: Date, default: Date.now },
     paymentMethod:      { type: String, enum: ['Cash', 'UPI', 'Bank', 'Cheque', 'Credit', 'Paid by Supplier'], default: 'Cash' },
+    paymentStatus:      { type: String, enum: ['paid', 'unpaid', 'partial'], default: 'paid' },
     referenceNumber:    { type: String, trim: true },
     paidBy:             { type: String, trim: true },
     notes:              { type: String },

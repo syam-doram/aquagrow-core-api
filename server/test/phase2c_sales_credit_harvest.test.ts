@@ -43,6 +43,8 @@ import { StockMovement } from '../models/stockMovement.js';
 import { HarvestSettlement } from '../models/harvestSettlement.js';
 import { SequenceCounter } from '../models/sequenceCounter.js';
 import { AuditLog } from '../utils/auditLog.js';
+import { ShopGeneralExpense } from '../models/shopGeneralExpense.js';
+import { ShopPayrollPayment, ShopSalaryAdvance } from '../models/shopPayroll.js';
 
 let server: Server;
 let baseUrl: string;
@@ -375,6 +377,10 @@ function createPhase2cHarness(t: any) {
       .map((p) => attachSave(store.payments, p));
     return wrapQuery(list);
   });
+
+  t.mock.method(ShopGeneralExpense, 'find', () => wrapQuery([]));
+  t.mock.method(ShopSalaryAdvance, 'find', () => wrapQuery([]));
+  t.mock.method(ShopPayrollPayment, 'find', () => wrapQuery([]));
 
   t.mock.method(Payment, 'create', async (docs: any[], opts?: any) => {
     const createdIds: string[] = [];
