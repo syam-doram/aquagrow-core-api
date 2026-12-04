@@ -531,7 +531,10 @@ export const connectDB = async () => {
   if (!uri?.trim()) throw new Error('MONGODB_URI is required');
 
   try {
-    await mongoose.connect(uri, { serverSelectionTimeoutMS: 8000 });
+    await mongoose.connect(uri, {
+    serverSelectionTimeoutMS: 8000,
+    ...(process.env.DISABLE_AUTO_INDEX === 'true' ? { autoIndex: false } : {}),
+  });
     console.log('✅ MongoDB Connected — Production Mode');
   } catch (error) {
     console.error('❌ CRITICAL: MongoDB connection failed. Exiting process so the host can restart.');
@@ -542,31 +545,54 @@ export const connectDB = async () => {
 
 // ===================== New ERP Schemas =====================
 
-// Product schema: represents a catalog item.
+// Product schema: represents a catalog item (dual integer-paise + rupee mirrors).
 const ProductSchema = new mongoose.Schema({
+  tenantId: { type: String, default: 'shop', index: true },
+  companyId: { type: mongoose.Schema.Types.ObjectId, ref: 'CompanyMaster' },
   company: { type: String, required: true }, // manufacturer / company
   brand: { type: String },                   // brand name
   name: { type: String, required: true },
   code: { type: String, unique: true, required: true }, // SKU
-  category: { type: String, enum: ['Feed', 'Medicine', 'Mineral', 'Minerals', 'Chemical', 'Equipment', 'Packaging', 'Other'], required: true },
+  subcategory: { type: String },             // granular subcategory
+  brandId: { type: mongoose.Schema.Types.ObjectId, ref: 'CompanyMaster', index: true },
+  preferredSupplierId: { type: mongoose.Schema.Types.ObjectId, ref: 'Supplier', index: true },
+  supplierIds: [{ type: mongoose.Schema.Types.ObjectId, ref: 'Supplier' }],
+  category: { type: String, enum: ['Feed', 'Medicine', 'Mineral', 'Minerals', 'Probiotic', 'Disinfectant', 'Chemical', 'Equipment', 'IoT', 'Packaging', 'Other'], required: true },
   productType: { type: String },             // type/subcategory
   hsnCode: { type: String },                 // HSN code for GST compliance
   packSize: { type: Number },                // e.g., 25 for 25kg bag
   unit: { type: String },                    // e.g., 'kg', 'bag', 'bottle'
   baseStockUnit: { type: String, required: true }, // unit used for stock accounting, e.g., 'kg'
+  unitConversions: [{ unit: String, factorToBase: Number }],
   batchTracking: { type: Boolean, default: false },
   expiryTracking: { type: Boolean, default: false },
-  mrp: { type: Number },                     // Manufacturer Retail Price
-  purchaseRate: { type: Number },            // confidential purchase rate per unit
+  minStockAlert: { type: Number, default: 0, min: 0 },
+  mrp: { type: Number },                     // Manufacturer Retail Price (₹)
+  mrpPaise: { type: Number, min: 0 },
+  purchaseRate: { type: Number },            // confidential purchase rate per unit (₹)
+  purchaseRatePaise: { type: Number, min: 0 },
   rateTaxBasis: { type: String, enum: ['inclusive', 'exclusive'], default: 'inclusive' },
-  gstRate: { type: Number, default: 0 },     // GST % e.g. 5, 12, 18
+  gstRate: { type: Number, default: 0, min: 0, max: 100 }, // GST % e.g. 5, 12, 18
   gstInclusive: { type: Boolean, default: true },
+  taxClassificationStatus: { type: String, enum: ['unverified', 'taxable', 'exempt', 'nil_rated', 'zero_rated'], default: 'unverified' },
+  taxVerified: { type: Boolean, default: false },
+  defaultScheme: {
+    buyQty: { type: Number, min: 0 },
+    freeQty: { type: Number, min: 0 },
+    notes: { type: String },
+  },
+  isReturnable: { type: Boolean, default: true },
+  returnPolicyNotes: { type: String },
   discountAmount: { type: Number, default: 0 },
-  discountPercentage: { type: Number, default: 0 },
+  discountAmountPaise: { type: Number, default: 0, min: 0 },
+  discountPercentage: { type: Number, default: 0, min: 0, max: 100 },
   gstAmount: { type: Number, default: 0 },
-  totalPurchaseCost: { type: Number },       // total purchase invoice cost
-  landedCostPerUnit: { type: Number },       // rate + allocated transport/loading
-  stockQuantity: { type: Number, default: 0 }, // current aggregate on-hand stock
+  gstAmountPaise: { type: Number, default: 0, min: 0 },
+  totalPurchaseCost: { type: Number },       // total purchase invoice cost (₹)
+  totalPurchaseCostPaise: { type: Number, min: 0 },
+  landedCostPerUnit: { type: Number },       // rate + allocated transport/loading (₹)
+  landedCostPerUnitPaise: { type: Number, min: 0 },
+  stockQuantity: { type: Number, default: 0, min: 0 }, // current aggregate on-hand stock
   image: { type: String },                   // product image URL
   usageInstructions: {
     purpose: { type: String },
@@ -576,40 +602,71 @@ const ProductSchema = new mongoose.Schema({
     mixingInstructions: { type: String },
     precautions: { type: String },
   },
-  approvedSellingRate: { type: Number },     // Owner approved rate
-  sellingDiscountPercent: { type: Number, default: 0 }, // % discount for farmer
+  approvedSellingRate: { type: Number },     // Owner approved rate (₹)
+  approvedSellingRatePaise: { type: Number, min: 0 },
+  sellingDiscountPercent: { type: Number, default: 0, min: 0, max: 100 }, // % discount for farmer
   isActive: { type: Boolean, default: true },
 }, { timestamps: true });
+ProductSchema.index({ tenantId: 1, isActive: 1, category: 1, name: 1 });
 
-// Batch schema: specific batch of a product.
+// Batch schema: specific inventory batch supporting FEFO deduction & cost confidentiality.
 const BatchSchema = new mongoose.Schema({
+  tenantId: { type: String, default: 'shop', index: true },
   productId: { type: mongoose.Schema.Types.ObjectId, ref: 'Product', required: true },
   batchNumber: { type: String, required: true },
   supplierId: { type: mongoose.Schema.Types.ObjectId, ref: 'Supplier' },
+  goodsReceiptId: { type: mongoose.Schema.Types.ObjectId, ref: 'GoodsReceipt' },
+  receiptId: { type: mongoose.Schema.Types.ObjectId, ref: 'Receipt' },
+  companyDealId: { type: mongoose.Schema.Types.ObjectId, ref: 'CompanyDeal' },
+  ownershipType: { type: String, enum: ['owned', 'consignment'], default: 'owned', index: true },
+  manufactureDate: { type: Date },
   purchaseDate: { type: Date },
+  receivedDate: { type: Date, default: Date.now },
   expiryDate: { type: Date },
-  quantity: { type: Number, required: true }, // stored in baseStockUnit (available)
-  purchasedQuantity: { type: Number },
-  receivedQuantity: { type: Number },
-  availableQuantity: { type: Number },
-  damagedQuantity: { type: Number, default: 0 },
-  purchaseRate: { type: Number },            // confidential purchase rate
+  mrp: { type: Number },
+  mrpPaise: { type: Number, min: 0 },
+  quantity: { type: Number, required: true, min: 0 }, // stored in baseStockUnit (available)
+  purchasedQuantity: { type: Number, min: 0 },
+  receivedQuantity: { type: Number, min: 0 },
+  freeQuantity: { type: Number, default: 0, min: 0 },
+  availableQuantity: { type: Number, min: 0 },
+  reservedQuantity: { type: Number, default: 0, min: 0 },
+  damagedQuantity: { type: Number, default: 0, min: 0 },
+  rejectedQuantity: { type: Number, default: 0, min: 0 },
+  soldQuantity: { type: Number, default: 0, min: 0 },
+  settledQuantity: { type: Number, default: 0, min: 0 },
+  returnedQuantity: { type: Number, default: 0, min: 0 },
+  purchaseRate: { type: Number },            // confidential purchase rate (₹)
+  purchaseRatePaise: { type: Number, min: 0 },
   gst: { type: Number },                     // GST % or amount
-  landedCost: { type: Number },              // unit landed cost
-  unitCost: { type: Number },                // purchase cost per base unit
+  gstPaise: { type: Number, min: 0 },
+  allocatedExpensePaise: { type: Number, default: 0, min: 0 },
+  allocationMethod: { type: String },
+  landedCost: { type: Number },              // unit landed cost (₹)
+  landedCostPaise: { type: Number, min: 0 },
+  unitCost: { type: Number },                // purchase cost per base unit (₹)
+  unitCostPaise: { type: Number, min: 0 },
+  sellingRatePaise: { type: Number, min: 0 },
   status: { type: String, enum: ['active', 'depleted', 'expired', 'quarantined'], default: 'active' },
 }, { timestamps: true });
 BatchSchema.index({ productId: 1, batchNumber: 1 }, { unique: true });
+BatchSchema.index({ productId: 1, status: 1, availableQuantity: 1, expiryDate: 1, createdAt: 1 });
+BatchSchema.index({ productId: 1, ownershipType: 1, status: 1 });
+BatchSchema.index({ expiryDate: 1, status: 1 });
 
 // Receipt schema: staff inward stock entry.
 const ReceiptSchema = new mongoose.Schema({
+  tenantId: { type: String, default: 'shop', index: true },
+  supplierId: { type: mongoose.Schema.Types.ObjectId, ref: 'Supplier' },
   supplier: { type: String, required: true },
   invoiceNumber: { type: String, required: true },
   receiptDate: { type: Date, default: Date.now },
   items: [{
     productId: { type: mongoose.Schema.Types.ObjectId, ref: 'Product', required: true },
     batchId: { type: mongoose.Schema.Types.ObjectId, ref: 'Batch' },
-    quantity: { type: Number, required: true }, // in baseStockUnit
+    batchNumber: { type: String },
+    expiryDate: { type: Date },
+    quantity: { type: Number, required: true, min: 0.001 }, // in baseStockUnit
     packSize: { type: Number }, // if applicable (e.g., 25kg bag)
     unit: { type: String },
     // staff does NOT see purchaseCost fields
@@ -618,55 +675,180 @@ const ReceiptSchema = new mongoose.Schema({
   purchaseCostPending: { type: Boolean, default: true },
   purchaseCostDetails: {
     purchaseDiscountPercent: { type: Number },
-    purchaseCost: { type: Number }, // actual cost after discount and taxes
+    purchaseCost: { type: Number }, // actual cost after discount and taxes (₹)
+    purchaseCostPaise: { type: Number, min: 0 },
     taxAmount: { type: Number },
+    taxAmountPaise: { type: Number, min: 0 },
     transportCharges: { type: Number },
+    transportChargesPaise: { type: Number, min: 0 },
     totalEffectiveCost: { type: Number },
+    totalEffectiveCostPaise: { type: Number, min: 0 },
   },
   attachmentUrl: { type: String },
-  createdBy: { type: String, required: true }, // admin user id
+  idempotencyKey: { type: String, sparse: true, unique: true },
+  createdBy: { type: String, required: true }, // admin/staff user id
 }, { timestamps: true });
 ReceiptSchema.index({ invoiceNumber: 1 }, { unique: true });
+ReceiptSchema.index({ purchaseCostPending: 1, createdAt: -1 });
 
-// Invoice schema: farmer billing.
+// Invoice schema: Shop ERP farmer billing (paise-canonical with FEFO batch allocation snapshots).
 const InvoiceSchema = new mongoose.Schema({
-  farmerId: { type: String, required: true },
-  pondId: { type: String },
+  tenantId: { type: String, default: 'shop', index: true },
+  invoiceNumber: { type: String, sparse: true, unique: true },
+  customerType: { type: String, enum: ['shop_farmer', 'walk_in'], default: 'shop_farmer' },
+  farmerId: { type: String, required: true, index: true }, // ShopFarmer._id or 'WALK_IN'
+  walkInCustomer: {
+    name: { type: String, trim: true },
+    phoneNumber: { type: String, trim: true },
+    village: { type: String, trim: true },
+  },
+  cultureId: { type: mongoose.Schema.Types.ObjectId, ref: 'ShopCulture' },
+  pondId: { type: String }, // Optional: not mandatory for Shop ERP
   items: [{
     productId: { type: mongoose.Schema.Types.ObjectId, ref: 'Product', required: true },
+    productName: { type: String },
+    productCode: { type: String },
+    hsnCode: { type: String },
+    unit: { type: String },
+    usageInstructions: {
+      purpose: { type: String },
+      dosage: { type: String },
+      timing: { type: String },
+      applicationMethod: { type: String },
+      mixingInstructions: { type: String },
+      precautions: { type: String },
+    },
     batchId: { type: mongoose.Schema.Types.ObjectId, ref: 'Batch' },
-    quantity: { type: Number, required: true }, // baseStockUnit
-    unitPrice: { type: Number, required: true }, // approved selling rate
-    discountPercent: { type: Number, default: 0 },
-    total: { type: Number, required: true },
+    batchNumber: { type: String },
+    batchAllocations: [{
+      batchId: { type: mongoose.Schema.Types.ObjectId, ref: 'Batch' },
+      batchNumber: { type: String },
+      expiryDate: { type: Date },
+      quantity: { type: Number, min: 0 },
+      unitCostPaise: { type: Number, min: 0 }, // redacted for non-financial staff
+    }],
+    quantity: { type: Number, required: true, min: 0.001 }, // billed quantity
+    baseQuantity: { type: Number, min: 0.001 }, // baseStockUnit quantity deducted
+    unitPrice: { type: Number, required: true, min: 0 }, // approved selling rate (₹)
+    unitPricePaise: { type: Number, min: 0 },
+    grossAmountPaise: { type: Number, min: 0 },
+    discountPercent: { type: Number, default: 0, min: 0, max: 100 },
+    discountAmountPaise: { type: Number, default: 0, min: 0 },
+    taxableAmountPaise: { type: Number, min: 0 },
+    gstPercent: { type: Number, default: 0, min: 0, max: 100 },
+    gstAmountPaise: { type: Number, default: 0, min: 0 },
+    total: { type: Number, required: true, min: 0 },
+    totalPaise: { type: Number, min: 0 },
+    costSnapshotPaise: { type: Number, min: 0 }, // redacted for non-financial staff
   }],
-  totalAmount: { type: Number, required: true },
+  subtotalPaise: { type: Number, min: 0 },
+  discountTotalPaise: { type: Number, default: 0, min: 0 },
+  gstTotalPaise: { type: Number, default: 0, min: 0 },
+  totalAmount: { type: Number, required: true, min: 0 },
+  totalAmountPaise: { type: Number, min: 0 },
+  paidAmount: { type: Number, default: 0, min: 0 },
+  paidAmountPaise: { type: Number, default: 0, min: 0 },
+  creditAmount: { type: Number, default: 0, min: 0 },
+  creditAmountPaise: { type: Number, default: 0, min: 0 },
+  costOfGoodsPaise: { type: Number, min: 0 }, // redacted for non-financial staff
+  grossProfitPaise: { type: Number },         // redacted for non-financial staff
+  paymentMode: { type: String, enum: ['Cash', 'UPI', 'Bank', 'Credit', 'Mixed'] },
+  paymentStatus: { type: String, enum: ['unpaid', 'partial', 'paid', 'refunded', 'cancelled'], default: 'unpaid' },
   status: { type: String, enum: ['draft', 'finalized', 'paid', 'cancelled'], default: 'draft' },
+  customerAcknowledgement: {
+    acknowledged: { type: Boolean, default: false },
+    reference: { type: String, trim: true },
+    acknowledgedBy: { type: String, trim: true },
+    acknowledgedAt: { type: Date },
+    notes: { type: String, trim: true },
+  },
+  payloadHash: { type: String },
   idempotencyKey: { type: String, sparse: true, unique: true },
   createdBy: { type: String, required: true },
 }, { timestamps: true });
+InvoiceSchema.index({ farmerId: 1, createdAt: -1 });
+InvoiceSchema.index({ cultureId: 1, createdAt: -1 });
+InvoiceSchema.index({ status: 1, createdAt: -1 });
+InvoiceSchema.index({ createdAt: -1 });
 
-// Payment schema: allocation against invoice.
+// Payment schema: invoice payment, mixed split payment, and standalone farmer credit recovery.
 const PaymentSchema = new mongoose.Schema({
-  invoiceId: { type: mongoose.Schema.Types.ObjectId, ref: 'Invoice', required: true },
-  amount: { type: Number, required: true },
+  tenantId: { type: String, default: 'shop', index: true },
+  paymentNumber: { type: String, sparse: true, unique: true },
+  invoiceId: { type: mongoose.Schema.Types.ObjectId, ref: 'Invoice', required: false, index: true },
+  farmerId: { type: String, index: true }, // ShopFarmer._id
+  cultureId: { type: mongoose.Schema.Types.ObjectId, ref: 'ShopCulture' },
+  paymentType: {
+    type: String,
+    enum: ['invoice_payment', 'credit_recovery', 'advance', 'mixed_split'],
+    default: 'invoice_payment',
+  },
+  amount: { type: Number, required: true, min: 0.01 },
+  amountPaise: { type: Number, min: 1 },
   method: { type: String, enum: ['Cash', 'UPI', 'Bank', 'Credit', 'Mixed'], required: true },
+  allocations: [{
+    method: { type: String, enum: ['Cash', 'UPI', 'Bank'], required: true },
+    amountPaise: { type: Number, required: true, min: 1 },
+    amount: { type: Number, required: true, min: 0.01 },
+    transactionId: { type: String },
+    notes: { type: String },
+  }],
+  invoiceAllocations: [{
+    invoiceId: { type: mongoose.Schema.Types.ObjectId, ref: 'Invoice', required: true },
+    allocatedAmountPaise: { type: Number, required: true, min: 1 },
+    allocatedAmount: { type: Number, required: true, min: 0.01 },
+  }],
   details: { type: Map, of: String }, // optional key/value e.g., transactionId
+  notes: { type: String },
   idempotencyKey: { type: String, sparse: true, unique: true },
   createdBy: { type: String, required: true },
 }, { timestamps: true });
+PaymentSchema.index({ farmerId: 1, createdAt: -1 });
+PaymentSchema.index({ invoiceId: 1, createdAt: -1 });
 
 // Day close / stock reconciliation.
 const DayCloseSchema = new mongoose.Schema({
+  tenantId: { type: String, default: 'shop', index: true },
+  dateKey: { type: String, index: true }, // YYYY-MM-DD (IST/canonical date key)
   date: { type: Date, required: true },
   openingSnapshot: { type: Map, of: Number }, // productId -> quantity
   receiptSnapshot: { type: Map, of: Number },
   salesSnapshot: { type: Map, of: Number },
   physicalCount: { type: Map, of: Number },
   variances: { type: Map, of: Number }, // positive = excess, negative = shortage
+  salesTotalPaise: { type: Number, default: 0, min: 0 },
+  cashTotalPaise: { type: Number, default: 0, min: 0 },
+  upiTotalPaise: { type: Number, default: 0, min: 0 },
+  bankTotalPaise: { type: Number, default: 0, min: 0 },
+  creditTotalPaise: { type: Number, default: 0, min: 0 },
+  openingCashPaise: { type: Number, default: 0, min: 0 },
+  creditRecoveriesPaise: { type: Number, default: 0, min: 0 },
+  cashCreditRecoveriesPaise: { type: Number, default: 0, min: 0 },
+  cashRefundsPaise: { type: Number, default: 0, min: 0 },
+  authorizedExpensesPaise: { type: Number, default: 0, min: 0 },
+  generalCashExpensesPaise: { type: Number, default: 0, min: 0 },
+  salaryCashPayoutsPaise: { type: Number, default: 0, min: 0 },
+  dailyExpenses: [{
+    category: { type: String, trim: true },
+    description: { type: String, trim: true },
+    amountPaise: { type: Number, min: 0 },
+    paidFromCash: { type: Boolean, default: true },
+    authorizedBy: { type: String, trim: true },
+  }],
+  expectedCashBalancePaise: { type: Number, default: 0 },
+  actualCashBalancePaise: { type: Number, default: 0 },
+  cashVariancePaise: { type: Number, default: 0 },
+  status: { type: String, enum: ['pending', 'approved', 'rejected', 'reopened'], default: 'pending' },
+  adjustmentApplied: { type: Boolean, default: false },
+  adjustedAt: { type: Date },
   approvedBy: { type: String }, // owner admin id
   isApproved: { type: Boolean, default: false },
   isRejected: { type: Boolean, default: false },
+  reopenHistory: [{
+    reopenedBy: { type: String },
+    reopenedAt: { type: Date },
+    reason: { type: String },
+  }],
   staffNotes: { type: String },
   ownerNotes: { type: String },
   submittedBy: { type: String }, // staff user id
@@ -675,16 +857,31 @@ const DayCloseSchema = new mongoose.Schema({
 }, { timestamps: true });
 DayCloseSchema.index({ date: 1 }, { unique: true });
 
-// Ledger entry for culture lifecycle.
+// Canonical Farmer & Culture Financial Ledger Entry (integer paise source of truth).
 const LedgerEntrySchema = new mongoose.Schema({
-  cultureId: { type: mongoose.Schema.Types.ObjectId, ref: 'Culture', required: true },
-  type: { type: String, enum: ['Purchase', 'Sale', 'Payment', 'Discount', 'Harvest', 'Adjustment'], required: true },
-  amount: { type: Number, required: true },
-  relatedId: { type: mongoose.Schema.Types.ObjectId }, // e.g., invoice, payment, receipt
+  tenantId: { type: String, default: 'shop', index: true },
+  farmerId: { type: String, index: true }, // ShopFarmer._id
+  cultureId: { type: mongoose.Schema.Types.ObjectId, ref: 'ShopCulture', required: false, index: true },
+  entryDate: { type: Date, default: Date.now },
+  type: { type: String, enum: ['Purchase', 'Sale', 'Payment', 'Discount', 'Harvest', 'Adjustment', 'Return', 'OpeningBalance'], required: true },
+  direction: { type: String, enum: ['DEBIT', 'CREDIT'], default: 'DEBIT' },
+  amount: { type: Number, required: true, min: 0 },
+  amountPaise: { type: Number, min: 0 },
+  balanceAfter: { type: Number },
+  balanceAfterPaise: { type: Number },
+  referenceType: { type: String, enum: ['Invoice', 'Payment', 'SaleReturn', 'PurchaseOrder', 'HarvestSettlement', 'DiscountNote', 'Adjustment', 'Other'] },
+  referenceId: { type: mongoose.Schema.Types.ObjectId },
+  relatedId: { type: mongoose.Schema.Types.ObjectId }, // backwards-compatible link
+  reason: { type: String },
   notes: { type: String },
+  idempotencyKey: { type: String, sparse: true, unique: true },
+  createdBy: { type: String },
 }, { timestamps: true });
+LedgerEntrySchema.index({ farmerId: 1, entryDate: 1, createdAt: 1 });
+LedgerEntrySchema.index({ cultureId: 1, entryDate: 1 });
+LedgerEntrySchema.index({ relatedId: 1 });
 
-// Culture schema linking farmer, pond and crop.
+// Culture schema linking AquaGrow mobile farmer, pond and crop (preserved untouched for Mobile/IoT).
 const CultureSchema = new mongoose.Schema({
   farmerId: { type: String, required: true },
   pondId: { type: String, required: true },
@@ -694,7 +891,7 @@ const CultureSchema = new mongoose.Schema({
   status: { type: String, enum: ['active', 'harvest_pending', 'closed'], default: 'active' },
 }, { timestamps: true });
 
-// Harvest schema – partial or final.
+// Harvest schema – partial or final (extended cleanly for optional ShopCulture).
 const HarvestSchema = new mongoose.Schema({
   cultureId: { type: mongoose.Schema.Types.ObjectId, ref: 'Culture', required: true },
   quantityKg: { type: Number, required: true },
@@ -707,8 +904,10 @@ HarvestSchema.index({ cultureId: 1, date: 1 });
 
 // Discount note – owner‑only additional discounts.
 const DiscountNoteSchema = new mongoose.Schema({
-  cultureId: { type: mongoose.Schema.Types.ObjectId, ref: 'Culture', required: true },
+  cultureId: { type: mongoose.Schema.Types.ObjectId, ref: 'ShopCulture', required: true },
+  farmerId: { type: String, index: true },
   amount: { type: Number, required: true },
+  amountPaise: { type: Number, min: 0 },
   type: { type: String, enum: ['percentage', 'fixed'], required: true },
   baseReference: { type: String }, // e.g., 'sellingRate' or 'totalDue'
   createdBy: { type: String, required: true },
@@ -725,12 +924,12 @@ const WhatsAppJobSchema = new mongoose.Schema({
   lastError: { type: String },
 }, { timestamps: true });
 
-// ERP Harvest Draft — staff submits without culture linking.
-// Owner reviews in admin panel; can be linked to a Culture later.
+// ERP Harvest Draft — Shop ERP staff submits draft weight; pondId is OPTIONAL per Req 13.
 const HarvestDraftSchema = new mongoose.Schema({
-  farmerId: { type: String, required: true },      // AquaGrow users collection id
+  tenantId: { type: String, default: 'shop', index: true },
+  farmerId: { type: String, required: true, index: true }, // ShopFarmer._id
   farmerName: { type: String },
-  pondId: { type: String, required: true },
+  pondId: { type: String, required: false }, // Optional: pond-level tracking not mandatory in Shop ERP
   weightKg: { type: Number, required: true, min: 0 },
   date: { type: Date, default: Date.now },
   notes: { type: String },
@@ -739,8 +938,10 @@ const HarvestDraftSchema = new mongoose.Schema({
   submittedByName: { type: String },
   reviewedBy: { type: String },  // owner admin id
   reviewNotes: { type: String },
-  cultureId: { type: mongoose.Schema.Types.ObjectId, ref: 'Culture' }, // optional linkage
+  cultureId: { type: mongoose.Schema.Types.ObjectId, ref: 'ShopCulture' }, // optional linkage
+  settlementId: { type: mongoose.Schema.Types.ObjectId, ref: 'HarvestSettlement' },
 }, { timestamps: true });
+HarvestDraftSchema.index({ farmerId: 1, date: -1 });
 
 // Export new models
 export const Product = mongoose.model('Product', ProductSchema);

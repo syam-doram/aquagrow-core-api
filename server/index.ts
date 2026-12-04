@@ -8,6 +8,8 @@ import cors from 'cors';
 import { User as UserMongo, AdminUser as AdminUserMongo, Subscription as SubscriptionMongo, RefreshToken, connectDB, Pond as PondMongo, FeedLog as FeedLogMongo, MedicineLog as MedicineLogMongo, WaterLog as WaterLogMongo, SOPLog as SOPLogMongo, Expense as ExpenseMongo, HarvestRequest, ROIEntry as ROIEntryMongo, NotificationLog as NotificationLogMongo, AeratorLog as AeratorLogMongo } from './db.js';
 import { apiLimiter, authenticate, requireRole, requireAnyAdmin, requireSuperAdmin, requireSelf, isAdminRole } from './middleware/auth.js';
 import { GoogleGenAI } from "@google/genai";
+import { assertAuthConfig } from './utils/auth.js';
+import { ALL_SYSTEM_PERMISSIONS } from './models/role.js';
 import authRoutes from './routes/auth.js';
 import providerRoutes from './routes/provider.js';
 import hrmsRoutes from './routes/hrms.js';
@@ -35,6 +37,11 @@ import reportsRoutes from './routes/reports.js';
 import rolesRoutes from './routes/roles.js';
 import auditRoutes from './routes/audit.js';
 import whatsappRoutes from './routes/whatsapp.js';
+import companyRoutes from './routes/company.js';
+import inventoryRoutes from './routes/inventory.js';
+import shopExpensesRoutes from './routes/shopExpenses.js';
+import shopAttendanceRoutes from './routes/shopAttendance.js';
+import shopPayrollRoutes from './routes/shopPayroll.js';
 
 const app = express();
 app.set('trust proxy', 1);
@@ -122,12 +129,22 @@ app.use(['/api/purchase-orders', '/api/shop/purchases', '/api/v1/shop/purchases'
 app.use(['/api/shop/farmers', '/api/v1/shop/custom-farmers'], shopFarmersRoutes);
 app.use(['/api/shop/cultures', '/api/cultures', '/api/v1/shop/cultures'], shopCulturesRoutes);
 app.use(['/api/shop/sales', '/api/sales', '/api/v1/shop/sales'], salesRoutes);
-app.use(['/api/shop/orders', '/api/shop-orders', '/api/v1/shop/orders'], shopOrdersRoutes);
+// Phase 1 isolation: Mobile AquaShop keeps /api/shop/orders (shoporders);
+// Shop ERP orders move to /api/shop/erp-orders & /api/shop-orders (shoperporders).
+app.use(['/api/shop/erp-orders', '/api/shop-orders', '/api/v1/shop/erp-orders'], shopOrdersRoutes);
 app.use(['/api/shop/dashboard', '/api/dashboard', '/api/v1/shop/dashboard'], dashboardRoutes);
 app.use(['/api/shop/reports', '/api/reports', '/api/v1/shop/reports'], reportsRoutes);
-app.use(['/api/shop/roles', '/api/shop/permissions', '/api/v1/shop/roles'], rolesRoutes);
+app.use(['/api/shop/roles', '/api/v1/shop/roles'], rolesRoutes);
+app.get('/api/shop/permissions', authenticate, requireAnyAdmin, (_req, res) => {
+  res.json({ permissions: ALL_SYSTEM_PERMISSIONS });
+});
 app.use(['/api/shop/audit-logs', '/api/v1/shop/audit-logs'], auditRoutes);
 app.use(['/api/shop/whatsapp', '/api/whatsapp', '/api/v1/shop/whatsapp'], whatsappRoutes);
+app.use(['/api/shop/company', '/api/v1/shop/company'], companyRoutes);
+app.use(['/api/inventory', '/api/shop/inventory', '/api/v1/shop/inventory'], inventoryRoutes);
+app.use(['/api/shop/expenses', '/api/v1/shop/expenses'], shopExpensesRoutes);
+app.use(['/api/shop/attendance', '/api/v1/shop/attendance'], shopAttendanceRoutes);
+app.use(['/api/shop/payroll', '/api/v1/shop/payroll'], shopPayrollRoutes);
 
 app.use('/api/admin', adminApi);
 app.use('/api/shop', shopOrders);
@@ -1313,6 +1330,59 @@ adminApi.get('/iot', authenticate, requireAnyAdmin, async (_req, res) => {
   } catch (e: any) { res.status(500).json({ error: e.message }); }
 });
 
+// Admin Portal server-side AI endpoints (keeps GEMINI_API_KEY off the frontend bundle)
+adminApi.post('/ai/chat', authenticate, requireAnyAdmin, async (req: AuthenticatedRequest, res) => {
+  try {
+    if (!process.env.GEMINI_API_KEY) return res.status(503).json({ error: 'AI service not configured on server.' });
+    const message = typeof req.body?.message === 'string' ? req.body.message.trim() : '';
+    if (!message) return res.status(400).json({ error: 'message is required' });
+
+    const history = Array.isArray(req.body?.history) ? req.body.history : [];
+    const safeHistory = history
+      .filter((h: any) => h && typeof h.text === 'string' && (h.role === 'user' || h.role === 'model'))
+      .slice(-20)
+      .map((h: any) => ({ role: h.role, parts: [{ text: h.text }] }));
+
+    const response = await ai.models.generateContent({
+      model: GEMINI_MODEL,
+      contents: [...safeHistory, { role: 'user', parts: [{ text: message }] }],
+      config: {
+        systemInstruction: 'You are AquaGrow AI, a specialized AgTech assistant for the AquaGrow Admin platform. You help administrators manage marketplace ads, provider registries, harvest sales, and business intelligence. Provide precise, technical, and helpful advice on agricultural logistics, market trends, and system operations.',
+      },
+    });
+    res.json({ text: response.text || '' });
+  } catch (e: any) {
+    console.error('[Admin AI Chat Error]', e?.status, e?.message?.substring(0, 120));
+    const { status, body } = normaliseAIError(e);
+    res.status(status).json(body);
+  }
+});
+
+adminApi.post('/ai/market-insights', authenticate, requireAnyAdmin, async (req: AuthenticatedRequest, res) => {
+  try {
+    if (!process.env.GEMINI_API_KEY) return res.status(503).json({ error: 'AI service not configured on server.' });
+    const query = typeof req.body?.query === 'string' ? req.body.query.trim() : '';
+    if (!query) return res.status(400).json({ error: 'query is required' });
+
+    const response = await ai.models.generateContent({
+      model: GEMINI_MODEL,
+      contents: query,
+      config: {
+        tools: [{ googleSearch: {} }],
+        systemInstruction: 'You are a market intelligence analyst for AquaGrow. Use Google Search to provide accurate, real-time insights on crop prices, agricultural trends, and market alerts. Always cite your sources if available.',
+      },
+    });
+    res.json({
+      text: response.text || '',
+      sources: response.candidates?.[0]?.groundingMetadata?.groundingChunks || [],
+    });
+  } catch (e: any) {
+    console.error('[Admin AI Market Error]', e?.status, e?.message?.substring(0, 120));
+    const { status, body } = normaliseAIError(e);
+    res.status(status).json(body);
+  }
+});
+
 
 // â”€â”€â”€ FCM Helper â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 const sendFCM = async (token: string, payload: admin.messaging.Message): Promise<boolean> => {
@@ -1374,7 +1444,7 @@ const ShopOrderSchema = new mongoose.Schema({
   location: { lat: Number, lng: Number },      // farmer's GPS at order time
   status: { type: String, default: 'assigned', enum: ['assigned', 'confirmed', 'shipped', 'delivered', 'cancelled'] },
   source: { type: String, default: 'aqua_shop' },
-}, { timestamps: true });
+}, { timestamps: true, collection: 'shoporders' });
 
 const ShopOrder = (mongoose.models['ShopOrder'] ?? mongoose.model('ShopOrder', ShopOrderSchema)) as mongoose.Model<any>;
 
@@ -2512,6 +2582,7 @@ if (process.env.NODE_ENV !== 'test') {
   if (!process.env.MONGODB_URI?.trim()) {
     throw new Error('MONGODB_URI is required');
   }
+  assertAuthConfig();
   if (process.env.NODE_ENV === 'production') {
     for (const key of ['JWT_SECRET', 'REFRESH_TOKEN_SECRET', 'FACTORY_KEY']) {
       if (!process.env[key]?.trim()) throw new Error(`${key} is required in production`);

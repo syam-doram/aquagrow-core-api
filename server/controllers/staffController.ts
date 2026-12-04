@@ -9,6 +9,14 @@ const hashPassword = async (plain: string) => {
   return bcrypt.hash(plain, salt);
 };
 
+const ELEVATED_ADMIN_ROLES = new Set<string>([
+  ROLES.OWNER,
+  ROLES.SUPER_ADMIN,
+  ROLES.ADMIN,
+  ROLES.FINANCE_ADMIN,
+]);
+const TOP_AUTHORITY_CALLERS = new Set<string>([ROLES.OWNER, ROLES.SUPER_ADMIN, ROLES.ADMIN]);
+
 /** Staff login — returns JWT with staff role */
 export const staffLogin = async (req: any, res: any) => {
   try {
@@ -35,8 +43,8 @@ export const staffLogin = async (req: any, res: any) => {
       return res.status(403).json({ error: 'Access denied for this portal' });
 
     const id = user._id.toString();
-    const access = signAccess({ id, role: user.role, tenantId: user.tenantId, col: 'admin' });
-    const refresh = signRefresh({ id, col: 'admin' });
+    const access = signAccess({ id, role: user.role, tenantId: user.tenantId, col: 'staff' });
+    const refresh = signRefresh({ id, col: 'staff' });
     await saveRefreshToken(id, refresh);
 
     const { password: _, ...safeUser } = user.toObject();
@@ -67,6 +75,9 @@ export const createStaff = async (req: any, res: any) => {
       return res.status(400).json({ error: 'name, email, password, role are required' });
     if (!Object.values(ROLES).includes(role as any))
       return res.status(400).json({ error: 'Invalid role: ' + role });
+    if (ELEVATED_ADMIN_ROLES.has(role) && !TOP_AUTHORITY_CALLERS.has(req.user?.role)) {
+      return res.status(403).json({ error: 'Only owner or super_admin can provision owner/financial admin roles' });
+    }
 
     const existing = await AdminUser.findOne({ email: email.toLowerCase().trim() });
     if (existing) return res.status(409).json({ error: 'Email already in use' });
@@ -117,20 +128,66 @@ export const getStaff = async (req: any, res: any) => {
 /** Update staff */
 export const updateStaff = async (req: any, res: any) => {
   try {
-    const updates: any = { ...req.body };
-    // Prevent escalation to owner from non-owner
-    if (updates.role === ROLES.OWNER && req.user.role !== ROLES.OWNER)
-      return res.status(403).json({ error: 'Only owner can assign owner role' });
-    // Hash password if being reset
-    if (updates.password) {
-      updates.password = await hashPassword(updates.password);
-    }
     const before = await AdminUser.findById(req.params.id);
     if (!before) return res.status(404).json({ error: 'Staff not found' });
-    const after = await AdminUser.findByIdAndUpdate(req.params.id, updates, { new: true }).select('-password');
+
+    if (ELEVATED_ADMIN_ROLES.has(before.role) && !TOP_AUTHORITY_CALLERS.has(req.user?.role)) {
+      return res.status(403).json({ error: 'Only owner or super_admin can modify owner or financial admin accounts' });
+    }
+
+    const { name, email, role, tenantId, active, password } = req.body;
+    const updates: Record<string, any> = {};
+
+    if (name !== undefined) {
+      if (!String(name).trim()) return res.status(400).json({ error: 'name cannot be empty' });
+      updates.name = String(name).trim();
+    }
+    if (email !== undefined) {
+      const normalized = String(email).toLowerCase().trim();
+      if (!normalized) return res.status(400).json({ error: 'email cannot be empty' });
+      updates.email = normalized;
+    }
+    if (role !== undefined) {
+      const allowedStaffModelRoles = [
+        ROLES.OWNER, ROLES.STOCK_STAFF, ROLES.BILLING_STAFF, ROLES.SHOP_MANAGER,
+        ROLES.INVENTORY_ADMIN, ROLES.SALES_ADMIN, ROLES.FINANCE_ADMIN,
+        ROLES.OPERATIONS_ADMIN, ROLES.SUPPORT_ADMIN, ROLES.HR_ADMIN, ROLES.TECHNICAL_ADMIN,
+        ROLES.SUPER_ADMIN,
+      ];
+      if (!allowedStaffModelRoles.includes(role)) {
+        return res.status(400).json({ error: 'Invalid role: ' + role });
+      }
+      if (before._id.toString() === req.user?.id && role !== before.role && !TOP_AUTHORITY_CALLERS.has(req.user?.role)) {
+        return res.status(403).json({ error: 'Cannot escalate or modify your own role' });
+      }
+      // Prevent privilege escalation to owner/super_admin/finance_admin from non-owner callers
+      if (ELEVATED_ADMIN_ROLES.has(role) && !TOP_AUTHORITY_CALLERS.has(req.user?.role)) {
+        return res.status(403).json({ error: 'Only owner or super_admin can assign this role' });
+      }
+      updates.role = role;
+    }
+    if (tenantId !== undefined) {
+      updates.tenantId = tenantId ? String(tenantId).trim() : undefined;
+    }
+    if (active !== undefined) {
+      updates.active = Boolean(active);
+    }
+    if (password !== undefined && String(password).length > 0) {
+      if (String(password).length < 6) {
+        return res.status(400).json({ error: 'Password must be at least 6 characters' });
+      }
+      updates.password = await hashPassword(String(password));
+    }
+
+    const after = await AdminUser.findByIdAndUpdate(
+      req.params.id,
+      { $set: updates },
+      { new: true, runValidators: true }
+    ).select('-password');
     res.json(after);
   } catch (e: any) {
     console.error('[updateStaff]', e);
+    if (e.code === 11000) return res.status(409).json({ error: 'Email already in use' });
     res.status(500).json({ error: 'Server error' });
   }
 };
@@ -153,6 +210,11 @@ export const deactivateStaff = async (req: any, res: any) => {
 /** Reset staff password — owner only */
 export const resetStaffPassword = async (req: any, res: any) => {
   try {
+    const existing = await AdminUser.findById(req.params.id).select('role');
+    if (!existing) return res.status(404).json({ error: 'Staff not found' });
+    if (ELEVATED_ADMIN_ROLES.has(existing.role) && !TOP_AUTHORITY_CALLERS.has(req.user?.role)) {
+      return res.status(403).json({ error: 'Only owner or super_admin can reset passwords for elevated admin accounts' });
+    }
     const { newPassword } = req.body;
     if (!newPassword || newPassword.length < 6)
       return res.status(400).json({ error: 'New password must be at least 6 characters' });

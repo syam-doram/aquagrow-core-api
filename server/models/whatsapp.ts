@@ -12,7 +12,7 @@ const WhatsAppMessageSchema = new mongoose.Schema(
     phoneNumber:       { type: String },
     messageType: {
       type: String,
-      enum: ['invoice', 'expiry_alert', 'payment_reminder'],
+      enum: ['invoice', 'expiry_alert', 'payment_reminder', 'thank_you', 'dosage_instructions'],
     },
     referenceId:       { type: mongoose.Schema.Types.ObjectId },
     status: {

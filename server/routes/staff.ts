@@ -1,5 +1,5 @@
 import express from 'express';
-import { authenticate, requireAnyAdmin } from '../middleware/auth.js';
+import { authLimiter, authenticate, requireAnyAdmin, requirePermission } from '../middleware/auth.js';
 import {
   staffLogin,
   getStaffMe,
@@ -13,18 +13,18 @@ import {
 
 const router = express.Router();
 
-// ── Public: staff portal login (no token required) ───────────────────────────
-router.post('/login', staffLogin);
+// Public: staff portal login (rate-limited)
+router.post('/login', authLimiter, staffLogin);
 
-// ── Authenticated: get own profile ───────────────────────────────────────────
+// Authenticated: get own profile
 router.get('/me', authenticate, getStaffMe);
 
-// ── Admin CRUD — any admin role may manage staff ─────────────────────────────
-router.post('/',             authenticate, requireAnyAdmin, createStaff);
-router.get('/',              authenticate, requireAnyAdmin, listStaff);
-router.get('/:id',           authenticate, requireAnyAdmin, getStaff);
-router.put('/:id',           authenticate, requireAnyAdmin, updateStaff);
-router.delete('/:id',        authenticate, requireAnyAdmin, deactivateStaff);
-router.post('/:id/reset-password', authenticate, requireAnyAdmin, resetStaffPassword);
+// Admin CRUD — owner / admin with staff:manage permission
+router.post('/',                   authenticate, requireAnyAdmin, requirePermission('staff:manage'), createStaff);
+router.get('/',                    authenticate, requireAnyAdmin, requirePermission('staff:manage'), listStaff);
+router.get('/:id',                 authenticate, requireAnyAdmin, requirePermission('staff:manage'), getStaff);
+router.put('/:id',                 authenticate, requireAnyAdmin, requirePermission('staff:manage'), updateStaff);
+router.delete('/:id',              authenticate, requireAnyAdmin, requirePermission('staff:manage'), deactivateStaff);
+router.post('/:id/reset-password', authenticate, requireAnyAdmin, requirePermission('staff:manage'), resetStaffPassword);
 
 export default router;
