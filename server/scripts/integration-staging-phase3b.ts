@@ -81,6 +81,7 @@ const TRACKED_COLLECTIONS = [
   'suppliers',
   'purchaseorders',
   'purchaseexpenses',
+  'purchaseshipments',
   'goodsreceipts',
   'staffusers',
   'shoproles',
@@ -90,12 +91,20 @@ const TRACKED_COLLECTIONS = [
   'payments',
   'salereturns',
   'daycloses',
+  'shopexpensecategories',
+  'shopgeneralexpenses',
+  'shopattendance',
+  'shopleaverequests',
+  'shopsalaryprofiles',
+  'shopsalaryadvances',
+  'shoppayrollrecords',
+  'shoppayrollpayments',
   'users',
   'ponds',
   'auditlogs',
 ];
 
-const PHASE3B_NEW_COLLECTIONS = [
+const PHASE3B_MIGRATED_COLLECTIONS = [
   'purchaseshipments',
   'shopexpensecategories',
   'shopgeneralexpenses',
@@ -451,18 +460,16 @@ async function run() {
       ShopRole.deleteMany({ _id: { $in: createdRoleIds } }),
     ]);
 
-    // Drop any Phase 3B collections that were auto-created ONLY for this test run and are now empty
-    for (const colName of PHASE3B_NEW_COLLECTIONS) {
-      if (!baselineCollections.has(colName)) {
-        const remaining = await db.collection(colName).countDocuments({});
-        if (remaining === 0) {
-          try {
-            await db.dropCollection(colName);
-          } catch {
-            // ignore if already removed
-          }
-        }
+    // Migrated Phase 3B collections must never be dropped when already provisioned in staging.
+    const { existing: postCleanupExisting } = await captureCounts(db);
+    for (const colName of PHASE3B_MIGRATED_COLLECTIONS) {
+      if (baselineCollections.has(colName)) {
+        assert.equal(postCleanupExisting.has(colName), true, `Migrated collection ${colName} unexpectedly missing after cleanup`);
       }
+    }
+    const seededCategories = await db.collection('shopexpensecategories').countDocuments({ tenantId: 'shop', isSystem: true });
+    if ((baselineCounts['shopexpensecategories'] ?? 0) >= 8) {
+      assert.equal(seededCategories >= 8, true, 'Default system expense categories must remain intact');
     }
   }
 
