@@ -6,27 +6,42 @@ import mongoose from 'mongoose';
 
 // ── WhatsAppMessage ───────────────────────────────────────────────────────────
 // Tracks individual messages sent to shop farmers via WhatsApp.
+const WhatsAppRetryAttemptSchema = new mongoose.Schema(
+  {
+    attemptAt:         { type: Date, default: Date.now },
+    status:            { type: String, enum: ['pending', 'sent', 'delivered', 'failed'], required: true },
+    failureReason:     { type: String },
+    providerMessageId: { type: String },
+    triggeredBy:       { type: String },
+  },
+  { _id: false }
+);
+
 const WhatsAppMessageSchema = new mongoose.Schema(
   {
-    farmerId:          { type: String },
-    phoneNumber:       { type: String },
+    farmerId:                  { type: String },
+    phoneNumber:               { type: String },
     messageType: {
       type: String,
       enum: ['invoice', 'expiry_alert', 'payment_reminder', 'thank_you', 'dosage_instructions'],
     },
-    referenceId:       { type: mongoose.Schema.Types.ObjectId },
+    referenceId:               { type: mongoose.Schema.Types.ObjectId },
+    invoiceNumber:             { type: String },
+    pdfIncluded:               { type: Boolean, default: false },
+    usageInstructionsIncluded: { type: Boolean, default: false },
     status: {
       type: String,
       enum: ['pending', 'sent', 'delivered', 'failed'],
       default: 'pending',
     },
-    retryCount:        { type: Number, default: 0 },
-    providerMessageId: { type: String },
-    failureReason:     { type: String },
-    sentAt:            { type: Date },
-    content:           { type: String },
+    retryCount:                { type: Number, default: 0 },
+    retryHistory:              [WhatsAppRetryAttemptSchema],
+    providerMessageId:         { type: String },
+    failureReason:             { type: String },
+    sentAt:                    { type: Date },
+    content:                   { type: String },
   },
-  { timestamps: true, collection: 'whatsappmessages' }
+  { timestamps: true, collection: 'whatsappmessages', autoIndex: false }
 );
 
 export const WhatsAppMessage =
@@ -41,7 +56,7 @@ const WhatsAppTemplateSchema = new mongoose.Schema(
     type:     { type: String },
     isActive: { type: Boolean, default: true },
   },
-  { timestamps: true, collection: 'whatsapptemplates' }
+  { timestamps: true, collection: 'whatsapptemplates', autoIndex: false }
 );
 
 export const WhatsAppTemplate =
@@ -56,7 +71,7 @@ const WhatsAppAlertSettingSchema = new mongoose.Schema(
     daysBeforeExpiry: { type: [Number], default: [30, 15, 7] },
     updatedBy:        { type: String },
   },
-  { timestamps: true, collection: 'whatsappalertsettings' }
+  { timestamps: true, collection: 'whatsappalertsettings', autoIndex: false }
 );
 
 export const WhatsAppAlertSetting =

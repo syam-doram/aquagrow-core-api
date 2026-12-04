@@ -169,7 +169,48 @@ router.get('/', requirePermission('products:view'), async (req: any, res) => {
       .select('-__v')
       .sort({ category: 1, name: 1 });
 
-    let serialized = serializeProducts(products, req.user?.role);
+    const productIds = products.map((p) => p._id);
+    const activeBatches = productIds.length
+      ? await Batch.find({
+          productId: { $in: productIds },
+          status: 'active',
+          availableQuantity: { $gt: 0 },
+        })
+          .select('productId availableQuantity quantity expiryDate')
+          .lean()
+      : [];
+
+    const nowMs = Date.now();
+    const batchSummaryByProduct = new Map<string, { sellable: number; expired: number; nearestExpiry: Date | null; hasBatches: boolean }>();
+    for (const b of activeBatches as any[]) {
+      const pid = String(b.productId);
+      const q = Number(b.availableQuantity ?? b.quantity ?? 0);
+      const entry = batchSummaryByProduct.get(pid) || { sellable: 0, expired: 0, nearestExpiry: null, hasBatches: true };
+      entry.hasBatches = true;
+      const exp = b.expiryDate ? new Date(b.expiryDate) : null;
+      if (exp && exp.getTime() <= nowMs) {
+        entry.expired += q;
+      } else {
+        entry.sellable += q;
+        if (exp && (!entry.nearestExpiry || exp.getTime() < entry.nearestExpiry.getTime())) {
+          entry.nearestExpiry = exp;
+        }
+      }
+      batchSummaryByProduct.set(pid, entry);
+    }
+
+    let serialized = serializeProducts(products, req.user?.role).map((p: any) => {
+      const bSum = batchSummaryByProduct.get(String(p._id));
+      const rawStock = Number(p.stockQuantity || 0);
+      const sellableStock = bSum ? Math.min(rawStock, Math.round(bSum.sellable * 1_000_000) / 1_000_000) : rawStock;
+      const expiredStock = bSum ? Math.round(bSum.expired * 1_000_000) / 1_000_000 : 0;
+      return {
+        ...p,
+        sellableStockQuantity: sellableStock,
+        expiredStockQuantity: expiredStock,
+        nearestExpiryDate: bSum?.nearestExpiry ? bSum.nearestExpiry.toISOString() : null,
+      };
+    });
 
     if (req.query.billingEligible === 'true' || req.query.billingEligible === 'false') {
       const wantEligible = req.query.billingEligible === 'true';
@@ -434,6 +475,7 @@ router.post('/', requireAnyAdmin, requirePermission('products:create'), async (r
       rateTaxBasis,
       gstRate,
       gstInclusive,
+      allowLooseSale,
       taxClassificationStatus,
       taxVerified,
       discountAmount,
@@ -509,6 +551,7 @@ router.post('/', requireAnyAdmin, requirePermission('products:create'), async (r
       rateTaxBasis: isFinancial && rateTaxBasis ? rateTaxBasis : 'inclusive',
       gstRate: resolvedGstRate,
       gstInclusive: gstInclusive ?? true,
+      allowLooseSale: Boolean(allowLooseSale),
       taxClassificationStatus: resolvedTax.taxClassificationStatus,
       taxVerified: resolvedTax.taxVerified,
       discountAmount: fromPaise(discountAmountPaise),
@@ -557,7 +600,7 @@ router.put('/:id', requireAnyAdmin, requirePermission('products:edit'), async (r
     const allowedCatalogFields = [
       'company', 'companyId', 'brand', 'brandId', 'name', 'code', 'category', 'subcategory',
       'productType', 'hsnCode', 'packSize', 'unit', 'baseStockUnit', 'unitConversions',
-      'batchTracking', 'expiryTracking', 'minStockAlert', 'gstRate', 'gstInclusive',
+      'batchTracking', 'expiryTracking', 'minStockAlert', 'gstRate', 'gstInclusive', 'allowLooseSale',
       'defaultScheme', 'isReturnable', 'returnPolicyNotes', 'image', 'usageInstructions',
       'sellingDiscountPercent', 'isActive',
     ] as const;
@@ -659,6 +702,7 @@ router.put('/:id/selling-price', requireAnyAdmin, requirePermission('products:pr
       hsnCode,
       gstRate,
       gstInclusive,
+      allowLooseSale,
       taxClassificationStatus,
       taxVerified,
     } = req.body;

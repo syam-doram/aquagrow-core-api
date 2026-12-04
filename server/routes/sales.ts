@@ -6,6 +6,9 @@ import express from 'express';
 import { Invoice, Payment } from '../db.js';
 import { SaleReturn } from '../models/saleReturn.js';
 import { CompanyMaster } from '../models/companyMaster.js';
+import { ShopFarmer } from '../models/shopFarmer.js';
+import { ShopCulture } from '../models/culture.js';
+import { WhatsAppService } from '../services/whatsappService.js';
 import { authenticate, requireAnyAdmin, requirePermission } from '../middleware/auth.js';
 import { serializeInvoice, serializeInvoices } from '../utils/serializer.js';
 import { fromPaise, toPaise } from '../utils/money.js';
@@ -412,7 +415,7 @@ router.get('/returns/:returnId/credit-note', requirePermission('sales:view'), as
   }
 });
 
-// ── GET / — list bills (with pagination & filtering) ─────────────────────────
+// ── GET / — list bills (with pagination, IST dates, search & customer enrichment) ─
 router.get('/', requirePermission('sales:view'), async (req: any, res) => {
   try {
     const filter: any = {};
@@ -420,11 +423,39 @@ router.get('/', requirePermission('sales:view'), async (req: any, res) => {
     if (req.query.cultureId) filter.cultureId = req.query.cultureId;
     if (req.query.status) filter.status = req.query.status;
     if (req.query.customerType) filter.customerType = req.query.customerType;
-    if (req.query.paymentMode) filter.paymentMode = req.query.paymentMode;
+    if (req.query.customerCategory) filter.customerCategory = req.query.customerCategory;
+    if (req.query.paymentMode) {
+      const mode = String(req.query.paymentMode).trim();
+      filter.paymentMode = mode;
+    }
     if (req.query.from || req.query.to) {
-      filter.createdAt = {};
-      if (req.query.from) filter.createdAt.$gte = new Date(req.query.from as string);
-      if (req.query.to) filter.createdAt.$lte = new Date(req.query.to as string);
+      const fromStr = req.query.from ? String(req.query.from).trim() : undefined;
+      const toStr = req.query.to ? String(req.query.to).trim() : undefined;
+      if ((fromStr && /^\d{4}-\d{2}-\d{2}$/.test(fromStr)) || (toStr && /^\d{4}-\d{2}-\d{2}$/.test(toStr))) {
+        const range = parseIstDateRange(fromStr, toStr, 365);
+        filter.createdAt = { $gte: range.start, $lte: range.end };
+      } else {
+        filter.createdAt = {};
+        if (fromStr) filter.createdAt.$gte = new Date(fromStr);
+        if (toStr) filter.createdAt.$lte = new Date(toStr);
+      }
+    }
+
+    if (req.query.q) {
+      const escaped = String(req.query.q).trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const regex = new RegExp(escaped, 'i');
+      const matchingFarmers = await ShopFarmer.find({
+        $or: [{ name: regex }, { phoneNumber: regex }, { farmerCode: regex }],
+      })
+        .select('_id')
+        .lean();
+      const matchingFarmerIds = matchingFarmers.map((f: any) => String(f._id));
+      filter.$or = [
+        { invoiceNumber: regex },
+        { 'walkInCustomer.name': regex },
+        { 'walkInCustomer.phoneNumber': regex },
+        ...(matchingFarmerIds.length ? [{ farmerId: { $in: matchingFarmerIds } }] : []),
+      ];
     }
 
     const paginate = req.query.paginate === 'true' || req.query.page !== undefined;
@@ -440,7 +471,58 @@ router.get('/', requirePermission('sales:view'), async (req: any, res) => {
       Invoice.countDocuments(filter),
     ]);
 
-    const safe = serializeInvoices(invoices, req.user?.role);
+    const farmerIds = [...new Set(invoices.map((i: any) => i.farmerId).filter((id: any) => id && id !== 'WALK_IN' && /^[0-9a-fA-F]{24}$/.test(String(id))))];
+    const cultureIds = [...new Set(invoices.map((i: any) => i.cultureId).filter(Boolean).map((id: any) => String(id)))];
+
+    const [farmersList, culturesList] = await Promise.all([
+      farmerIds.length
+        ? ShopFarmer.find({ _id: { $in: farmerIds } }).select('name farmerCode phoneNumber village customerCategory whatsappOptIn').lean()
+        : Promise.resolve([]),
+      cultureIds.length
+        ? ShopCulture.find({ _id: { $in: cultureIds } }).select('cultureId cropType pondLabel status startDate').lean()
+        : Promise.resolve([]),
+    ]);
+    const farmerMap = new Map<string, any>(
+      (farmersList as any[]).map((f: any): [string, any] => [String(f._id), f])
+    );
+    const cultureMap = new Map<string, any>(
+      (culturesList as any[]).map((c: any): [string, any] => [String(c._id), c])
+    );
+
+    const safe = serializeInvoices(invoices, req.user?.role).map((inv: any) => {
+      const f = inv.farmerId && inv.farmerId !== 'WALK_IN' ? farmerMap.get(String(inv.farmerId)) : null;
+      const c = inv.cultureId ? cultureMap.get(String(inv.cultureId)) : null;
+      return {
+        ...inv,
+        farmerSummary: inv.customerType === 'walk_in' || inv.farmerId === 'WALK_IN'
+          ? {
+              customerType: 'walk_in',
+              name: inv.walkInCustomer?.name || 'Walk-in Customer',
+              phoneNumber: inv.walkInCustomer?.phoneNumber || '',
+            }
+          : f
+            ? {
+                customerType: 'shop_farmer',
+                _id: String(f._id),
+                farmerCode: f.farmerCode,
+                name: f.name,
+                phoneNumber: f.phoneNumber,
+                village: f.village,
+                customerCategory: f.customerCategory || 'shop_farmer',
+              }
+            : null,
+        cultureSummary: c
+          ? {
+              _id: String(c._id),
+              cultureId: c.cultureId,
+              cropType: c.cropType,
+              pondLabel: c.pondLabel,
+              status: c.status,
+            }
+          : null,
+      };
+    });
+
     res.setHeader('X-Total-Count', String(total));
     if (paginate) {
       return res.json({ items: safe, total, page, limit, totalPages: Math.max(1, Math.ceil(total / limit)) });
@@ -513,6 +595,10 @@ router.post('/', requirePermission('sales:create'), async (req: any, res) => {
   try {
     const {
       customerType,
+      customerCategory,
+      billingMode,
+      strictCreditValidation,
+      whatsappOptIn,
       farmerId,
       walkInCustomer,
       customerAcknowledgement,
@@ -521,10 +607,15 @@ router.post('/', requirePermission('sales:create'), async (req: any, res) => {
       items,
       payment,
       idempotencyKey,
+      pdfUrl,
     } = req.body;
     const { invoice, payments, _idempotent } = await createSaleInvoice({
       tenantId: req.user.tenantId || 'shop',
       customerType,
+      customerCategory,
+      billingMode,
+      strictCreditValidation: Boolean(strictCreditValidation),
+      whatsappOptIn: whatsappOptIn !== undefined ? Boolean(whatsappOptIn) : undefined,
       farmerId,
       walkInCustomer,
       customerAcknowledgement,
@@ -541,7 +632,26 @@ router.post('/', requirePermission('sales:create'), async (req: any, res) => {
     if (_idempotent) {
       return res.status(200).json({ ...safeInv, payments, _idempotent: true });
     }
-    res.status(201).json({ ...safeInv, payments });
+
+    let whatsappDelivery: any = { status: 'skipped_not_opted_in', configured: WhatsAppService.isConfigured() };
+    const shouldAutoWhatsapp = Boolean(safeInv.whatsappOptIn);
+    if (shouldAutoWhatsapp) {
+      try {
+        whatsappDelivery = await WhatsAppService.sendInvoiceById(String(invoice._id), {
+          pdfUrl,
+          triggeredBy: `auto:${req.user.id}`,
+        });
+      } catch (waErr: any) {
+        whatsappDelivery = {
+          success: false,
+          configured: WhatsAppService.isConfigured(),
+          status: 'failed',
+          failureReason: waErr?.message || 'WhatsApp dispatch failed post-sale; invoice remains completed.',
+        };
+      }
+    }
+
+    res.status(201).json({ ...safeInv, payments, whatsappDelivery });
   } catch (err) {
     sendErpError(res, err, '[sales POST]');
   }
