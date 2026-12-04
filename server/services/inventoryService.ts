@@ -218,6 +218,22 @@ export async function deductStockFEFO(params: DeductStockFefoParams) {
 
     const plan = planFefoBatchAllocations(candidates, baseQty, now);
     if (plan.shortage > 0) {
+      const expiredCount = await Batch.countDocuments({
+        productId: product._id,
+        status: 'active',
+        availableQuantity: { $gt: 0 },
+        expiryDate: { $lte: now },
+      }).session(session);
+      if (expiredCount > 0) {
+        const nonExpiredAvail = Math.max(0, Math.round((plan.totalAllocated) * 1_000_000) / 1_000_000);
+        throw new ErpError(
+          409,
+          'EXPIRED_BATCH_STOCK',
+          nonExpiredAvail <= 0
+            ? `Available batch stock for "${product.name}" has expired and cannot be sold (FEFO).`
+            : `Insufficient non-expired batch stock for "${product.name}" (${nonExpiredAvail} ${product.baseStockUnit} valid; remaining stock is expired).`
+        );
+      }
       throw new ErpError(
         409,
         'INSUFFICIENT_BATCH_STOCK',

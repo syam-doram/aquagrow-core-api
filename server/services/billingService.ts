@@ -92,12 +92,20 @@ export function normalizeSalePaymentInput(paymentInput: any, totalAmountPaise: n
 
     if (allocations.length === 0) {
       const method = paymentInput.method || 'Cash';
+      const hasExplicitAmount =
+        paymentInput.amountPaise != null ||
+        paymentInput.amount != null ||
+        paymentInput.paidAmount != null;
       const paidPaise =
         method === 'Credit'
           ? 0
           : paymentInput.amountPaise != null
             ? Math.round(Number(paymentInput.amountPaise))
-            : toPaise(paymentInput.amount ?? 0);
+            : hasExplicitAmount
+              ? toPaise(paymentInput.amount ?? paymentInput.paidAmount ?? 0)
+              : ['Cash', 'UPI', 'Bank'].includes(method)
+                ? totalAmountPaise
+                : 0;
       if (paidPaise < 0) {
         throw new ErpError(400, 'INVALID_PAYMENT_AMOUNT', 'Payment amount cannot be negative.');
       }
@@ -154,8 +162,12 @@ function hashSalePayload(input: { farmerId?: string; customerType?: string; cult
 export interface CreateSaleInvoiceParams {
   tenantId?: string;
   customerType?: 'shop_farmer' | 'walk_in';
+  customerCategory?: 'walk_in' | 'cash_customer' | 'shop_farmer';
+  billingMode?: 'cash' | 'credit';
+  strictCreditValidation?: boolean;
+  whatsappOptIn?: boolean;
   farmerId?: string;
-  walkInCustomer?: { name?: string; phoneNumber?: string; village?: string };
+  walkInCustomer?: { name?: string; phoneNumber?: string; address?: string; village?: string; whatsappOptIn?: boolean };
   customerAcknowledgement?: { acknowledged?: boolean; reference?: string; acknowledgedBy?: string; notes?: string };
   cultureId?: string;
   pondId?: string;
@@ -176,6 +188,10 @@ export async function createSaleInvoice(params: CreateSaleInvoiceParams) {
   const {
     tenantId = 'shop',
     customerType,
+    customerCategory,
+    billingMode,
+    strictCreditValidation = false,
+    whatsappOptIn,
     farmerId,
     walkInCustomer,
     customerAcknowledgement,
@@ -189,6 +205,7 @@ export async function createSaleInvoice(params: CreateSaleInvoiceParams) {
   } = params;
 
   const isWalkIn = customerType === 'walk_in' || (!farmerId && Boolean(walkInCustomer));
+  const enforceStrictCredit = Boolean(strictCreditValidation || billingMode === 'credit');
   if ((!farmerId && !isWalkIn) || !Array.isArray(items) || items.length === 0) {
     throw new ErpError(400, 'INVALID_INVOICE_PAYLOAD', 'farmerId (or walk_in customerType) and non-empty items array are required.');
   }
@@ -230,8 +247,15 @@ export async function createSaleInvoice(params: CreateSaleInvoiceParams) {
       registeredFarmer = await requireShopFarmer(farmerId!, session);
     }
 
-    // 2. Validate optional ShopCulture cycle
+    // 2. Validate optional (or mandatory for strict credit mode) ShopCulture cycle; pondId always optional
     let linkedCulture: any = null;
+    if (enforceStrictCredit && !cultureId && !isWalkIn) {
+      throw new ErpError(
+        422,
+        'ACTIVE_CULTURE_REQUIRED',
+        'An active culture cycle is required for Credit Billing (pond selection is optional).'
+      );
+    }
     if (cultureId) {
       if (!mongoose.Types.ObjectId.isValid(cultureId)) {
         throw new ErpError(400, 'INVALID_CULTURE_ID', 'Invalid cultureId.');
@@ -267,6 +291,13 @@ export async function createSaleInvoice(params: CreateSaleInvoiceParams) {
       const preCheckProd: any = await Product.findById(clientItem.productId).session(session);
       if (!preCheckProd || !preCheckProd.isActive) {
         throw new ErpError(404, 'PRODUCT_NOT_FOUND', `Product not found or inactive: ${clientItem.productId}`);
+      }
+      if (!preCheckProd.allowLooseSale && !Number.isInteger(qty)) {
+        throw new ErpError(
+          422,
+          'FRACTIONAL_QUANTITY_NOT_ALLOWED',
+          `Product "${preCheckProd.name}" is sealed-pack only; fractional quantities require loose-sale approval.`
+        );
       }
       const preReadiness = evaluateProductBillingReadiness(preCheckProd);
       if (!preReadiness.billingEligible) {
@@ -377,12 +408,21 @@ export async function createSaleInvoice(params: CreateSaleInvoiceParams) {
       );
     }
 
+    if (billingMode === 'cash' && creditAmountPaise > 0) {
+      throw new ErpError(
+        422,
+        'CASH_BILLING_REQUIRES_FULL_PAYMENT',
+        'Cash billing requires 100% upfront payment via Cash, UPI, or Bank.'
+      );
+    }
+
     let creditEval: { approvedLimitPaise: number; currentCreditPaise: number } | null = null;
     if (!isWalkIn) {
       const resEval = await validateFarmerCreditEligibility({
         farmerId: farmerId!,
         tenantId,
         additionalCreditPaise: creditAmountPaise,
+        requireAgreement: enforceStrictCredit && creditAmountPaise > 0,
         session,
       });
       registeredFarmer = resEval.farmer;
@@ -414,16 +454,22 @@ export async function createSaleInvoice(params: CreateSaleInvoiceParams) {
           tenantId,
           invoiceNumber,
           customerType: isWalkIn ? 'walk_in' : 'shop_farmer',
+          customerCategory: isWalkIn
+            ? 'walk_in'
+            : (customerCategory || registeredFarmer?.customerCategory || 'shop_farmer'),
           farmerId: effectiveFarmerKey,
           ...(isWalkIn && walkInCustomer
             ? {
                 walkInCustomer: {
                   name: walkInCustomer.name?.trim() || 'Walk-in Customer',
                   phoneNumber: walkInCustomer.phoneNumber?.trim(),
+                  address: walkInCustomer.address?.trim(),
                   village: walkInCustomer.village?.trim(),
+                  whatsappOptIn: Boolean(walkInCustomer.whatsappOptIn ?? whatsappOptIn),
                 },
               }
             : {}),
+          whatsappOptIn: Boolean(whatsappOptIn ?? walkInCustomer?.whatsappOptIn ?? registeredFarmer?.whatsappOptIn),
           cultureId: linkedCulture?._id,
           pondId: pondId || linkedCulture?.pondId,
           items: resolvedItems,

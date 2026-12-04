@@ -23,9 +23,13 @@ import {
   addFarmerAgreementDocument,
   addFarmerChequeReference,
   buildFarmerLedgerAndCreditStatement,
+  evaluateAgreementStatus,
+  getFarmerApprovedLimitPaise,
+  getFarmerOutstandingPaise,
   normalizePhoneNumber,
   recordFarmerLedgerAdjustment,
   recordFarmerOpeningBalance,
+  requireShopFarmer,
   suspendOrReactivateFarmerCredit,
   updateFarmerCreditApproval,
 } from '../services/farmerCreditService.js';
@@ -95,6 +99,60 @@ router.get('/', requirePermission('farmers:view'), async (req: any, res) => {
   }
 });
 
+// ── GET /:id/credit-eligibility — staff/admin credit gate & active cultures ─
+router.get('/:id/credit-eligibility', requirePermission('farmers:view'), async (req: any, res) => {
+  try {
+    const farmer: any = await requireShopFarmer(req.params.id);
+    const activeCultures = await ShopCulture.find({ farmerId: farmer._id, status: 'active' })
+      .select('cultureId cropType pondId pondLabel startDate expectedHarvestDate status')
+      .sort({ startDate: -1 })
+      .lean();
+
+    const limitPaise = getFarmerApprovedLimitPaise(farmer);
+    const outstandingPaise = getFarmerOutstandingPaise(farmer);
+    const availableCreditPaise = farmer.creditStatus === 'approved' ? Math.max(0, limitPaise - outstandingPaise) : 0;
+    const agreementStatusSummary = evaluateAgreementStatus(farmer);
+
+    const reasons: string[] = [];
+    if (farmer.isActive === false) reasons.push('Shop farmer account is inactive.');
+    if (farmer.creditStatus !== 'approved') reasons.push(`Credit status is "${farmer.creditStatus || 'none'}" (Owner approval required).`);
+    if (limitPaise <= 0) reasons.push('Approved credit limit is ₹0.00.');
+    if (availableCreditPaise <= 0) reasons.push('No available credit remaining within approved limit.');
+    if (!agreementStatusSummary.hasVerifiedAgreement) {
+      reasons.push(
+        agreementStatusSummary.status === 'expired'
+          ? 'Signed credit agreement has expired.'
+          : 'Verified signed credit agreement is required.'
+      );
+    }
+    if (activeCultures.length === 0) {
+      reasons.push('At least one active culture cycle is required for credit billing (pond optional).');
+    }
+
+    res.json({
+      farmerId: String(farmer._id),
+      farmerCode: farmer.farmerCode,
+      name: farmer.name,
+      phoneNumber: farmer.phoneNumber,
+      isActive: farmer.isActive !== false,
+      whatsappOptIn: Boolean(farmer.whatsappOptIn),
+      creditStatus: farmer.creditStatus || 'none',
+      creditLimitPaise: limitPaise,
+      creditLimit: fromPaise(limitPaise),
+      currentOutstandingPaise: outstandingPaise,
+      currentOutstanding: fromPaise(outstandingPaise),
+      availableCreditPaise,
+      availableCredit: fromPaise(availableCreditPaise),
+      agreementStatusSummary,
+      activeCultures,
+      canBillCredit: reasons.length === 0,
+      reasons,
+    });
+  } catch (err) {
+    sendErpError(res, err, '[shopFarmers credit-eligibility GET]');
+  }
+});
+
 // ── GET /:id — single farmer ──────────────────────────────────────────────────
 router.get('/:id', requirePermission('farmers:view'), async (req: any, res) => {
   try {
@@ -113,7 +171,19 @@ router.get('/:id', requirePermission('farmers:view'), async (req: any, res) => {
 // ── POST / — register shop farmer (separate from mobile User) ─────────────────
 router.post('/', requirePermission('farmers:create'), async (req: any, res) => {
   try {
-    const { name, phoneNumber, alternatePhone, email, address, village, district, notes, creditDueDays } = req.body;
+    const {
+      name,
+      phoneNumber,
+      alternatePhone,
+      email,
+      address,
+      village,
+      district,
+      notes,
+      creditDueDays,
+      customerCategory,
+      whatsappOptIn,
+    } = req.body;
     if (!name?.trim()) return res.status(400).json({ error: 'Name is required' });
     if (!phoneNumber?.trim()) return res.status(400).json({ error: 'Phone number is required' });
 
@@ -126,7 +196,12 @@ router.post('/', requirePermission('farmers:create'), async (req: any, res) => {
         ...(normPhone ? [{ normalizedPhone: normPhone }] : []),
       ],
     });
-    if (exists) return res.status(409).json({ error: 'Farmer with this phone number already exists' });
+    if (exists) {
+      return res.status(409).json({
+        error: 'Farmer with this phone number already exists',
+        existingFarmer: serializeShopFarmer(exists, req.user?.role, true),
+      });
+    }
 
     const tenantId = req.user.tenantId || 'shop';
     const farmerCode = await nextSequenceNumber('FRM', { tenantId, dateScope: 'year', padDigits: 4 });
@@ -143,6 +218,8 @@ router.post('/', requirePermission('farmers:create'), async (req: any, res) => {
       village: village?.trim(),
       district: district?.trim(),
       notes: notes?.trim(),
+      customerCategory: customerCategory === 'cash_customer' ? 'cash_customer' : 'shop_farmer',
+      whatsappOptIn: Boolean(whatsappOptIn),
       creditDueDays: creditDueDays != null ? Math.max(0, Number(creditDueDays)) : 30,
       totalCredit: 0,
       totalCreditPaise: 0,

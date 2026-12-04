@@ -11,8 +11,9 @@
  *  - confidential farmer notes/documents unless permitted
  */
 import { FINANCIAL_AUTHORIZED_ROLES } from '../constants/roles.js';
-import { computeProfitMetricsPaise } from './money.js';
+import { computeProfitMetricsPaise, fromPaise } from './money.js';
 import { evaluateProductBillingReadiness } from './productReadiness.js';
+import { evaluateAgreementStatus } from '../services/farmerCreditService.js';
 
 export const FINANCIAL_ROLES = FINANCIAL_AUTHORIZED_ROLES;
 
@@ -64,6 +65,7 @@ export function serializeProduct(product: any, userRole?: string): any {
     }
   }
 
+  doc.allowLooseSale = Boolean(doc.allowLooseSale);
   doc.billingEligible = readiness.billingEligible;
   doc.sellableNow = readiness.sellableNow;
   doc.adminReviewFlags = financialAuthorized
@@ -272,6 +274,15 @@ export function serializeShopFarmer(farmer: any, userRole?: string, allowCreditV
     delete doc.chequeReferences;
   }
 
+  const agreementSummary = evaluateAgreementStatus(doc);
+  const currentCreditPaise =
+    doc.totalCreditPaise != null ? Number(doc.totalCreditPaise) : Math.round(Number(doc.totalCredit || 0) * 100);
+  const approvedLimitPaise =
+    doc.creditApproval?.status === 'approved' && doc.creditApproval?.approvedLimitPaise > 0
+      ? Number(doc.creditApproval.approvedLimitPaise)
+      : (doc.creditLimitPaise != null ? Number(doc.creditLimitPaise) : Math.round(Number(doc.creditLimit || 0) * 100));
+  const availableCreditPaise = doc.creditStatus === 'approved' ? Math.max(0, approvedLimitPaise - currentCreditPaise) : 0;
+
   if (!canSeeExtendedProfile) {
     delete doc.notes;
     delete doc.email;
@@ -291,7 +302,15 @@ export function serializeShopFarmer(farmer: any, userRole?: string, allowCreditV
       delete doc.creditLimitPaise;
       delete doc.creditStatus;
       delete doc.creditApproval;
+    } else {
+      doc.availableCreditPaise = availableCreditPaise;
+      doc.availableCredit = fromPaise(availableCreditPaise);
+      doc.agreementStatusSummary = agreementSummary;
     }
+  } else {
+    doc.availableCreditPaise = availableCreditPaise;
+    doc.availableCredit = fromPaise(availableCreditPaise);
+    doc.agreementStatusSummary = agreementSummary;
   }
 
   return doc;

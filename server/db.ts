@@ -574,6 +574,7 @@ const ProductSchema = new mongoose.Schema({
   rateTaxBasis: { type: String, enum: ['inclusive', 'exclusive'], default: 'inclusive' },
   gstRate: { type: Number, default: 0, min: 0, max: 100 }, // GST % e.g. 5, 12, 18
   gstInclusive: { type: Boolean, default: true },
+  allowLooseSale: { type: Boolean, default: false },
   taxClassificationStatus: { type: String, enum: ['unverified', 'taxable', 'exempt', 'nil_rated', 'zero_rated'], default: 'unverified' },
   taxVerified: { type: Boolean, default: false },
   defaultScheme: {
@@ -696,12 +697,16 @@ const InvoiceSchema = new mongoose.Schema({
   tenantId: { type: String, default: 'shop', index: true },
   invoiceNumber: { type: String, sparse: true, unique: true },
   customerType: { type: String, enum: ['shop_farmer', 'walk_in'], default: 'shop_farmer' },
+  customerCategory: { type: String, enum: ['walk_in', 'cash_customer', 'shop_farmer'], default: 'shop_farmer' },
   farmerId: { type: String, required: true, index: true }, // ShopFarmer._id or 'WALK_IN'
   walkInCustomer: {
     name: { type: String, trim: true },
     phoneNumber: { type: String, trim: true },
+    address: { type: String, trim: true },
     village: { type: String, trim: true },
+    whatsappOptIn: { type: Boolean, default: false },
   },
+  whatsappOptIn: { type: Boolean, default: false },
   cultureId: { type: mongoose.Schema.Types.ObjectId, ref: 'ShopCulture' },
   pondId: { type: String }, // Optional: not mandatory for Shop ERP
   items: [{

@@ -65,6 +65,8 @@ const ShopFarmerSchema = new mongoose.Schema(
     district:              { type: String },
     notes:                 { type: String },
     creditDueDays:         { type: Number, default: 30, min: 0 },
+    customerCategory:      { type: String, enum: ['shop_farmer', 'cash_customer'], default: 'shop_farmer' },
+    whatsappOptIn:         { type: Boolean, default: false },
     // Financial credit tracking (integer paise source of truth + rupee mirror)
     totalCreditPaise:      { type: Number, default: 0 },
     totalCredit:           { type: Number, default: 0 }, // outstanding balance in ₹

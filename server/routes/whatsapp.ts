@@ -6,7 +6,7 @@ import express from 'express';
 import { Invoice } from '../db.js';
 import { ShopFarmer } from '../models/shopFarmer.js';
 import { WhatsAppMessage, WhatsAppAlertSetting, WhatsAppTemplate } from '../models/whatsapp.js';
-import { WhatsAppService } from '../services/whatsappService.js';
+import { buildInvoiceShareText, WhatsAppService } from '../services/whatsappService.js';
 import { authenticate, requireAnyAdmin, requirePermission } from '../middleware/auth.js';
 
 const router = express.Router();
@@ -56,48 +56,40 @@ router.put('/settings/expiry-alerts', requireAnyAdmin, requirePermission('whatsa
   }
 });
 
+router.get('/invoices/:id/history', requirePermission('sales:view'), async (req: any, res) => {
+  try {
+    const history = await WhatsAppService.getInvoiceDeliveryHistory(req.params.id);
+    res.json(history);
+  } catch (e: any) {
+    res.status(500).json({ error: e.message || 'Server error' });
+  }
+});
+
 router.post('/invoices/:id', requirePermission('sales:create'), async (req: any, res) => {
   try {
-    const invoice = await Invoice.findById(req.params.id).populate('items.productId', 'name unit');
-    if (!invoice) return res.status(404).json({ error: 'Invoice not found' });
-
-    let farmerPhone = req.body.phoneNumber;
-    let farmerName = req.body.farmerName || 'Farmer';
-    let creditBalance = 0;
-
-    if (!farmerPhone) {
-      const farmer = await ShopFarmer.findById(invoice.farmerId);
-      if (farmer) {
-        farmerPhone = farmer.phoneNumber;
-        farmerName = farmer.name;
-        creditBalance = farmer.totalCredit || 0;
-      }
-    }
-
-    if (!farmerPhone) {
-      return res.status(400).json({ error: 'Farmer phone number is required to send WhatsApp' });
-    }
-
-    const itemsSummary = invoice.items.map((it: any) => ({
-      name: it.productId?.name || 'Item',
-      quantity: it.quantity,
-      unit: it.productId?.unit || 'units',
-      total: it.total,
-    }));
-
-    const result = await WhatsAppService.sendInvoiceNotification({
-      farmerId: invoice.farmerId,
-      phoneNumber: farmerPhone,
-      farmerName,
-      invoiceId: invoice._id.toString(),
-      totalAmount: invoice.totalAmount,
-      items: itemsSummary,
-      creditBalance,
+    const result = await WhatsAppService.sendInvoiceById(req.params.id, {
+      phoneNumber: req.body?.phoneNumber,
+      farmerName: req.body?.farmerName,
+      pdfUrl: req.body?.pdfUrl,
+      triggeredBy: req.user?.id || 'staff',
     });
-
     res.json(result);
   } catch (e: any) {
+    if (e?.message === 'Invoice not found') return res.status(404).json({ error: 'Invoice not found' });
     console.error('[whatsapp invoice send]', e);
+    res.status(500).json({ error: 'Server error: ' + e.message });
+  }
+});
+
+router.post('/invoices/:id/retry', requirePermission('sales:create'), async (req: any, res) => {
+  try {
+    const result = await WhatsAppService.retryInvoiceMessage(req.params.id, {
+      messageId: req.body?.messageId,
+      triggeredBy: req.user?.id || 'staff',
+    });
+    res.json(result);
+  } catch (e: any) {
+    console.error('[whatsapp invoice retry]', e);
     res.status(500).json({ error: 'Server error: ' + e.message });
   }
 });
@@ -244,9 +236,40 @@ router.post('/prepare/invoice/:id', requirePermission('sales:create'), async (re
     }
 
     const totalRupees = Number((invoice.totalAmountPaise != null ? invoice.totalAmountPaise / 100 : invoice.totalAmount) || 0);
-    const itemsLines = (invoice.items || [])
-      .map((it: any) => `- ${it.productName || it.productId?.name}: ${it.quantity} ${it.unit || 'unit'} = Rs.${Number((it.totalPaise ?? 0) / 100)}`)
-      .join('\n');
+    const items = (invoice.items || []).map((it: any) => ({
+      name: it.productName || it.productId?.name || 'Item',
+      quantity: it.quantity,
+      unit: it.unit || it.productId?.baseStockUnit || 'unit',
+      total: Number((it.totalPaise ?? 0) / 100) || Number(it.total || 0),
+    }));
+    const usageInstructions = (invoice.items || [])
+      .map((it: any) => {
+        const u = it.usageInstructions || it.productId?.usageInstructions;
+        if (!u) return null;
+        return {
+          productName: it.productName || it.productId?.name || 'Item',
+          dosage: u.dosage,
+          timing: u.timing,
+          applicationMethod: u.applicationMethod,
+          precautions: u.precautions,
+        };
+      })
+      .filter(Boolean);
+
+    const messageText = buildInvoiceShareText({
+      invoiceNumber: invoice.invoiceNumber,
+      invoiceId: String(invoice._id),
+      customerName: farmerName,
+      totalAmount: totalRupees,
+      paidAmount: Number((invoice.paidAmountPaise ?? 0) / 100),
+      creditAmount: Number((invoice.creditAmountPaise ?? 0) / 100),
+      creditBalance: invoice.farmerId !== 'WALK_IN' ? outstandingPaise / 100 : undefined,
+      items,
+      usageInstructions,
+      pdfUrl: req.body?.pdfUrl,
+    });
+    const cleanDigits = String(phoneNumber || '').replace(/\D/g, '');
+    const waDigits = cleanDigits.length === 10 ? `91${cleanDigits}` : cleanDigits;
 
     res.json({
       channel: 'whatsapp',
@@ -256,7 +279,9 @@ router.post('/prepare/invoice/:id', requirePermission('sales:create'), async (re
       invoiceNumber: invoice.invoiceNumber,
       recipient: { farmerId: invoice.farmerId, farmerName, phoneNumber },
       outstandingCreditPaise: outstandingPaise,
-      messageText: `*KAKATIYA AQUA NEEDS*\nInvoice: ${invoice.invoiceNumber}\nCustomer: ${farmerName}\nTotal: Rs.${totalRupees}\nPaid: Rs.${Number((invoice.paidAmountPaise ?? 0) / 100)}\nCredit Due: Rs.${Number((invoice.creditAmountPaise ?? 0) / 100)}\n\nItems:\n${itemsLines}`,
+      usageInstructionsIncluded: usageInstructions.length > 0,
+      messageText,
+      waMeUrl: waDigits ? `https://wa.me/${waDigits}?text=${encodeURIComponent(messageText)}` : `https://wa.me/?text=${encodeURIComponent(messageText)}`,
     });
   } catch (e: any) {
     res.status(500).json({ error: e.message || 'Server error' });

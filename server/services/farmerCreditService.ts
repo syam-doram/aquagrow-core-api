@@ -117,13 +117,74 @@ export function evaluateFarmerCreditPolicy(
   return { eligible: true, currentCreditPaise, projectedCreditPaise, approvedLimitPaise, creditStatus };
 }
 
+export interface AgreementStatusSummary {
+  hasVerifiedAgreement: boolean;
+  status: 'verified' | 'expired' | 'pending' | 'missing';
+  agreementNumber?: string;
+  validUntil: string | null;
+}
+
+/**
+ * Computes non-confidential credit agreement validity from ShopFarmer record without leaking documents/URLs.
+ */
+export function evaluateAgreementStatus(farmer: any, now = new Date()): AgreementStatusSummary {
+  const nowMs = now.getTime();
+  const docs = Array.isArray(farmer?.agreementDocs) ? farmer.agreementDocs : [];
+  const verifiedDocs = docs.filter((d: any) => d && d.status === 'verified');
+  const activeDoc = verifiedDocs.find((d: any) => !d.validUntil || new Date(d.validUntil).getTime() >= nowMs);
+  if (activeDoc) {
+    return {
+      hasVerifiedAgreement: true,
+      status: 'verified',
+      agreementNumber: activeDoc.documentNumber || farmer?.creditApproval?.agreementNumber,
+      validUntil: activeDoc.validUntil ? new Date(activeDoc.validUntil).toISOString() : null,
+    };
+  }
+
+  const approvalAgNum = farmer?.creditApproval?.agreementNumber ? String(farmer.creditApproval.agreementNumber).trim() : '';
+  const approvalValidUntil = farmer?.creditApproval?.agreementValidUntil
+    ? new Date(farmer.creditApproval.agreementValidUntil)
+    : null;
+  if (approvalAgNum) {
+    if (!approvalValidUntil || approvalValidUntil.getTime() >= nowMs) {
+      return {
+        hasVerifiedAgreement: true,
+        status: 'verified',
+        agreementNumber: approvalAgNum,
+        validUntil: approvalValidUntil ? approvalValidUntil.toISOString() : null,
+      };
+    }
+    return {
+      hasVerifiedAgreement: false,
+      status: 'expired',
+      agreementNumber: approvalAgNum,
+      validUntil: approvalValidUntil.toISOString(),
+    };
+  }
+
+  if (verifiedDocs.length > 0 || docs.some((d: any) => d?.status === 'expired')) {
+    return {
+      hasVerifiedAgreement: false,
+      status: 'expired',
+      validUntil: verifiedDocs[0]?.validUntil ? new Date(verifiedDocs[0].validUntil).toISOString() : null,
+    };
+  }
+
+  if (docs.some((d: any) => d?.status === 'pending')) {
+    return { hasVerifiedAgreement: false, status: 'pending', validUntil: null };
+  }
+
+  return { hasVerifiedAgreement: false, status: 'missing', validUntil: null };
+}
+
 export async function validateFarmerCreditEligibility(params: {
   farmerId: string;
   tenantId?: string;
   additionalCreditPaise: number;
+  requireAgreement?: boolean;
   session?: mongoose.ClientSession;
 }) {
-  const { farmerId, tenantId = 'shop', additionalCreditPaise, session } = params;
+  const { farmerId, tenantId = 'shop', additionalCreditPaise, requireAgreement = false, session } = params;
   const farmer = await requireShopFarmer(farmerId, session);
 
   // Strict farmer credit approval is the default ERP policy unless explicitly disabled in CompanyMaster
@@ -138,7 +199,23 @@ export async function validateFarmerCreditEligibility(params: {
   }
 
   const evaluation = evaluateFarmerCreditPolicy(farmer, additionalCreditPaise, { enforceCreditApproval });
-  return { farmer, evaluation };
+  const agreementSummary = evaluateAgreementStatus(farmer);
+  if (additionalCreditPaise > 0 && requireAgreement && !agreementSummary.hasVerifiedAgreement) {
+    if (agreementSummary.status === 'expired') {
+      throw new ErpError(
+        422,
+        'AGREEMENT_EXPIRED',
+        `Credit agreement for "${farmer.name}" has expired. Renewal required before credit billing.`
+      );
+    }
+    throw new ErpError(
+      422,
+      'AGREEMENT_REQUIRED',
+      `Verified credit agreement is required for "${farmer.name}" before credit billing.`
+    );
+  }
+
+  return { farmer, evaluation, agreementSummary };
 }
 
 export async function updateFarmerCreditApproval(params: {
