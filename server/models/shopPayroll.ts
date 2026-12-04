@@ -123,7 +123,7 @@ ShopPayrollRecordSchema.index({ payrollNumber: 1 }, { unique: true });
 ShopPayrollRecordSchema.index({ idempotencyKey: 1 }, { unique: true, sparse: true });
 ShopPayrollRecordSchema.index(
   { staffId: 1, monthKey: 1 },
-  { unique: true, partialFilterExpression: { status: { $ne: 'cancelled' } } }
+  { unique: true, partialFilterExpression: { status: { $in: ['draft', 'approved', 'partially_paid', 'paid'] } } }
 );
 ShopPayrollRecordSchema.index({ monthKey: -1, status: 1 });
 

@@ -18,7 +18,7 @@ const PurchaseExpenseSchema = new mongoose.Schema(
   {
     tenantId:           { type: String, default: 'shop', index: true },
     purchaseOrderId:    { type: mongoose.Schema.Types.ObjectId, ref: 'PurchaseOrder', required: true, index: true },
-    shipmentId:         { type: mongoose.Schema.Types.ObjectId, ref: 'PurchaseShipment', index: true },
+    shipmentId:         { type: mongoose.Schema.Types.ObjectId, ref: 'PurchaseShipment', sparse: true, index: true },
     category: {
       type: String,
       enum: ['freight', 'transport', 'truck_rent', 'own_vehicle_fuel', 'vehicle_rental', 'loading', 'unloading', 'labour', 'other'],
@@ -42,7 +42,7 @@ const PurchaseExpenseSchema = new mongoose.Schema(
     idempotencyKey:     { type: String, sparse: true, unique: true },
     createdBy:          { type: String, required: true },
   },
-  { timestamps: true, collection: 'purchaseexpenses' }
+  { timestamps: true, collection: 'purchaseexpenses', autoIndex: false }
 );
 
 PurchaseExpenseSchema.index({ purchaseOrderId: 1, expenseDate: -1 });

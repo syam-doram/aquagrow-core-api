@@ -50,7 +50,7 @@ export const PHASE3B_ADDITIVE_INDEX_SPECS = [
   {
     collection: 'shoppayrollrecords',
     key: { staffId: 1, monthKey: 1 },
-    options: { name: 'staffId_1_monthKey_1_active', unique: true, partialFilterExpression: { status: { $ne: 'cancelled' } }, background: true },
+    options: { name: 'staffId_1_monthKey_1_active', unique: true, partialFilterExpression: { status: { $in: ['draft', 'approved', 'partially_paid', 'paid'] } }, background: true },
   },
   { collection: 'shoppayrollrecords', key: { monthKey: -1, status: 1 }, options: { name: 'monthKey_-1_status_1', background: true } },
   { collection: 'shoppayrollpayments', key: { paymentNumber: 1 }, options: { name: 'paymentNumber_1', unique: true, background: true } },
