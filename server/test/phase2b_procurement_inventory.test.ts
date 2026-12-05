@@ -48,6 +48,7 @@ import { CompanyDeal } from '../models/companyDeal.js';
 import { Supplier } from '../models/supplier.js';
 import { PurchaseOrder } from '../models/purchaseOrder.js';
 import { GoodsReceipt } from '../models/goodsReceipt.js';
+import { SupplierPurchaseInvoice } from '../models/supplierPurchaseInvoice.js';
 import { PurchaseExpense } from '../models/purchaseExpense.js';
 import { PurchaseShipment } from '../models/purchaseShipment.js';
 import { SupplierPayment } from '../models/supplierPayment.js';
@@ -326,6 +327,8 @@ function createPhase2bHarness(t: any) {
     store.batches.set(String(b._id), b);
     return wrapQuery(attachSave(store.batches, b));
   });
+
+  t.mock.method(SupplierPurchaseInvoice, 'countDocuments', () => wrapQuery(0));
 
   t.mock.method(PurchaseOrder, 'findOne', (filter: any) => {
     const hit = Array.from(store.purchaseOrders.values()).find((p) => matchesFilter(p, filter));

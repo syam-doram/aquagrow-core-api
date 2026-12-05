@@ -13,6 +13,7 @@
 import { FINANCIAL_AUTHORIZED_ROLES } from '../constants/roles.js';
 import { computeProfitMetricsPaise, fromPaise } from './money.js';
 import { evaluateProductBillingReadiness } from './productReadiness.js';
+import { computeBaseUnitsPerPackage, normalizePackageType } from './packageConversion.js';
 import { evaluateAgreementStatus } from '../services/farmerCreditService.js';
 
 export const FINANCIAL_ROLES = FINANCIAL_AUTHORIZED_ROLES;
@@ -65,6 +66,8 @@ export function serializeProduct(product: any, userRole?: string): any {
     }
   }
 
+  doc.packageType = doc.packageType || normalizePackageType(undefined, doc.unit || doc.baseStockUnit);
+  doc.baseUnitsPerPackage = computeBaseUnitsPerPackage(doc);
   doc.allowLooseSale = Boolean(doc.allowLooseSale);
   doc.billingEligible = readiness.billingEligible;
   doc.sellableNow = readiness.sellableNow;
@@ -173,8 +176,15 @@ export function serializePurchaseOrder(po: any, userRole?: string): any {
     if (Array.isArray(doc.items)) {
       doc.items = doc.items.map((item: any) => {
         const i = { ...item };
+        const orderedPkgs = Number(i.orderedPackages ?? i.orderedQty ?? 0);
+        const receivedPkgs = Number(i.receivedPackages ?? i.receivedQty ?? 0);
+        i.orderedPackages = orderedPkgs;
+        i.receivedPackages = receivedPkgs;
+        i.pendingPackages = Math.max(0, Math.round((orderedPkgs - receivedPkgs) * 1_000_000) / 1_000_000);
         delete i.rate;
         delete i.ratePaise;
+        delete i.ratePerPackage;
+        delete i.ratePerPackagePaise;
         delete i.taxBasis;
         delete i.discountPercent;
         delete i.discountAmountPaise;
@@ -186,6 +196,16 @@ export function serializePurchaseOrder(po: any, userRole?: string): any {
         return i;
       });
     }
+  } else if (Array.isArray(doc.items)) {
+    doc.items = doc.items.map((item: any) => {
+      const i = { ...item };
+      const orderedPkgs = Number(i.orderedPackages ?? i.orderedQty ?? 0);
+      const receivedPkgs = Number(i.receivedPackages ?? i.receivedQty ?? 0);
+      i.orderedPackages = orderedPkgs;
+      i.receivedPackages = receivedPkgs;
+      i.pendingPackages = Math.max(0, Math.round((orderedPkgs - receivedPkgs) * 1_000_000) / 1_000_000);
+      return i;
+    });
   }
 
   return doc;
@@ -408,4 +428,61 @@ export function serializePurchaseExpense(exp: any, userRole?: string): any {
 export function serializePurchaseShipment(shipment: any): any {
   if (!shipment) return null;
   return toPlainObject(shipment);
+}
+
+/** Serialize SupplierPurchaseInvoice with full financial variance for authorized roles and stripped rates/variances for staff. */
+export function serializeSupplierPurchaseInvoice(invoice: any, userRole?: string): any {
+  if (!invoice) return null;
+  const doc = toPlainObject(invoice);
+  const financial = isFinancialAuthorized(userRole);
+
+  if (!financial) {
+    delete doc.actualSubtotalPaise;
+    delete doc.actualDiscountTotalPaise;
+    delete doc.actualGstTotalPaise;
+    delete doc.actualInvoiceTotalPaise;
+    delete doc.expectedComparableTotalPaise;
+    delete doc.totalVariancePaise;
+  }
+
+  if (Array.isArray(doc.items)) {
+    doc.items = doc.items.map((item: any) => {
+      const i = { ...item };
+      const flags = new Set<string>(Array.isArray(i.discrepancyFlags) ? i.discrepancyFlags : []);
+      i.hasRateMismatch = flags.has('RATE_MISMATCH');
+      i.hasGstMismatch = flags.has('GST_MISMATCH');
+      i.hasDiscountMismatch = flags.has('DISCOUNT_MISMATCH');
+      i.hasMrpMismatch = flags.has('MRP_MISMATCH');
+      i.hasHsnMismatch = flags.has('HSN_MISMATCH');
+      i.hasExcessQty = flags.has('EXCESS_RECEIPT');
+
+      if (!financial) {
+        delete i.wholesaleRatePerPackage;
+        delete i.wholesaleRatePerPackagePaise;
+        delete i.agreedRatePerPackagePaise;
+        delete i.rateVariancePerPackagePaise;
+        delete i.expectedGstAmountPaise;
+        delete i.gstVariancePaise;
+        delete i.expectedDiscountAmountPaise;
+        delete i.discountVariancePaise;
+        delete i.expectedLineTotalPaise;
+        delete i.lineTotalVariancePaise;
+        delete i.taxableAmountPaise;
+        delete i.gstAmountPaise;
+        delete i.lineTotalAmount;
+        delete i.lineTotalAmountPaise;
+        delete i.discountAmount;
+        delete i.discountAmountPaise;
+        delete i.discountPercent;
+        delete i.approvedRatePerPackagePaise;
+      }
+      return i;
+    });
+  }
+
+  return doc;
+}
+
+export function serializeSupplierPurchaseInvoices(invoices: any[], userRole?: string): any[] {
+  return invoices.map((inv) => serializeSupplierPurchaseInvoice(inv, userRole));
 }

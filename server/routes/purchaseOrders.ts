@@ -364,6 +364,7 @@ router.post('/', requireAnyAdmin, requirePermission('purchases:create'), async (
       orderDiscountPaise,
       items,
       expectedDeliveryDate,
+      orderDate,
       notes,
       idempotencyKey,
     } = req.body;
@@ -382,6 +383,7 @@ router.post('/', requireAnyAdmin, requirePermission('purchases:create'), async (
       orderDiscountPaise,
       items,
       expectedDeliveryDate,
+      orderDate,
       notes,
       idempotencyKey: idempotencyKey || req.headers['idempotency-key'],
       createdBy: req.user.id,
@@ -455,6 +457,7 @@ router.post('/:id/close', requireAnyAdmin, requirePermission('purchases:create')
       purchaseOrderId: req.params.id,
       targetStatus: 'CLOSED',
       reason: req.body?.reason,
+      allowCloseShort: Boolean(req.body?.allowCloseShort),
       updatedBy: req.user.id,
     });
     res.json(serializePurchaseOrder(po, req.user?.role));

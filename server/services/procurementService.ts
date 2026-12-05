@@ -4,6 +4,7 @@ import { PurchaseOrder } from '../models/purchaseOrder.js';
 import { GoodsReceipt } from '../models/goodsReceipt.js';
 import { PurchaseExpense } from '../models/purchaseExpense.js';
 import { PurchaseShipment, type LogisticsStage } from '../models/purchaseShipment.js';
+import { SupplierPurchaseInvoice } from '../models/supplierPurchaseInvoice.js';
 import { Supplier } from '../models/supplier.js';
 import { SupplierPayment } from '../models/supplierPayment.js';
 import { Batch, Product, Receipt } from '../db.js';
@@ -15,6 +16,7 @@ import {
   toPaise,
   toPaiseOptional,
 } from '../utils/money.js';
+import { computeBaseUnitsPerPackage, normalizePackageType } from '../utils/packageConversion.js';
 import { normaliseQuantity } from '../utils/unitConversion.js';
 import { withTransaction } from '../utils/transaction.js';
 import { logAudit } from '../utils/auditLog.js';
@@ -99,15 +101,24 @@ export async function createPurchaseOrder(params: {
   orderDiscountAmount?: number;
   orderDiscountPaise?: number;
   items: Array<{
+    companyId?: string;
+    brandId?: string;
     productId: string;
     productName?: string;
     brandName?: string;
+    category?: string;
+    packageType?: string;
+    packSize?: number;
+    measurementUnit?: string;
     unit?: string;
-    orderedQty: number;
+    orderedPackages?: number;
+    orderedQty?: number;
     freeQty?: number;
     schemeDescription?: string;
     rate?: number;
     ratePaise?: number;
+    ratePerPackage?: number;
+    ratePerPackagePaise?: number;
     taxBasis?: 'inclusive' | 'exclusive';
     discountPercent?: number;
     discountAmount?: number;
@@ -120,6 +131,7 @@ export async function createPurchaseOrder(params: {
     mrpPaise?: number;
   }>;
   expectedDeliveryDate?: string | Date;
+  orderDate?: string | Date;
   notes?: string;
   idempotencyKey?: string;
   createdBy: string;
@@ -139,6 +151,7 @@ export async function createPurchaseOrder(params: {
     orderDiscountPaise: rawOrderDiscPaise,
     items,
     expectedDeliveryDate,
+    orderDate,
     notes,
     idempotencyKey,
     createdBy,
@@ -178,21 +191,41 @@ export async function createPurchaseOrder(params: {
     let linesTotalPaise = 0;
 
     for (const item of items) {
-      const orderedQty = Number(item.orderedQty);
+      const rawPackages = item.orderedPackages != null ? Number(item.orderedPackages) : null;
+      const orderedQty = rawPackages != null && Number.isFinite(rawPackages) && rawPackages > 0
+        ? rawPackages
+        : Number(item.orderedQty);
       const freeQty = Math.max(0, Number(item.freeQty ?? 0));
       if (!item.productId || !Number.isFinite(orderedQty) || orderedQty <= 0) {
-        throw new ErpError(400, 'INVALID_PO_ITEM', 'Each PO item requires a productId and positive orderedQty');
+        throw new ErpError(400, 'INVALID_PO_ITEM', 'Each PO item requires a productId and positive ordered quantity');
       }
 
       const product: any = await Product.findById(item.productId)
-        .select('name company baseStockUnit gstRate gstInclusive rateTaxBasis mrp mrpPaise')
+        .select('name code category company companyId brand brandId packageType packSize unit baseStockUnit unitConversions gstRate gstInclusive rateTaxBasis mrp mrpPaise')
         .session(session);
       if (!product) {
         throw new ErpError(404, 'PRODUCT_NOT_FOUND', `Product not found: ${item.productId}`);
       }
 
+      const resolvedPackageType = normalizePackageType(item.packageType || product.packageType, product.unit || product.baseStockUnit);
+      const resolvedPackSize = Number(item.packSize ?? product.packSize ?? 1);
+      const resolvedMeasurementUnit = item.measurementUnit || product.unit || product.baseStockUnit;
+      const baseUnitsPerPackage = computeBaseUnitsPerPackage({
+        packageType: resolvedPackageType,
+        packSize: resolvedPackSize,
+        unit: resolvedMeasurementUnit,
+        baseStockUnit: product.baseStockUnit,
+        unitConversions: product.unitConversions,
+      });
+
       const ratePaise =
-        item.ratePaise != null ? Math.round(Number(item.ratePaise)) : toPaiseOptional(item.rate) ?? 0;
+        item.ratePerPackagePaise != null
+          ? Math.round(Number(item.ratePerPackagePaise))
+          : item.ratePerPackage != null
+            ? toPaiseOptional(item.ratePerPackage) ?? 0
+            : item.ratePaise != null
+              ? Math.round(Number(item.ratePaise))
+              : toPaiseOptional(item.rate) ?? 0;
       const itemFlatDiscPaise =
         item.discountAmountPaise != null
           ? Math.round(Number(item.discountAmountPaise))
@@ -220,16 +253,36 @@ export async function createPurchaseOrder(params: {
           ? Math.round(Number(item.mrpPaise))
           : toPaiseOptional(item.mrp) ?? product.mrpPaise ?? toPaiseOptional(product.mrp);
 
+      const orderedPackages = rawPackages != null && rawPackages > 0 ? rawPackages : orderedQty;
+
       enrichedItems.push({
+        companyId:
+          item.companyId && mongoose.Types.ObjectId.isValid(item.companyId)
+            ? item.companyId
+            : product.companyId,
+        brandId:
+          item.brandId && mongoose.Types.ObjectId.isValid(item.brandId)
+            ? item.brandId
+            : product.brandId,
         productId: product._id,
+        productCode: product.code,
         productName: product.name || item.productName || '',
-        brandName: product.company || item.brandName || '',
-        unit: item.unit || product.baseStockUnit,
+        brandName: item.brandName || product.brand || product.company || '',
+        category: item.category || product.category,
+        packageType: resolvedPackageType,
+        packSize: resolvedPackSize,
+        measurementUnit: resolvedMeasurementUnit,
+        baseUnitsPerPackage,
+        unit: item.unit || (rawPackages != null ? resolvedPackageType.toLowerCase() : product.baseStockUnit),
+        orderedPackages,
+        receivedPackages: 0,
         orderedQty,
         freeQty,
         schemeDescription: item.schemeDescription,
         rate: fromPaise(ratePaise),
         ratePaise,
+        ratePerPackage: fromPaise(ratePaise),
+        ratePerPackagePaise: ratePaise,
         taxBasis,
         discountPercent: Number(item.discountPercent) || 0,
         discountAmountPaise: lineCost.discountPaise,
@@ -277,6 +330,7 @@ export async function createPurchaseOrder(params: {
           totalExpectedAmountPaise,
           totalLandedCostPaise: totalExpectedAmountPaise,
           balancePaise: purchaseType === 'consignment' ? 0 : totalExpectedAmountPaise,
+          orderDate: orderDate ? new Date(orderDate) : new Date(),
           expectedDeliveryDate: expectedDeliveryDate ? new Date(expectedDeliveryDate) : undefined,
           notes,
           ...(cleanKey ? { idempotencyKey: cleanKey } : {}),
@@ -307,6 +361,7 @@ export async function transitionPurchaseOrderStatus(params: {
   purchaseOrderId: string;
   targetStatus: string;
   reason?: string;
+  allowCloseShort?: boolean;
   supplierInvoiceNumber?: string;
   supplierInvoiceDate?: string | Date;
   updatedBy: string;
@@ -327,6 +382,37 @@ export async function transitionPurchaseOrderStatus(params: {
         'INVALID_PO_TRANSITION',
         `Cannot transition PO ${po.poNumber} from ${current} to ${target}`
       );
+    }
+
+    if (target === 'CLOSED' || target === 'RECEIVED') {
+      const openInvoices = await SupplierPurchaseInvoice.countDocuments({
+        purchaseOrderId: po._id,
+        reviewStatus: { $in: ['PENDING_REVIEW', 'DISCREPANCY_REVIEW', 'RESOLVED_READY_TO_POST'] },
+      }).session(session);
+      if (openInvoices > 0) {
+        throw new ErpError(
+          409,
+          'PO_RECONCILIATION_INCOMPLETE',
+          `Cannot mark PO ${po.poNumber} completed/closed while ${openInvoices} supplier invoice(s) remain unposted or have unresolved discrepancies.`
+        );
+      }
+
+      if (target === 'CLOSED' && !params.allowCloseShort) {
+        const hasPendingQty = (po.items || []).some(
+          (it: any) =>
+            Number(it.receivedPackages ?? it.receivedQty ?? 0) + 0.0001 <
+            Number(it.orderedPackages ?? it.orderedQty ?? 0)
+        );
+        if (hasPendingQty) {
+          throw new ErpError(
+            409,
+            'PO_PENDING_QTY_REMAINING',
+            `Cannot close PO ${po.poNumber}: ordered quantities are still pending. Resolve remaining quantities or authorize a documented close-short reason.`
+          );
+        }
+      }
+      po.reconciliationStatus = 'Completed';
+      po.hasUnresolvedDiscrepancies = false;
     }
 
     const before = po.toObject();
@@ -496,21 +582,34 @@ export async function receivePurchaseOrderGoods(params: {
       }
 
       const unitToUse = incoming.unit || poItem.unit || product.baseStockUnit;
+      const pkgLower = String(poItem.packageType || '').trim().toLowerCase();
+      const usePackageFactor =
+        Number(poItem.baseUnitsPerPackage) > 0 &&
+        (!unitToUse || String(unitToUse).trim().toLowerCase() === pkgLower);
+
       const acceptedBaseQty =
         acceptedQty > 0
-          ? normaliseQuantity(acceptedQty, unitToUse, product.packSize ?? undefined, product.baseStockUnit, product.unitConversions)
+          ? usePackageFactor
+            ? Math.round(acceptedQty * Number(poItem.baseUnitsPerPackage) * 1_000_000) / 1_000_000
+            : normaliseQuantity(acceptedQty, unitToUse, product.packSize ?? undefined, product.baseStockUnit, product.unitConversions)
           : 0;
       const freeBaseQty =
         freeAcceptedQty > 0
-          ? normaliseQuantity(freeAcceptedQty, unitToUse, product.packSize ?? undefined, product.baseStockUnit, product.unitConversions)
+          ? usePackageFactor
+            ? Math.round(freeAcceptedQty * Number(poItem.baseUnitsPerPackage) * 1_000_000) / 1_000_000
+            : normaliseQuantity(freeAcceptedQty, unitToUse, product.packSize ?? undefined, product.baseStockUnit, product.unitConversions)
           : 0;
       const damagedBaseQty =
         damagedQty > 0
-          ? normaliseQuantity(damagedQty, unitToUse, product.packSize ?? undefined, product.baseStockUnit, product.unitConversions)
+          ? usePackageFactor
+            ? Math.round(damagedQty * Number(poItem.baseUnitsPerPackage) * 1_000_000) / 1_000_000
+            : normaliseQuantity(damagedQty, unitToUse, product.packSize ?? undefined, product.baseStockUnit, product.unitConversions)
           : 0;
       const rejectedBaseQty =
         rejectedQty > 0
-          ? normaliseQuantity(rejectedQty, unitToUse, product.packSize ?? undefined, product.baseStockUnit, product.unitConversions)
+          ? usePackageFactor
+            ? Math.round(rejectedQty * Number(poItem.baseUnitsPerPackage) * 1_000_000) / 1_000_000
+            : normaliseQuantity(rejectedQty, unitToUse, product.packSize ?? undefined, product.baseStockUnit, product.unitConversions)
           : 0;
 
       const batchNum =
@@ -578,6 +677,7 @@ export async function receivePurchaseOrderGoods(params: {
       grCostPaise += itemLinePricing.totalPayablePaise;
 
       poItem.receivedQty = (poItem.receivedQty || 0) + acceptedQty;
+      poItem.receivedPackages = (poItem.receivedPackages || 0) + acceptedQty;
       if (freeAcceptedQty) poItem.receivedFreeQty = (poItem.receivedFreeQty || 0) + freeAcceptedQty;
       if (damagedQty) poItem.damagedQty = (poItem.damagedQty || 0) + damagedQty;
       if (rejectedQty) poItem.rejectedQty = (poItem.rejectedQty || 0) + rejectedQty;

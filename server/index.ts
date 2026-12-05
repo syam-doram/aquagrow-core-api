@@ -28,6 +28,7 @@ import farmersRoutes from './routes/farmers.js';
 import harvestsRoutes from './routes/harvests.js';
 import suppliersRoutes from './routes/suppliers.js';
 import purchaseOrdersRoutes from './routes/purchaseOrders.js';
+import stockInwardRoutes from './routes/stockInward.js';
 import shopFarmersRoutes from './routes/shopFarmers.js';
 import shopCulturesRoutes from './routes/shopCultures.js';
 import salesRoutes from './routes/sales.js';
@@ -126,6 +127,7 @@ app.use(['/api/harvests', '/api/shop/harvests', '/api/v1/shop/harvests'], harves
 // â”€â”€ NEW AquaGrow Shop ERP Routes â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 app.use(['/api/suppliers', '/api/shop/suppliers', '/api/v1/shop/suppliers'], suppliersRoutes);
 app.use(['/api/purchase-orders', '/api/shop/purchases', '/api/v1/shop/purchases'], purchaseOrdersRoutes);
+app.use(['/api/shop/stock-inward', '/api/stock-inward', '/api/v1/shop/stock-inward'], stockInwardRoutes);
 app.use(['/api/shop/farmers', '/api/v1/shop/custom-farmers'], shopFarmersRoutes);
 app.use(['/api/shop/cultures', '/api/cultures', '/api/v1/shop/cultures'], shopCulturesRoutes);
 app.use(['/api/shop/sales', '/api/sales', '/api/v1/shop/sales'], salesRoutes);

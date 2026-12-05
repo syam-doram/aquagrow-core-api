@@ -6,6 +6,8 @@ import express from 'express';
 import { AdminUser, Batch, Invoice, Payment, Product } from '../db.js';
 import { AdminUser as StaffUser } from '../models/adminUser.js';
 import { PurchaseOrder } from '../models/purchaseOrder.js';
+import { GoodsReceipt } from '../models/goodsReceipt.js';
+import { SupplierPurchaseInvoice } from '../models/supplierPurchaseInvoice.js';
 import { PurchaseExpense } from '../models/purchaseExpense.js';
 import { ShopFarmer } from '../models/shopFarmer.js';
 import { ShopCulture } from '../models/culture.js';
@@ -934,6 +936,357 @@ router.get(
       });
     } catch (err) {
       sendErpError(res, err, '[reports/operating-profit]');
+    }
+  }
+);
+
+// ── GET /wholesale-analysis — Authorized Financial Wholesale Purchase & Margin Analysis ─
+router.get(
+  '/wholesale-analysis',
+  requireAnyAdmin,
+  requireFinancialAccess,
+  requirePermission('purchases:rates:view', 'finance:profit:view'),
+  async (req: any, res) => {
+    try {
+      const { parseIstDateRange } = await import('../services/sequenceService.js');
+      const { computeBaseUnitsPerPackage } = await import('../utils/packageConversion.js');
+
+      const range = parseIstDateRange(
+        req.query.from as string | undefined,
+        req.query.to as string | undefined,
+        90
+      );
+
+      const poFilter: any = {
+        status: { $nin: ['CANCELLED', 'cancelled'] },
+        orderDate: { $gte: range.start, $lte: range.end },
+      };
+      if (req.query.supplierId) poFilter.supplierId = req.query.supplierId;
+      if (req.query.companyId) poFilter.companyId = req.query.companyId;
+      if (req.query.reconciliationStatus) poFilter.reconciliationStatus = req.query.reconciliationStatus;
+
+      const pos: any[] = await PurchaseOrder.find(poFilter)
+        .populate('supplierId', 'name code')
+        .populate('companyId', 'name code')
+        .sort({ orderDate: -1 })
+        .lean();
+
+      const poIds = pos.map((p) => p._id);
+      const [invoices, receipts, expenses] = poIds.length
+        ? await Promise.all([
+            SupplierPurchaseInvoice.find({
+              purchaseOrderId: { $in: poIds },
+              reviewStatus: { $ne: 'REJECTED' },
+            })
+              .sort({ createdAt: -1 })
+              .lean(),
+            GoodsReceipt.find({ purchaseOrderId: { $in: poIds } }).lean(),
+            PurchaseExpense.find({ purchaseOrderId: { $in: poIds } }).lean(),
+          ])
+        : [[], [], []];
+
+      const extractId = (val: any) => String(val?._id ?? val ?? '');
+      const receiptIds = (receipts as any[]).map((r) => r._id);
+      const allProductIds = [
+        ...new Set([
+          ...pos.flatMap((po) => (po.items || []).map((it: any) => extractId(it.productId))),
+          ...(invoices as any[]).flatMap((inv) => (inv.items || []).map((it: any) => extractId(it.productId))),
+        ].filter(Boolean)),
+      ];
+
+      const [products, batches] = await Promise.all([
+        allProductIds.length > 0
+          ? Product.find({ _id: { $in: allProductIds } })
+              .select('name code company category packageType packSize unit baseStockUnit mrp mrpPaise approvedSellingRate approvedSellingRatePaise purchaseRate purchaseRatePaise landedCostPerUnit landedCostPerUnitPaise unitConversions')
+              .lean()
+          : [],
+        receiptIds.length > 0
+          ? Batch.find({ goodsReceiptId: { $in: receiptIds } })
+              .select('productId batchNumber expiryDate purchaseRatePaise landedCostPaise mrpPaise quantity purchasedQuantity availableQuantity soldQuantity goodsReceiptId')
+              .sort({ expiryDate: 1 })
+              .lean()
+          : [],
+      ]);
+
+      const productMap = new Map<string, any>();
+      for (const p of products as any[]) productMap.set(String(p._id), p);
+
+      const expensesByPo = new Map<string, number>();
+      for (const exp of expenses as any[]) {
+        const key = String(exp.purchaseOrderId);
+        expensesByPo.set(key, (expensesByPo.get(key) || 0) + Number(exp.amountPaise ?? toPaise(exp.amount || 0)));
+      }
+
+      const grIdsByPo = new Map<string, Set<string>>();
+      for (const gr of receipts as any[]) {
+        const key = String(gr.purchaseOrderId);
+        if (!grIdsByPo.has(key)) grIdsByPo.set(key, new Set());
+        grIdsByPo.get(key)!.add(String(gr._id));
+      }
+
+      const catFilter = req.query.category ? String(req.query.category).trim().toLowerCase() : '';
+      const qFilter = req.query.q ? String(req.query.q).trim().toLowerCase() : '';
+
+      const rows: any[] = [];
+      let totalOrderedPackages = 0;
+      let totalReceivedPackages = 0;
+      let totalPendingPackages = 0;
+      let totalDiscrepancyLines = 0;
+      let totalAgreedPoValuePaise = 0;
+      let totalActualInvoiceValuePaise = 0;
+      let totalPoFreightExpensesPaise = 0;
+      let totalProjectedGrossProfitPaise = 0;
+      let totalProjectedRevenuePaise = 0;
+
+      for (const po of pos) {
+        const poIdStr = String(po._id);
+        const poExpensesPaise = expensesByPo.get(poIdStr) || 0;
+        totalPoFreightExpensesPaise += poExpensesPaise;
+        const poInvoices = (invoices as any[]).filter((inv) => String(inv.purchaseOrderId) === poIdStr);
+        const poGrIds = grIdsByPo.get(poIdStr) || new Set<string>();
+        const handledProdIds = new Set<string>();
+
+        const buildAnalysisRow = (params: {
+          poItem?: any;
+          invLines: any[];
+          productId: string;
+          isUnexpectedProduct: boolean;
+        }) => {
+          const { poItem, invLines, productId, isUnexpectedProduct } = params;
+          const prod = productMap.get(productId);
+          const category = poItem?.category || invLines[0]?.category || prod?.category || 'Other';
+          const companyName = poItem?.brandName || invLines[0]?.brandName || po.companyId?.name || po.companyName || prod?.company || '';
+          const productName = poItem?.productName || invLines[0]?.productName || prod?.name || 'Product';
+          const productCode = poItem?.productCode || invLines[0]?.productCode || prod?.code || '';
+          const supplierName = po.supplierId?.name || po.supplierName || 'Supplier';
+
+          if (catFilter && category.toLowerCase() !== catFilter) return;
+          if (
+            qFilter &&
+            !`${po.poNumber} ${supplierName} ${companyName} ${productName} ${productCode}`.toLowerCase().includes(qFilter)
+          ) {
+            return;
+          }
+
+          const packageType = poItem?.packageType || invLines[0]?.packageType || prod?.packageType || 'Bag';
+          const packSize = Number(poItem?.packSize ?? invLines[0]?.packSize ?? prod?.packSize ?? 1);
+          const measurementUnit = poItem?.measurementUnit || invLines[0]?.measurementUnit || prod?.unit || prod?.baseStockUnit || 'kg';
+          const factor = computeBaseUnitsPerPackage({
+            packageType,
+            packSize,
+            unit: measurementUnit,
+            baseStockUnit: prod?.baseStockUnit || measurementUnit,
+            unitConversions: prod?.unitConversions,
+          });
+
+          const orderedPackages = isUnexpectedProduct ? 0 : Number(poItem?.orderedPackages ?? poItem?.orderedQty ?? 0);
+          const postedReceivedPackages = isUnexpectedProduct ? 0 : Number(poItem?.receivedPackages ?? poItem?.receivedQty ?? 0);
+          const pendingPackages = Math.max(0, Math.round((orderedPackages - postedReceivedPackages) * 1_000_000) / 1_000_000);
+          const inReviewPackages = invLines
+            .filter((l) => l.reviewStatus !== 'GRN_POSTED')
+            .reduce((s, l) => s + Number(l.receivedPackages || 0), 0);
+
+          const agreedRatePerPackagePaise = isUnexpectedProduct
+            ? 0
+            : Number(poItem?.ratePerPackagePaise ?? poItem?.ratePaise ?? toPaise(poItem?.rate || 0));
+          const expectedOrderLineTotalPaise = isUnexpectedProduct
+            ? 0
+            : Number(poItem?.totalAmountPaise ?? toPaise(poItem?.totalAmount || 0));
+
+          const invoicedPackagesTotal = invLines.reduce((s, l) => s + Number(l.receivedPackages || 0), 0);
+          const actualInvoiceTotalPaise = invLines.reduce((s, l) => s + Number(l.lineTotalAmountPaise || 0), 0);
+          const actualRatePerPackagePaise =
+            invLines.length > 0 && invoicedPackagesTotal > 0
+              ? Math.round(
+                  invLines.reduce(
+                    (s, l) => s + Number(l.wholesaleRatePerPackagePaise || 0) * Number(l.receivedPackages || 0),
+                    0
+                  ) / invoicedPackagesTotal
+                )
+              : null;
+
+          const rateVariancePerPackagePaise =
+            actualRatePerPackagePaise != null ? actualRatePerPackagePaise - agreedRatePerPackagePaise : null;
+          const comparableExpectedPaise = invLines.reduce((s, l) => s + Number(l.expectedLineTotalPaise || 0), 0);
+          const reconciliationDifferencePaise =
+            invLines.length > 0
+              ? actualInvoiceTotalPaise - comparableExpectedPaise
+              : 0;
+
+          // Match Batches linked to this PO's GRNs for landed cost & expiry
+          const matchingBatches = (batches as any[]).filter(
+            (b) => String(b.productId) === productId && b.goodsReceiptId && poGrIds.has(String(b.goodsReceiptId))
+          );
+
+          const nearestExpiryDate =
+            matchingBatches.find((b) => b.expiryDate)?.expiryDate ??
+            invLines.find((l) => l.expiryDate)?.expiryDate ??
+            poItem?.expiryDate ??
+            null;
+
+          let totalBatchQty = 0;
+          let totalBatchCostPaise = 0;
+          for (const b of matchingBatches) {
+            const q = Number(b.purchasedQuantity ?? b.quantity ?? 0);
+            const c = Number(b.landedCostPaise ?? b.purchaseRatePaise ?? 0);
+            totalBatchQty += q;
+            totalBatchCostPaise += Math.round(q * c);
+          }
+
+          const landedCostPerUnitPaise =
+            totalBatchQty > 0
+              ? Math.round(totalBatchCostPaise / totalBatchQty)
+              : Number(prod?.landedCostPerUnitPaise ?? prod?.purchaseRatePaise ?? Math.round((actualRatePerPackagePaise ?? agreedRatePerPackagePaise) / Math.max(1, factor)));
+
+          const landedCostPerPackagePaise = Math.round(landedCostPerUnitPaise * factor);
+
+          const mrpPerUnitPaise = Number(
+            prod?.mrpPaise ??
+              toPaise(prod?.mrp || 0) ??
+              (invLines[0]?.printedMrpPerPackagePaise ? Math.round(invLines[0].printedMrpPerPackagePaise / Math.max(1, factor)) : 0)
+          );
+          const approvedSellingRatePaise = Number(prod?.approvedSellingRatePaise ?? toPaise(prod?.approvedSellingRate || 0));
+          const sellingRatePerPackagePaise = Math.round(approvedSellingRatePaise * factor);
+
+          const grossProfitPerUnitPaise =
+            approvedSellingRatePaise > 0 ? approvedSellingRatePaise - landedCostPerUnitPaise : 0;
+          const grossProfitPerPackagePaise = Math.round(grossProfitPerUnitPaise * factor);
+          const qtyForMarginBase = totalBatchQty > 0 ? totalBatchQty : postedReceivedPackages * factor;
+          const projectedSellingValuePaise = Math.round(qtyForMarginBase * approvedSellingRatePaise);
+          const projectedGrossProfitPaise = Math.round(qtyForMarginBase * grossProfitPerUnitPaise);
+          const grossMarginPercent =
+            approvedSellingRatePaise > 0
+              ? Math.round(((approvedSellingRatePaise - landedCostPerUnitPaise) / approvedSellingRatePaise) * 10000) / 100
+              : 0;
+          const markupPercent =
+            landedCostPerUnitPaise > 0 && approvedSellingRatePaise > 0
+              ? Math.round(((approvedSellingRatePaise - landedCostPerUnitPaise) / landedCostPerUnitPaise) * 10000) / 100
+              : 0;
+
+          const hasLineDiscrepancy =
+            isUnexpectedProduct ||
+            invLines.some((l) => l.lineStatus === 'Discrepancy') ||
+            (rateVariancePerPackagePaise != null && rateVariancePerPackagePaise !== 0);
+
+          if (hasLineDiscrepancy) totalDiscrepancyLines += 1;
+          totalOrderedPackages += orderedPackages;
+          totalReceivedPackages += postedReceivedPackages;
+          totalPendingPackages += pendingPackages;
+          totalAgreedPoValuePaise += expectedOrderLineTotalPaise;
+          totalActualInvoiceValuePaise += actualInvoiceTotalPaise;
+          if (approvedSellingRatePaise > 0 && qtyForMarginBase > 0) {
+            totalProjectedGrossProfitPaise += projectedGrossProfitPaise;
+            totalProjectedRevenuePaise += projectedSellingValuePaise;
+          }
+
+          rows.push({
+            poId: poIdStr,
+            poNumber: po.poNumber,
+            poDate: po.orderDate || po.createdAt,
+            poStatus: po.status,
+            reconciliationStatus: invLines[0]?.lineStatus || po.reconciliationStatus || 'Pending',
+            supplierName,
+            companyName,
+            category,
+            productId,
+            productCode,
+            productName,
+            packageType,
+            packSize,
+            measurementUnit,
+            baseStockUnit: prod?.baseStockUnit || measurementUnit,
+            isUnexpectedProduct,
+            orderedPackages,
+            actualReceivedPackages: postedReceivedPackages,
+            inReviewPackages,
+            pendingPackages,
+            agreedRatePerPackagePaise,
+            actualRatePerPackagePaise,
+            rateVariancePerPackagePaise,
+            expectedOrderLineTotalPaise,
+            actualInvoiceTotalPaise,
+            reconciliationDifferencePaise,
+            poAllocatedExpensePaise: poExpensesPaise,
+            nearestExpiryDate,
+            batchNumbers: matchingBatches.map((b) => b.batchNumber),
+            batches: matchingBatches.map((b) => ({
+              batchNumber: b.batchNumber,
+              expiryDate: b.expiryDate,
+              availableQuantity: b.availableQuantity,
+              purchasedQuantity: b.purchasedQuantity,
+              soldQuantity: b.soldQuantity,
+              landedCostPaise: b.landedCostPaise,
+              mrpPaise: b.mrpPaise,
+            })),
+            landedCostPerUnitPaise,
+            landedCostPerPackagePaise,
+            mrpPaise: mrpPerUnitPaise,
+            approvedSellingRatePaise,
+            sellingRatePerPackagePaise,
+            grossProfitPerUnitPaise,
+            grossProfitPerPackagePaise,
+            projectedGrossProfitPaise,
+            grossMarginPercent,
+            markupPercent,
+            discrepancyFlags: [...new Set(invLines.flatMap((l) => l.discrepancyFlags || []))],
+          });
+        };
+
+        for (const poItem of po.items || []) {
+          const pid = extractId(poItem.productId);
+          handledProdIds.add(pid);
+          const matchingInvLines = poInvoices.flatMap((inv) =>
+            (inv.items || [])
+              .filter((l: any) => extractId(l.productId) === pid)
+              .map((l: any) => ({ ...l, reviewStatus: inv.reviewStatus, invoiceNumber: inv.invoiceNumber }))
+          );
+          buildAnalysisRow({ poItem, invLines: matchingInvLines, productId: pid, isUnexpectedProduct: false });
+        }
+
+        // Include unexpected products submitted on invoices against this PO
+        for (const inv of poInvoices) {
+          for (const l of inv.items || []) {
+            const pid = extractId(l.productId);
+            if (!handledProdIds.has(pid)) {
+              handledProdIds.add(pid);
+              const matchingInvLines = poInvoices.flatMap((iv) =>
+                (iv.items || [])
+                  .filter((x: any) => extractId(x.productId) === pid)
+                  .map((x: any) => ({ ...x, reviewStatus: iv.reviewStatus, invoiceNumber: iv.invoiceNumber }))
+              );
+              buildAnalysisRow({ invLines: matchingInvLines, productId: pid, isUnexpectedProduct: true });
+            }
+          }
+        }
+      }
+
+      const paged = paginateRows(rows, req.query);
+      const weightedAvgMarginPercent =
+        totalProjectedRevenuePaise > 0
+          ? Math.round((totalProjectedGrossProfitPaise / totalProjectedRevenuePaise) * 10000) / 100
+          : 0;
+
+      res.json({
+        from: range.fromStr,
+        to: range.toStr,
+        summary: {
+          totalPOs: pos.length,
+          totalLines: rows.length,
+          totalOrderedPackages,
+          totalReceivedPackages,
+          totalPendingPackages,
+          totalDiscrepancyLines,
+          totalAgreedPoValuePaise,
+          totalActualInvoiceValuePaise,
+          totalReconciliationDiffPaise: totalActualInvoiceValuePaise - totalAgreedPoValuePaise,
+          totalPoFreightExpensesPaise,
+          totalProjectedGrossProfitPaise,
+          weightedAvgMarginPercent,
+        },
+        ...paged,
+      });
+    } catch (err) {
+      sendErpError(res, err, '[reports/wholesale-analysis]');
     }
   }
 );
