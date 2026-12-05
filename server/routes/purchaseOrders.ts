@@ -706,6 +706,21 @@ async function handleUpsertLogistics(req: any, res: any) {
       });
     }
 
+    for (const f of expenseFields) {
+      if (req.body?.[f.key] !== undefined && req.body?.[f.key] !== '') {
+        const val = Number(req.body[f.key]);
+        if (!Number.isFinite(val) || val < 0) {
+          return res.status(400).json({ error: `Invalid transport expense amount for ${f.key}`, code: 'INVALID_EXPENSE_AMOUNT' });
+        }
+      }
+      if (req.body?.[f.paiseKey] !== undefined && req.body?.[f.paiseKey] !== '') {
+        const valP = Number(req.body[f.paiseKey]);
+        if (!Number.isFinite(valP) || valP < 0) {
+          return res.status(400).json({ error: `Invalid transport expense amount for ${f.paiseKey}`, code: 'INVALID_EXPENSE_AMOUNT' });
+        }
+      }
+    }
+
     const { shipment }: any = await upsertPurchaseShipmentLogistics({
       tenantId: req.user?.tenantId || 'shop',
       purchaseOrderId: req.params.id,
@@ -728,6 +743,17 @@ async function handleUpsertLogistics(req: any, res: any) {
 
     const createdExpenses: any[] = [];
     if (hasExpensePayload && isFinancial) {
+      const normalizedPaymentMethod =
+        req.body?.paymentMethod === 'Bank Transfer' ? 'Bank' : (req.body?.paymentMethod || 'Cash');
+      const expenseVehicleDetails: Record<string, string> = {};
+      if (shipment.ownership) expenseVehicleDetails.ownership = shipment.ownership;
+      if (shipment.vehicleType) expenseVehicleDetails.vehicleType = shipment.vehicleType;
+      if (shipment.vehicleNumber) expenseVehicleDetails.vehicleNumber = shipment.vehicleNumber;
+      if (shipment.driverName) expenseVehicleDetails.driverName = shipment.driverName;
+      if (shipment.driverPhone) expenseVehicleDetails.driverPhone = shipment.driverPhone;
+      if (shipment.supplierLoadingLocation) expenseVehicleDetails.from = shipment.supplierLoadingLocation;
+      if (shipment.shopUnloadingLocation) expenseVehicleDetails.to = shipment.shopUnloadingLocation;
+
       for (const f of expenseFields) {
         const valRupees =
           req.body?.[f.paiseKey] != null
@@ -739,11 +765,11 @@ async function handleUpsertLogistics(req: any, res: any) {
             purchaseOrderId: req.params.id,
             category: f.category,
             amount: valRupees,
-            paymentMethod: req.body?.paymentMethod || 'Cash',
+            paymentMethod: normalizedPaymentMethod,
             paymentStatus: req.body?.paymentStatus || 'paid',
             paidBy: req.body?.paidBy || 'shop',
             shipmentId: String(shipment._id),
-            vehicleDetails: req.body?.vehicleNumber,
+            vehicleDetails: Object.keys(expenseVehicleDetails).length > 0 ? expenseVehicleDetails : undefined,
             notes: req.body?.notes ? `Logistics (${shipment.shipmentNumber}): ${req.body.notes}` : `Logistics (${shipment.shipmentNumber})`,
             idempotencyKey: req.body?.idempotencyKey ? `${req.body.idempotencyKey}:${f.category}` : undefined,
             createdBy: req.user.id,
