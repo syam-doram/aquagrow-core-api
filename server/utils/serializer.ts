@@ -53,12 +53,34 @@ export function serializeProduct(product: any, userRole?: string): any {
     delete doc.grossProfitPaise;
     delete doc.profitMarginPercent;
     delete doc.markupPercent;
+    delete doc.purchaseRatePerPackagePaise;
+    delete doc.purchaseRateInclGstPerPackagePaise;
+    delete doc.purchaseRateExclGstPerPackagePaise;
+    delete doc.wholesaleExceedsMrp;
   } else {
-    const costPaise = doc.landedCostPerUnitPaise ?? doc.purchaseRatePaise ?? null;
-    if (readiness.approvedSellingRatePaise != null && costPaise != null && costPaise > 0) {
+    const pNorm = readiness.pricing;
+    doc.purchaseRatePerPackagePaise = pNorm.purchaseRatePerPackagePaise;
+    doc.purchaseRateInclGstPerPackagePaise = pNorm.purchaseRateInclGstPerPackagePaise;
+    doc.purchaseRateExclGstPerPackagePaise = pNorm.purchaseRateExclGstPerPackagePaise;
+    doc.wholesaleExceedsMrp = pNorm.wholesaleExceedsMrp;
+
+    const batchUnitCostPaise = doc.landedCostPerUnitPaise != null ? Number(doc.landedCostPerUnitPaise) : null;
+    const costPerPkgPaise =
+      batchUnitCostPaise != null && batchUnitCostPaise > 0
+        ? (pNorm.pricingBasis === 'per_package' && pNorm.baseUnitsPerPackage > 0
+            ? Math.round(batchUnitCostPaise * pNorm.baseUnitsPerPackage)
+            : batchUnitCostPaise)
+        : pNorm.purchaseRateInclGstPerPackagePaise;
+
+    const sellForComparePaise =
+      costPerPkgPaise != null && costPerPkgPaise > 0
+        ? (pNorm.sellingRateInclGstPerPackagePaise ?? readiness.approvedSellingRatePaise)
+        : null;
+
+    if (sellForComparePaise != null && costPerPkgPaise != null && costPerPkgPaise > 0) {
       const metrics = computeProfitMetricsPaise({
-        sellingPricePaise: readiness.approvedSellingRatePaise,
-        landedCostPaise: Number(costPaise),
+        sellingPricePaise: sellForComparePaise,
+        landedCostPaise: costPerPkgPaise,
       });
       doc.grossProfitPaise = metrics.grossProfitPaise;
       doc.profitMarginPercent = metrics.profitMarginPercent;
@@ -67,7 +89,14 @@ export function serializeProduct(product: any, userRole?: string): any {
   }
 
   doc.packageType = doc.packageType || normalizePackageType(undefined, doc.unit || doc.baseStockUnit);
-  doc.baseUnitsPerPackage = computeBaseUnitsPerPackage(doc);
+  doc.baseUnitsPerPackage = readiness.pricing.baseUnitsPerPackage;
+  doc.pricingBasis = readiness.pricing.pricingBasis;
+  doc.sellingTaxBasis = readiness.pricing.sellingTaxBasis;
+  doc.mrpPerPackagePaise = readiness.pricing.mrpPerPackagePaise;
+  doc.sellingRatePerPackagePaise = readiness.pricing.sellingRatePerPackagePaise;
+  doc.sellingRateInclGstPerPackagePaise = readiness.pricing.sellingRateInclGstPerPackagePaise;
+  doc.sellingRateExclGstPerPackagePaise = readiness.pricing.sellingRateExclGstPerPackagePaise;
+  doc.sellingRatePerBaseUnitPaise = readiness.pricing.sellingRatePerBaseUnitPaise;
   doc.allowLooseSale = Boolean(doc.allowLooseSale);
   doc.billingEligible = readiness.billingEligible;
   doc.sellableNow = readiness.sellableNow;
@@ -443,6 +472,11 @@ export function serializeSupplierPurchaseInvoice(invoice: any, userRole?: string
     delete doc.actualInvoiceTotalPaise;
     delete doc.expectedComparableTotalPaise;
     delete doc.totalVariancePaise;
+    // Supplier invoice attachments expose confidential wholesale rates & commercial totals
+    doc.hasAttachment = Boolean(doc.attachmentUrl);
+    delete doc.attachmentUrl;
+  } else {
+    doc.hasAttachment = Boolean(doc.attachmentUrl);
   }
 
   if (Array.isArray(doc.items)) {

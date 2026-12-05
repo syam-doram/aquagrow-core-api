@@ -18,6 +18,7 @@ import {
 } from '../utils/money.js';
 import { computeBaseUnitsPerPackage, normalizePackageType } from '../utils/packageConversion.js';
 import { normaliseQuantity } from '../utils/unitConversion.js';
+import { validateSafeAttachmentInput } from '../utils/attachmentValidation.js';
 import { withTransaction } from '../utils/transaction.js';
 import { logAudit } from '../utils/auditLog.js';
 import { receiveStockIntoBatch } from './inventoryService.js';
@@ -1054,6 +1055,7 @@ export async function addPurchaseOrderExpense(params: {
 
     const amountPaise = toPaise(params.amount);
     if (amountPaise < 0) throw new ErpError(400, 'INVALID_EXPENSE_AMOUNT', 'Expense amount must be >= 0');
+    const safeAttachment = validateSafeAttachmentInput({ attachmentUrl: params.attachmentUrl });
 
     const [expense] = await PurchaseExpense.create(
       [
@@ -1071,7 +1073,7 @@ export async function addPurchaseOrderExpense(params: {
           paidBy: params.paidBy,
           notes: params.notes,
           vehicleDetails: params.vehicleDetails,
-          attachmentUrl: params.attachmentUrl,
+          attachmentUrl: safeAttachment.attachmentUrl,
           ...(cleanKey ? { idempotencyKey: cleanKey } : {}),
           createdBy: params.createdBy,
         },

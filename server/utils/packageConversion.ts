@@ -45,6 +45,14 @@ export function isValidPackageType(raw?: string | null): raw is PackageType {
   return (PACKAGE_TYPES as readonly string[]).includes(String(raw).trim());
 }
 
+export function isPackageContainerUnit(unit?: string | null, productPackageType?: string | null): boolean {
+  const clean = String(unit || '').trim().toLowerCase();
+  if (!clean) return false;
+  if (CONTAINER_UNITS.has(clean)) return true;
+  if (productPackageType && clean === String(productPackageType).trim().toLowerCase()) return true;
+  return false;
+}
+
 export function normalizeInvoiceNumberKey(raw: string): string {
   return String(raw || '').trim().toUpperCase().replace(/\s+/g, '');
 }

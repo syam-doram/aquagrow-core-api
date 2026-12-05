@@ -5,7 +5,8 @@ import { after, before, test } from 'node:test';
 import mongoose from 'mongoose';
 import { ROLES } from '../constants/roles.js';
 import { signAccess } from '../utils/auth.js';
-import { Batch, Product } from '../db.js';
+import { Batch, Invoice, LedgerEntry, Payment, Product } from '../db.js';
+import { ShopFarmer } from '../models/shopFarmer.js';
 import { CompanyMaster } from '../models/companyMaster.js';
 import { Supplier } from '../models/supplier.js';
 import { PurchaseOrder } from '../models/purchaseOrder.js';
@@ -46,6 +47,8 @@ function createPhase4bHarness(t: any) {
     purchaseOrders: new Map<string, any>(),
     goodsReceipts: new Map<string, any>(),
     supplierInvoices: new Map<string, any>(),
+    invoices: new Map<string, any>(),
+    farmers: new Map<string, any>(),
     purchaseExpenses: [] as any[],
     stockMovements: [] as any[],
     counters: new Map<string, number>(),
@@ -239,6 +242,63 @@ function createPhase4bHarness(t: any) {
     return Array.isArray(docs) ? saved : saved[0];
   });
   t.mock.method(Batch, 'countDocuments', async () => store.batches.size);
+  t.mock.method(Batch, 'findOneAndUpdate', (filter: any, update: any) => {
+    const b = store.batches.get(String(filter._id));
+    if (!b) return wrapQuery(null);
+    if (filter.availableQuantity?.$gte != null && (b.availableQuantity ?? 0) < filter.availableQuantity.$gte) {
+      return wrapQuery(null);
+    }
+    if (update.$inc) {
+      if (update.$inc.availableQuantity != null) {
+        b.availableQuantity = Math.round(((b.availableQuantity || 0) + update.$inc.availableQuantity) * 1_000_000) / 1_000_000;
+      }
+      if (update.$inc.quantity != null) {
+        b.quantity = Math.round(((b.quantity || 0) + update.$inc.quantity) * 1_000_000) / 1_000_000;
+      }
+      if (update.$inc.soldQuantity != null) {
+        b.soldQuantity = Math.round(((b.soldQuantity || 0) + update.$inc.soldQuantity) * 1_000_000) / 1_000_000;
+      }
+    }
+    store.batches.set(String(b._id), b);
+    return wrapQuery(attachSave(store.batches, b));
+  });
+
+  // Invoice / Payment / Ledger / ShopFarmer mocks
+  t.mock.method(Invoice, 'find', (filter: any = {}) => {
+    let list = Array.from(store.invoices.values());
+    if (filter.status?.$ne) list = list.filter((i) => i.status !== filter.status.$ne);
+    return wrapQuery(list.map((i) => deepClone(i)));
+  });
+  t.mock.method(Invoice, 'findOne', (filter: any = {}) => {
+    const hit = Array.from(store.invoices.values()).find((i) =>
+      filter.idempotencyKey ? i.idempotencyKey === filter.idempotencyKey : false
+    );
+    return wrapQuery(hit ? attachSave(store.invoices, hit) : null);
+  });
+  t.mock.method(Invoice, 'create', async (docs: any[]) => {
+    const arr = Array.isArray(docs) ? docs : [docs];
+    const saved = arr.map((d) => {
+      const doc = { _id: d._id || new mongoose.Types.ObjectId(), ...deepClone(d), createdAt: new Date() };
+      store.invoices.set(String(doc._id), doc);
+      return attachSave(store.invoices, doc);
+    });
+    return Array.isArray(docs) ? saved : saved[0];
+  });
+  t.mock.method(Payment, 'create', async (docs: any[]) => docs);
+  t.mock.method(LedgerEntry, 'create', async (docs: any[]) => docs);
+  t.mock.method(ShopFarmer, 'findById', (id: string) => {
+    const f = store.farmers.get(String(id));
+    return wrapQuery(f ? attachSave(store.farmers, f) : null);
+  });
+  t.mock.method(ShopFarmer, 'findOneAndUpdate', (filter: any, update: any) => {
+    const f = store.farmers.get(String(filter._id));
+    if (!f) return wrapQuery(null);
+    if (update.$inc?.totalCreditPaise != null) {
+      f.totalCreditPaise = (f.totalCreditPaise || 0) + update.$inc.totalCreditPaise;
+    }
+    store.farmers.set(String(f._id), f);
+    return wrapQuery(attachSave(store.farmers, f));
+  });
 
   // StockMovement
   t.mock.method(StockMovement, 'create', async (docs: any[]) => {
@@ -481,12 +541,13 @@ test('Phase 4B E2E Procurement Flow: Master Catalog (0 stock, no mandatory prici
   assert.equal(p3Res.status, 201);
   const prod3: any = await p3Res.json();
 
-  // Configure MRP & selling rate later on prod1 for margin verification
+  // Configure package-based MRP & selling rate later on prod1 (25 kg Bag -> ₹1,800 MRP, ₹1,600 selling = ₹64/kg)
   const storedP1 = store.products.get(String(prod1._id));
-  storedP1.mrpPaise = 180000; // 1800/kg or pack check -> let's test realistic MRP/unit ₹1800/bag => ₹72/kg
+  storedP1.mrpPaise = 180000;
   storedP1.mrp = 1800;
-  storedP1.approvedSellingRatePaise = 6400; // ₹64/kg
-  storedP1.approvedSellingRate = 64;
+  storedP1.approvedSellingRatePaise = 160000;
+  storedP1.approvedSellingRate = 1600;
+  storedP1.pricingBasis = 'per_package';
   storedP1.gstRate = 5;
   storedP1.rateTaxBasis = 'exclusive';
 
@@ -810,4 +871,264 @@ test('Phase 4B Partial Deliveries, Discrepancy Detection (Excess, Rate Mismatch,
   // Original PO ordered qty & agreed rate remain intact in database
   assert.equal(store.purchaseOrders.get(po._id).items[0].orderedPackages, 10);
   assert.equal(store.purchaseOrders.get(po._id).items[0].ratePerPackagePaise, 40000);
+});
+
+test('Phase 4B Step 1 Verification: Package-default & Loose Billing, Tax-Basis MRP Comparison, Attachment Security & Realized Profit Analysis', async (t) => {
+  const { store, compId, supId } = createPhase4bHarness(t);
+  const ownerToken = signAccess({ id: 'owner-s1', role: ROLES.OWNER });
+  const stockToken = signAccess({ id: 'stock-s1', role: ROLES.STOCK_STAFF });
+  const billingToken = signAccess({ id: 'bill-s1', role: ROLES.BILLING_STAFF });
+
+  // 1. Dynamic CPF-12 style product: 10 kg Bag, MRP 1748, Sell 130/bag (or 1300/bag) -> NOT falsely flagged SELLING_RATE_EXCEEDS_MRP
+  const cpfRes = await fetch(`${baseUrl}/api/products`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${ownerToken}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      companyId: String(compId),
+      category: 'Mineral',
+      code: 'DYN-KMAX',
+      name: 'Dynamic K-Max Bag',
+      packageType: 'Bag',
+      packSize: 10,
+      unit: 'kg',
+      baseStockUnit: 'kg',
+      hsnCode: '31059090',
+      gstRate: 9,
+      gstInclusive: true,
+      mrp: 1748,
+      purchaseRate: 983,
+      approvedSellingRate: 130,
+      taxClassificationStatus: 'taxable',
+      taxVerified: true,
+    }),
+  });
+  assert.equal(cpfRes.status, 201);
+  const cpfProd: any = await cpfRes.json();
+  assert.equal(cpfProd.pricingBasis, 'per_package');
+  assert.equal(cpfProd.adminReviewFlags.includes('SELLING_RATE_EXCEEDS_MRP'), false);
+
+  // 2. GST-exclusive selling rate whose GST-inclusive equivalent exceeds MRP MUST be rejected cleanly
+  const taxMismatchRes = await fetch(`${baseUrl}/api/products`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${ownerToken}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      companyId: String(compId),
+      category: 'Feed',
+      code: 'TAX-EX-1',
+      name: 'Exclusive GST Exceed Test',
+      packageType: 'Bag',
+      packSize: 10,
+      unit: 'kg',
+      baseStockUnit: 'kg',
+      hsnCode: '2309',
+      gstRate: 18,
+      gstInclusive: false,
+      mrp: 1000,
+    }),
+  });
+  assert.equal(taxMismatchRes.status, 201);
+  const taxProd: any = await taxMismatchRes.json();
+
+  const approveExceedsRes = await fetch(`${baseUrl}/api/products/${taxProd._id}/selling-price`, {
+    method: 'PUT',
+    headers: { Authorization: `Bearer ${ownerToken}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      approvedSellingRate: 900, // 900 + 18% GST = ₹1,062 > ₹1,000 MRP!
+      mrp: 1000,
+      gstRate: 18,
+      gstInclusive: false,
+      hsnCode: '2309',
+      taxClassificationStatus: 'taxable',
+      taxVerified: true,
+    }),
+  });
+  assert.equal(approveExceedsRes.status, 400);
+  const approveExceedsErr: any = await approveExceedsRes.json();
+  assert.equal(approveExceedsErr.code, 'SELLING_RATE_EXCEEDS_MRP');
+
+  // 3. Create 2 products for PO -> Inward -> Billing -> Realized Profit:
+  //    (a) Loose-allowed 10 kg Bag: MRP ₹1,600/Bag, Sell ₹1,400/Bag (₹140/kg, ₹0.14/g)
+  //    (b) Sealed 500 ml Bottle: MRP ₹600/Bottle, Sell ₹500/Bottle (allowLooseSale: false)
+  const looseBag = await (await fetch(`${baseUrl}/api/products`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${ownerToken}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      companyId: String(compId),
+      category: 'Feed',
+      name: 'GrowFeed Loose 10kg',
+      packageType: 'Bag',
+      packSize: 10,
+      unit: 'kg',
+      baseStockUnit: 'kg',
+      allowLooseSale: true,
+      hsnCode: '2309',
+      gstRate: 0,
+      taxClassificationStatus: 'exempt',
+      taxVerified: true,
+      mrp: 1600,
+      approvedSellingRate: 1400,
+    }),
+  })).json() as any;
+
+  const sealedBottle = await (await fetch(`${baseUrl}/api/products`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${ownerToken}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      companyId: String(compId),
+      category: 'Medicine',
+      name: 'VitaDrop Sealed 500ml',
+      packageType: 'Bottle',
+      packSize: 500,
+      unit: 'ml',
+      baseStockUnit: 'L',
+      allowLooseSale: false,
+      hsnCode: '3004',
+      gstRate: 12,
+      gstInclusive: true,
+      mrp: 600,
+      approvedSellingRate: 500,
+    }),
+  })).json() as any;
+
+  const po = await (await fetch(`${baseUrl}/api/purchase-orders`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${ownerToken}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      supplierId: String(supId),
+      items: [
+        { productId: String(looseBag._id), orderedPackages: 5, ratePerPackage: 1000, gstPercent: 0, taxBasis: 'inclusive' },
+        { productId: String(sealedBottle._id), orderedPackages: 4, ratePerPackage: 300, gstPercent: 0, taxBasis: 'inclusive' },
+      ],
+    }),
+  })).json() as any;
+  await fetch(`${baseUrl}/api/purchase-orders/${po._id}/approve`, { method: 'POST', headers: { Authorization: `Bearer ${ownerToken}` } });
+  await fetch(`${baseUrl}/api/purchase-orders/${po._id}/order`, { method: 'POST', headers: { Authorization: `Bearer ${ownerToken}` } });
+
+  // 4. Reject unsafe attachment URLs (javascript:, data:image/svg+xml, file://)
+  for (const badUrl of ['javascript:alert(1)', 'file:///etc/passwd', 'data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=']) {
+    const badAttachRes = await fetch(`${baseUrl}/api/shop/stock-inward/invoices`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${stockToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        supplierId: String(supId),
+        purchaseOrderId: po._id,
+        invoiceNumber: `BAD-${Math.random()}`,
+        invoiceDate: '2026-12-05',
+        attachmentUrl: badUrl,
+        items: [{ productId: String(looseBag._id), receivedPackages: 1, batchNumber: 'B-BAD' }],
+      }),
+    });
+    assert.equal(badAttachRes.status, 400, `Unsafe attachment ${badUrl} must return 400`);
+  }
+
+  // Valid PDF data URI accepted by backend and redacted from non-financial staff GET responses
+  const validPdfDataUri = 'data:application/pdf;base64,JVBERi0xLjQK';
+  const goodInwardRes = await fetch(`${baseUrl}/api/shop/stock-inward/invoices`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${stockToken}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      supplierId: String(supId),
+      purchaseOrderId: po._id,
+      invoiceNumber: 'INV-S1-001',
+      invoiceDate: '2026-12-05',
+      receivedDate: '2026-12-05',
+      attachmentUrl: validPdfDataUri,
+      attachmentName: 'supplier-bill.pdf',
+      items: [
+        {
+          productId: String(looseBag._id),
+          receivedPackages: 5,
+          batchNumber: 'GF-B1',
+          expiryDate: '2027-09-30',
+          printedMrpPerPackage: 1600,
+          wholesaleRatePerPackage: 1000,
+          gstPercent: 0,
+          taxBasis: 'inclusive',
+          hsnCode: '2309',
+        },
+        {
+          productId: String(sealedBottle._id),
+          receivedPackages: 4,
+          batchNumber: 'VD-B1',
+          expiryDate: '2027-08-31',
+          printedMrpPerPackage: 600,
+          wholesaleRatePerPackage: 300,
+          gstPercent: 0,
+          taxBasis: 'inclusive',
+          hsnCode: '3004',
+        },
+      ],
+    }),
+  });
+  assert.equal(goodInwardRes.status, 201);
+  const goodInward: any = await goodInwardRes.json();
+  assert.equal(goodInward.attachmentUrl, undefined, 'Non-financial staff must not retrieve raw confidential attachmentUrl');
+  assert.equal(goodInward.hasAttachment, true);
+
+  // Admin can view attachment & post GRN
+  const adminInvView = await (await fetch(`${baseUrl}/api/shop/stock-inward/invoices/${goodInward._id}`, {
+    headers: { Authorization: `Bearer ${ownerToken}` },
+  })).json() as any;
+  assert.equal(adminInvView.attachmentUrl, validPdfDataUri);
+
+  assert.equal((await fetch(`${baseUrl}/api/shop/stock-inward/invoices/${goodInward._id}/post-grn`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${ownerToken}` },
+  })).status, 201);
+
+  // 5. Sealed package blocks loose unit ('ml') while package billing ('Bottle') succeeds
+  const sealedBlockRes = await fetch(`${baseUrl}/api/shop/sales`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${billingToken}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      customerType: 'walk_in',
+      billingMode: 'cash',
+      walkInCustomer: { name: 'Test Walkin' },
+      items: [{ productId: String(sealedBottle._id), quantity: 250, unit: 'ml' }],
+      payment: { method: 'Cash' },
+      idempotencyKey: 's1-sealed-block',
+    }),
+  });
+  assert.equal(sealedBlockRes.status, 422);
+
+  // Default package billing (2 Bag @ ₹1400 = ₹2800 + 2 Bottle @ ₹500 = ₹1000) + loose sale (5 kg @ ₹140 = ₹700)
+  const saleRes = await fetch(`${baseUrl}/api/shop/sales`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${billingToken}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      customerType: 'walk_in',
+      billingMode: 'cash',
+      walkInCustomer: { name: 'Package & Loose Buyer' },
+      items: [
+        { productId: String(looseBag._id), quantity: 2, unit: 'Bag' },
+        { productId: String(looseBag._id), quantity: 5, unit: 'kg' },
+        { productId: String(sealedBottle._id), quantity: 2, unit: 'Bottle' },
+      ],
+      payment: { method: 'Cash' },
+      idempotencyKey: 's1-pkg-and-loose',
+    }),
+  });
+  assert.equal(saleRes.status, 201);
+  const postedSale: any = await saleRes.json();
+  // 2 * 1400 + 5 * 140 + 2 * 500 = 2800 + 700 + 1000 = ₹4,500 => 450000 paise
+  assert.equal(postedSale.totalAmountPaise, 450000);
+  // Billing staff MUST NOT see cost/profit
+  assert.equal(postedSale.grossProfitPaise, undefined);
+  assert.equal(postedSale.costOfGoodsPaise, undefined);
+
+  // 6. Wholesale Purchase Analysis reports receivedDate, invoiceNumber, expectedProfitPaise & realizedProfitPaise
+  const reportRes = await fetch(`${baseUrl}/api/shop/reports/wholesale-analysis`, {
+    headers: { Authorization: `Bearer ${ownerToken}` },
+  });
+  assert.equal(reportRes.status, 200);
+  const reportJson: any = await reportRes.json();
+  const bagRow = reportJson.items.find((r: any) => String(r.productId) === String(looseBag._id));
+  assert.ok(bagRow);
+  assert.equal(bagRow.invoiceNumber, 'INV-S1-001');
+  assert.ok(bagRow.receivedDate);
+  // Ordered 5 Bags @ 1000 = 5000; expected selling = 5 * 1400 = 7000 -> expectedProfit = ₹2,000 (200000 paise)
+  assert.equal(bagRow.expectedProfitPaise, 200000);
+  // Sold 2.5 Bags (25 kg): revenue = ₹3,500, COGS = ₹2,500 -> realizedProfit = ₹1,000 (100000 paise)!
+  assert.equal(bagRow.soldBaseQty, 25);
+  assert.equal(bagRow.realizedProfitPaise, 100000);
 });

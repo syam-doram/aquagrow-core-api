@@ -27,6 +27,7 @@ import { receiveStockIntoBatch } from './inventoryService.js';
 import { nextSequenceNumber } from './sequenceService.js';
 import { ErpError } from './erpErrors.js';
 import { normalizePoStatus } from './procurementService.js';
+import { validateSafeAttachmentInput } from '../utils/attachmentValidation.js';
 
 const PENDING_PO_STATUSES = [
   'APPROVED',
@@ -253,6 +254,7 @@ export async function submitSupplierPurchaseInvoice(params: {
 
   const normalizedInvoiceNumber = normalizeInvoiceNumberKey(cleanInvNo);
   const cleanKey = idempotencyKey ? String(idempotencyKey).trim() : undefined;
+  const safeAttachment = validateSafeAttachmentInput({ attachmentUrl, attachmentName });
 
   return withTransaction(async (session) => {
     if (cleanKey) {
@@ -481,6 +483,17 @@ export async function submitSupplierPurchaseInvoice(params: {
         discrepancySummarySet.add(`${product.name}: HSN (${hsnCode}) differs from Master HSN (${product.hsnCode})`);
       }
 
+      const wholesaleInclGstPerPkgPaise =
+        taxBasis === 'exclusive' && gstPercent > 0
+          ? Math.round((wholesaleRatePerPackagePaise * (100 + gstPercent)) / 100)
+          : wholesaleRatePerPackagePaise;
+      const mrpCeilingPerPkgPaise =
+        printedMrpPerPackagePaise > 0 ? printedMrpPerPackagePaise : masterMrpPerPackagePaise;
+      if (mrpCeilingPerPkgPaise && mrpCeilingPerPkgPaise > 0 && wholesaleInclGstPerPkgPaise > mrpCeilingPerPkgPaise) {
+        discrepancyFlags.push('WHOLESALE_EXCEEDS_MRP');
+        discrepancySummarySet.add(`${product.name}: GST-inclusive wholesale rate exceeds MRP`);
+      }
+
       if (damagedQtyPackages > 0 || rejectedQtyPackages > 0) {
         discrepancyFlags.push('DAMAGED_OR_REJECTED');
         discrepancySummarySet.add(`${product.name}: Damaged (${damagedQtyPackages}) or Rejected (${rejectedQtyPackages}) packages reported`);
@@ -679,8 +692,8 @@ export async function submitSupplierPurchaseInvoice(params: {
           normalizedInvoiceNumber,
           invoiceDate: new Date(invoiceDate),
           receivedDate: receivedDate ? new Date(receivedDate) : new Date(),
-          attachmentUrl: attachmentUrl?.trim() || undefined,
-          attachmentName: attachmentName?.trim() || undefined,
+          attachmentUrl: safeAttachment.attachmentUrl,
+          attachmentName: safeAttachment.attachmentName,
           invoiceNotes: invoiceNotes?.trim() || undefined,
           items: reconciledItems,
           missingProductsSummary,

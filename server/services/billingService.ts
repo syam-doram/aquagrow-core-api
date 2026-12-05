@@ -13,6 +13,8 @@ import {
   toPaiseOptional,
 } from '../utils/money.js';
 import { evaluateProductBillingReadiness } from '../utils/productReadiness.js';
+import { computeBaseUnitsPerPackage, isPackageContainerUnit } from '../utils/packageConversion.js';
+import { normaliseQuantity } from '../utils/unitConversion.js';
 import { serializeCompanyMaster, serializeInvoice } from '../utils/serializer.js';
 import { withTransaction } from '../utils/transaction.js';
 import { logAudit } from '../utils/auditLog.js';
@@ -292,12 +294,29 @@ export async function createSaleInvoice(params: CreateSaleInvoiceParams) {
       if (!preCheckProd || !preCheckProd.isActive) {
         throw new ErpError(404, 'PRODUCT_NOT_FOUND', `Product not found or inactive: ${clientItem.productId}`);
       }
-      if (!preCheckProd.allowLooseSale && !Number.isInteger(qty)) {
-        throw new ErpError(
-          422,
-          'FRACTIONAL_QUANTITY_NOT_ALLOWED',
-          `Product "${preCheckProd.name}" is sealed-pack only; fractional quantities require loose-sale approval.`
-        );
+      const preBaseUnitsPerPkg = computeBaseUnitsPerPackage(preCheckProd);
+      const reqUnit = clientItem.unit ? String(clientItem.unit).trim() : undefined;
+      if (!preCheckProd.allowLooseSale) {
+        if (!Number.isInteger(qty)) {
+          throw new ErpError(
+            422,
+            'FRACTIONAL_QUANTITY_NOT_ALLOWED',
+            `Product "${preCheckProd.name}" is sealed-pack only; fractional quantities require loose-sale approval.`
+          );
+        }
+        const usesPackagePackaging = preCheckProd.pricingBasis === 'per_package' || Boolean(preCheckProd.packageType);
+        if (reqUnit && usesPackagePackaging && !isPackageContainerUnit(reqUnit, preCheckProd.packageType)) {
+          const sameSingleUnitAsPackage =
+            reqUnit.toLowerCase() === String(preCheckProd.baseStockUnit || '').trim().toLowerCase() &&
+            Math.abs(preBaseUnitsPerPkg - 1) < 1e-6;
+          if (!sameSingleUnitAsPackage) {
+            throw new ErpError(
+              422,
+              'LOOSE_SALE_NOT_ALLOWED',
+              `Product "${preCheckProd.name}" is sealed-pack (${preCheckProd.packageType || 'Package'} of ${preCheckProd.packSize || 1} ${preCheckProd.unit || preCheckProd.baseStockUnit}); selling in "${reqUnit}" requires loose-sale approval.`
+            );
+          }
+        }
       }
       const preReadiness = evaluateProductBillingReadiness(preCheckProd);
       if (!preReadiness.billingEligible) {
@@ -318,7 +337,11 @@ export async function createSaleInvoice(params: CreateSaleInvoiceParams) {
         tenantId,
         productId: clientItem.productId,
         requestedQuantity: qty,
-        requestedUnit: clientItem.unit,
+        requestedUnit:
+          reqUnit ||
+          (preCheckProd.pricingBasis === 'per_package' || preCheckProd.packageType
+            ? preCheckProd.packageType || preCheckProd.baseStockUnit
+            : preCheckProd.baseStockUnit),
         preferredBatchId: clientItem.batchId,
         referenceType: 'Invoice',
         referenceId: invoiceId,
@@ -338,6 +361,12 @@ export async function createSaleInvoice(params: CreateSaleInvoiceParams) {
         );
       }
       const approvedRatePaise = readiness.approvedSellingRatePaise;
+      const normPricing = readiness.pricing;
+      const effBilledUnit =
+        reqUnit ||
+        (prod.pricingBasis === 'per_package' || prod.packageType
+          ? prod.packageType || prod.baseStockUnit
+          : prod.baseStockUnit);
 
       const requestedDiscount = Math.max(0, Number(clientItem.discountPercent) || 0);
       const maxDiscount = Number(prod.sellingDiscountPercent || 0);
@@ -345,13 +374,36 @@ export async function createSaleInvoice(params: CreateSaleInvoiceParams) {
         ? Math.min(100, requestedDiscount)
         : Math.min(requestedDiscount, maxDiscount);
 
+      const isExplicitBaseRate = prod.pricingBasis === 'per_base_unit';
+      const isLegacyUnpackedFixture =
+        prod.pricingBasis == null &&
+        prod.packageType == null &&
+        !isPackageContainerUnit(effBilledUnit, prod.packageType);
+
+      let pricingRatePaise: number;
+      let pricingQty: number;
+      if (isExplicitBaseRate) {
+        pricingRatePaise = normPricing.sellingRatePerBaseUnitPaise ?? approvedRatePaise;
+        pricingQty = deduction.baseQuantity;
+      } else if (isLegacyUnpackedFixture) {
+        pricingRatePaise = approvedRatePaise;
+        pricingQty = qty;
+      } else {
+        pricingRatePaise = normPricing.sellingRatePerPackagePaise ?? approvedRatePaise;
+        pricingQty =
+          normPricing.baseUnitsPerPackage > 0
+            ? Math.round((deduction.baseQuantity / normPricing.baseUnitsPerPackage) * 1_000_000) / 1_000_000
+            : qty;
+      }
+
       const linePricing = computeLinePricingPaise({
-        ratePaise: approvedRatePaise,
-        quantity: qty,
+        ratePaise: pricingRatePaise,
+        quantity: pricingQty,
         discountPercent: effectiveDiscount,
         gstPercent: prod.gstRate ?? 0,
         gstInclusive: prod.gstInclusive !== false,
       });
+      const displayUnitPricePaise = qty > 0 ? Math.round(linePricing.grossPaise / qty) : pricingRatePaise;
 
       subtotalPaise += linePricing.taxablePaise;
       discountTotalPaise += linePricing.discountPaise;
@@ -365,7 +417,7 @@ export async function createSaleInvoice(params: CreateSaleInvoiceParams) {
         productName: prod.name,
         productCode: prod.code,
         hsnCode: prod.hsnCode,
-        unit: clientItem.unit || prod.baseStockUnit,
+        unit: effBilledUnit,
         usageInstructions: prod.usageInstructions
           ? {
               purpose: prod.usageInstructions.purpose,
@@ -381,8 +433,8 @@ export async function createSaleInvoice(params: CreateSaleInvoiceParams) {
         batchAllocations: deduction.allocations,
         quantity: qty,
         baseQuantity: deduction.baseQuantity,
-        unitPrice: fromPaise(linePricing.unitPricePaise),
-        unitPricePaise: linePricing.unitPricePaise,
+        unitPrice: fromPaise(displayUnitPricePaise),
+        unitPricePaise: displayUnitPricePaise,
         grossAmountPaise: linePricing.grossPaise,
         discountPercent: effectiveDiscount,
         discountAmountPaise: linePricing.discountPaise,

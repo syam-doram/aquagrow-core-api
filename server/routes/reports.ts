@@ -950,6 +950,8 @@ router.get(
     try {
       const { parseIstDateRange } = await import('../services/sequenceService.js');
       const { computeBaseUnitsPerPackage } = await import('../utils/packageConversion.js');
+      const { computeNormalizedProductPricing } = await import('../utils/productReadiness.js');
+      const { allocateProRataPaise, multiplyRatePaiseByQty } = await import('../utils/money.js');
 
       const range = parseIstDateRange(
         req.query.from as string | undefined,
@@ -997,16 +999,79 @@ router.get(
       const [products, batches] = await Promise.all([
         allProductIds.length > 0
           ? Product.find({ _id: { $in: allProductIds } })
-              .select('name code company category packageType packSize unit baseStockUnit mrp mrpPaise approvedSellingRate approvedSellingRatePaise purchaseRate purchaseRatePaise landedCostPerUnit landedCostPerUnitPaise unitConversions')
+              .select('name code company brand category packageType packSize unit baseStockUnit pricingBasis gstRate gstInclusive rateTaxBasis mrp mrpPaise approvedSellingRate approvedSellingRatePaise purchaseRate purchaseRatePaise landedCostPerUnit landedCostPerUnitPaise unitConversions')
               .lean()
           : [],
         receiptIds.length > 0
           ? Batch.find({ goodsReceiptId: { $in: receiptIds } })
-              .select('productId batchNumber expiryDate purchaseRatePaise landedCostPaise mrpPaise quantity purchasedQuantity availableQuantity soldQuantity goodsReceiptId')
+              .select('productId batchNumber purchaseDate expiryDate purchaseRatePaise landedCostPaise mrpPaise quantity purchasedQuantity availableQuantity soldQuantity goodsReceiptId')
               .sort({ expiryDate: 1 })
               .lean()
           : [],
       ]);
+
+      const batchIds = (batches as any[]).map((b) => b._id);
+      const batchIdSet = new Set(batchIds.map((id) => String(id)));
+      const batchCostMap = new Map<string, number>();
+      for (const b of batches as any[]) {
+        batchCostMap.set(String(b._id), Number(b.landedCostPaise ?? b.purchaseRatePaise ?? 0));
+      }
+
+      const saleInvoices: any[] =
+        batchIds.length > 0
+          ? await Invoice.find({
+              status: { $ne: 'cancelled' },
+              $or: [
+                { 'items.batchId': { $in: batchIds } },
+                { 'items.batchAllocations.batchId': { $in: batchIds } },
+              ],
+            })
+              .select('items status')
+              .lean()
+          : [];
+
+      const realizedByBatchId = new Map<
+        string,
+        { revenuePaise: number; cogsPaise: number; qtyBase: number; hits: number }
+      >();
+      const addRealized = (bId: string, rev: number, cogs: number, qtyBase: number) => {
+        const cur = realizedByBatchId.get(bId) || { revenuePaise: 0, cogsPaise: 0, qtyBase: 0, hits: 0 };
+        cur.revenuePaise += rev;
+        cur.cogsPaise += cogs;
+        cur.qtyBase += qtyBase;
+        cur.hits += 1;
+        realizedByBatchId.set(bId, cur);
+      };
+
+      for (const sInv of saleInvoices) {
+        for (const it of sInv.items || []) {
+          const allocs = Array.isArray(it.batchAllocations) ? it.batchAllocations : [];
+          if (allocs.length > 0) {
+            const totalItemPaise = Number(it.totalPaise ?? toPaise(it.total || 0));
+            const revSlices = allocateProRataPaise(
+              Math.max(0, totalItemPaise),
+              allocs.map((a: any) => Math.max(0, Number(a.quantity || 0)))
+            );
+            for (let idx = 0; idx < allocs.length; idx++) {
+              const alloc = allocs[idx];
+              const bId = String(alloc.batchId || '');
+              if (!bId || !batchIdSet.has(bId)) continue;
+              const q = Number(alloc.quantity || 0);
+              const uCost = Number(alloc.unitCostPaise ?? batchCostMap.get(bId) ?? 0);
+              const cogs = multiplyRatePaiseByQty(Math.max(0, uCost), Math.max(0, q));
+              addRealized(bId, revSlices[idx] || 0, cogs, q);
+            }
+          } else if (it.batchId && batchIdSet.has(String(it.batchId))) {
+            const bId = String(it.batchId);
+            const q = Number(it.baseQuantity ?? it.quantity ?? 0);
+            const uCost = batchCostMap.get(bId) ?? 0;
+            const cogs = Number(
+              it.costSnapshotPaise ?? multiplyRatePaiseByQty(Math.max(0, uCost), Math.max(0, q))
+            );
+            addRealized(bId, Number(it.totalPaise ?? toPaise(it.total || 0)), cogs, q);
+          }
+        }
+      }
 
       const productMap = new Map<string, any>();
       for (const p of products as any[]) productMap.set(String(p._id), p);
@@ -1017,11 +1082,14 @@ router.get(
         expensesByPo.set(key, (expensesByPo.get(key) || 0) + Number(exp.amountPaise ?? toPaise(exp.amount || 0)));
       }
 
+      const grsByPo = new Map<string, any[]>();
       const grIdsByPo = new Map<string, Set<string>>();
       for (const gr of receipts as any[]) {
         const key = String(gr.purchaseOrderId);
         if (!grIdsByPo.has(key)) grIdsByPo.set(key, new Set());
         grIdsByPo.get(key)!.add(String(gr._id));
+        if (!grsByPo.has(key)) grsByPo.set(key, []);
+        grsByPo.get(key)!.push(gr);
       }
 
       const catFilter = req.query.category ? String(req.query.category).trim().toLowerCase() : '';
@@ -1037,6 +1105,9 @@ router.get(
       let totalPoFreightExpensesPaise = 0;
       let totalProjectedGrossProfitPaise = 0;
       let totalProjectedRevenuePaise = 0;
+      let totalRealizedProfitPaise = 0;
+      let totalRealizedRevenuePaise = 0;
+      let totalRealizedCogsPaise = 0;
 
       for (const po of pos) {
         const poIdStr = String(po._id);
@@ -1044,6 +1115,7 @@ router.get(
         totalPoFreightExpensesPaise += poExpensesPaise;
         const poInvoices = (invoices as any[]).filter((inv) => String(inv.purchaseOrderId) === poIdStr);
         const poGrIds = grIdsByPo.get(poIdStr) || new Set<string>();
+        const poGrs = grsByPo.get(poIdStr) || [];
         const handledProdIds = new Set<string>();
 
         const buildAnalysisRow = (params: {
@@ -1140,28 +1212,93 @@ router.get(
 
           const landedCostPerPackagePaise = Math.round(landedCostPerUnitPaise * factor);
 
-          const mrpPerUnitPaise = Number(
-            prod?.mrpPaise ??
-              toPaise(prod?.mrp || 0) ??
-              (invLines[0]?.printedMrpPerPackagePaise ? Math.round(invLines[0].printedMrpPerPackagePaise / Math.max(1, factor)) : 0)
+          const normPricing = computeNormalizedProductPricing(prod || { packageType, packSize, unit: measurementUnit, baseStockUnit: measurementUnit });
+          const mrpPerPackagePaise = Number(
+            normPricing.mrpPerPackagePaise ??
+              (invLines[0]?.printedMrpPerPackagePaise || 0)
           );
-          const approvedSellingRatePaise = Number(prod?.approvedSellingRatePaise ?? toPaise(prod?.approvedSellingRate || 0));
-          const sellingRatePerPackagePaise = Math.round(approvedSellingRatePaise * factor);
+          const mrpPerUnitPaise = factor > 0 ? Math.round(mrpPerPackagePaise / factor) : mrpPerPackagePaise;
 
+          const sellingRateInclGstPerPackagePaise = Number(normPricing.sellingRateInclGstPerPackagePaise ?? 0);
+          const approvedSellingRatePaise =
+            factor > 0 ? Math.round(sellingRateInclGstPerPackagePaise / factor) : sellingRateInclGstPerPackagePaise;
+          const sellingRatePerPackagePaise = sellingRateInclGstPerPackagePaise;
+
+          const agreedGstPct = Number(poItem?.gstPercent ?? prod?.gstRate ?? 0);
+          const agreedTaxBasis = poItem?.taxBasis || prod?.rateTaxBasis || 'exclusive';
+          const agreedRateInclGstPerPackagePaise =
+            agreedTaxBasis === 'exclusive' && agreedGstPct > 0
+              ? Math.round((agreedRatePerPackagePaise * (100 + agreedGstPct)) / 100)
+              : agreedRatePerPackagePaise;
+
+          const actualGstPct = Number(invLines[0]?.gstPercent ?? agreedGstPct);
+          const actualTaxBasis = invLines[0]?.taxBasis || agreedTaxBasis;
+          const actualRateInclGstPerPackagePaise =
+            actualRatePerPackagePaise != null
+              ? (actualTaxBasis === 'exclusive' && actualGstPct > 0
+                  ? Math.round((actualRatePerPackagePaise * (100 + actualGstPct)) / 100)
+                  : actualRatePerPackagePaise)
+              : null;
+
+          const grossProfitPerPackagePaise =
+            sellingRatePerPackagePaise > 0 ? sellingRatePerPackagePaise - landedCostPerPackagePaise : 0;
           const grossProfitPerUnitPaise =
-            approvedSellingRatePaise > 0 ? approvedSellingRatePaise - landedCostPerUnitPaise : 0;
-          const grossProfitPerPackagePaise = Math.round(grossProfitPerUnitPaise * factor);
+            factor > 0 ? Math.round(grossProfitPerPackagePaise / factor) : grossProfitPerPackagePaise;
+
           const qtyForMarginBase = totalBatchQty > 0 ? totalBatchQty : postedReceivedPackages * factor;
-          const projectedSellingValuePaise = Math.round(qtyForMarginBase * approvedSellingRatePaise);
-          const projectedGrossProfitPaise = Math.round(qtyForMarginBase * grossProfitPerUnitPaise);
+          const qtyForMarginPkgs = factor > 0 ? qtyForMarginBase / factor : qtyForMarginBase;
+          const projectedSellingValuePaise = Math.round(qtyForMarginPkgs * sellingRatePerPackagePaise);
+          const projectedGrossProfitPaise = Math.round(qtyForMarginPkgs * grossProfitPerPackagePaise);
+
+          // Realized profit from actual posted sales referencing this PO's batches
+          let soldBaseQty = 0;
+          let realizedRevenuePaise = 0;
+          let realizedCogsPaise = 0;
+          for (const b of matchingBatches) {
+            const bId = String(b._id);
+            const r = realizedByBatchId.get(bId);
+            if (r && r.hits > 0) {
+              soldBaseQty += r.qtyBase;
+              realizedRevenuePaise += r.revenuePaise;
+              realizedCogsPaise += r.cogsPaise;
+            } else if (Number(b.soldQuantity || 0) > 0 && sellingRatePerPackagePaise > 0) {
+              const sQ = Number(b.soldQuantity);
+              soldBaseQty += sQ;
+              const estUnitRev = Math.round((sellingRatePerPackagePaise * sQ) / Math.max(1, factor));
+              const unitC = Number(b.landedCostPaise ?? b.purchaseRatePaise ?? 0);
+              realizedRevenuePaise += estUnitRev;
+              realizedCogsPaise += Math.round(unitC * sQ);
+            }
+          }
+          soldBaseQty = Math.round(soldBaseQty * 1_000_000) / 1_000_000;
+          const soldPackages = factor > 0 ? Math.round((soldBaseQty / factor) * 1_000_000) / 1_000_000 : soldBaseQty;
+          const realizedProfitPaise = realizedRevenuePaise - realizedCogsPaise;
+          const realizedMarginPercent =
+            realizedRevenuePaise > 0
+              ? Math.round((realizedProfitPaise / realizedRevenuePaise) * 10000) / 100
+              : 0;
+
           const grossMarginPercent =
-            approvedSellingRatePaise > 0
-              ? Math.round(((approvedSellingRatePaise - landedCostPerUnitPaise) / approvedSellingRatePaise) * 10000) / 100
+            sellingRatePerPackagePaise > 0
+              ? Math.round((grossProfitPerPackagePaise / sellingRatePerPackagePaise) * 10000) / 100
               : 0;
           const markupPercent =
-            landedCostPerUnitPaise > 0 && approvedSellingRatePaise > 0
-              ? Math.round(((approvedSellingRatePaise - landedCostPerUnitPaise) / landedCostPerUnitPaise) * 10000) / 100
+            landedCostPerPackagePaise > 0 && sellingRatePerPackagePaise > 0
+              ? Math.round((grossProfitPerPackagePaise / landedCostPerPackagePaise) * 10000) / 100
               : 0;
+
+          const invoiceNumbers = [
+            ...new Set([
+              ...invLines.map((l) => l.invoiceNumber).filter(Boolean),
+              ...poGrs.map((g: any) => g.supplierInvoiceNumber).filter(Boolean),
+              po.supplierInvoiceNumber,
+            ].filter(Boolean)),
+          ];
+          const receivedDate =
+            invLines.find((l) => l.receivedDate)?.receivedDate ??
+            matchingBatches.find((b) => b.purchaseDate)?.purchaseDate ??
+            poGrs.find((g: any) => g.receiptDate)?.receiptDate ??
+            null;
 
           const hasLineDiscrepancy =
             isUnexpectedProduct ||
@@ -1174,19 +1311,26 @@ router.get(
           totalPendingPackages += pendingPackages;
           totalAgreedPoValuePaise += expectedOrderLineTotalPaise;
           totalActualInvoiceValuePaise += actualInvoiceTotalPaise;
-          if (approvedSellingRatePaise > 0 && qtyForMarginBase > 0) {
+          if (sellingRatePerPackagePaise > 0 && qtyForMarginBase > 0) {
             totalProjectedGrossProfitPaise += projectedGrossProfitPaise;
             totalProjectedRevenuePaise += projectedSellingValuePaise;
           }
+          totalRealizedRevenuePaise += realizedRevenuePaise;
+          totalRealizedCogsPaise += realizedCogsPaise;
+          totalRealizedProfitPaise += realizedProfitPaise;
 
           rows.push({
             poId: poIdStr,
             poNumber: po.poNumber,
             poDate: po.orderDate || po.createdAt,
+            receivedDate,
+            invoiceNumber: invoiceNumbers.join(', '),
+            invoiceNumbers,
             poStatus: po.status,
             reconciliationStatus: invLines[0]?.lineStatus || po.reconciliationStatus || 'Pending',
             supplierName,
             companyName,
+            brandName: companyName,
             category,
             productId,
             productCode,
@@ -1200,8 +1344,12 @@ router.get(
             actualReceivedPackages: postedReceivedPackages,
             inReviewPackages,
             pendingPackages,
+            soldBaseQty,
+            soldPackages,
             agreedRatePerPackagePaise,
+            agreedRateInclGstPerPackagePaise,
             actualRatePerPackagePaise,
+            actualRateInclGstPerPackagePaise,
             rateVariancePerPackagePaise,
             expectedOrderLineTotalPaise,
             actualInvoiceTotalPaise,
@@ -1221,11 +1369,17 @@ router.get(
             landedCostPerUnitPaise,
             landedCostPerPackagePaise,
             mrpPaise: mrpPerUnitPaise,
+            mrpPerPackagePaise,
             approvedSellingRatePaise,
             sellingRatePerPackagePaise,
             grossProfitPerUnitPaise,
             grossProfitPerPackagePaise,
+            expectedProfitPaise: projectedGrossProfitPaise,
             projectedGrossProfitPaise,
+            realizedRevenuePaise,
+            realizedCogsPaise,
+            realizedProfitPaise,
+            realizedMarginPercent,
             grossMarginPercent,
             markupPercent,
             discrepancyFlags: [...new Set(invLines.flatMap((l) => l.discrepancyFlags || []))],
@@ -1238,7 +1392,7 @@ router.get(
           const matchingInvLines = poInvoices.flatMap((inv) =>
             (inv.items || [])
               .filter((l: any) => extractId(l.productId) === pid)
-              .map((l: any) => ({ ...l, reviewStatus: inv.reviewStatus, invoiceNumber: inv.invoiceNumber }))
+              .map((l: any) => ({ ...l, reviewStatus: inv.reviewStatus, invoiceNumber: inv.invoiceNumber, receivedDate: inv.receivedDate }))
           );
           buildAnalysisRow({ poItem, invLines: matchingInvLines, productId: pid, isUnexpectedProduct: false });
         }
@@ -1252,7 +1406,7 @@ router.get(
               const matchingInvLines = poInvoices.flatMap((iv) =>
                 (iv.items || [])
                   .filter((x: any) => extractId(x.productId) === pid)
-                  .map((x: any) => ({ ...x, reviewStatus: iv.reviewStatus, invoiceNumber: iv.invoiceNumber }))
+                  .map((x: any) => ({ ...x, reviewStatus: iv.reviewStatus, invoiceNumber: iv.invoiceNumber, receivedDate: iv.receivedDate }))
               );
               buildAnalysisRow({ invLines: matchingInvLines, productId: pid, isUnexpectedProduct: true });
             }
@@ -1264,6 +1418,10 @@ router.get(
       const weightedAvgMarginPercent =
         totalProjectedRevenuePaise > 0
           ? Math.round((totalProjectedGrossProfitPaise / totalProjectedRevenuePaise) * 10000) / 100
+          : 0;
+      const overallRealizedMarginPercent =
+        totalRealizedRevenuePaise > 0
+          ? Math.round((totalRealizedProfitPaise / totalRealizedRevenuePaise) * 10000) / 100
           : 0;
 
       res.json({
@@ -1280,8 +1438,13 @@ router.get(
           totalActualInvoiceValuePaise,
           totalReconciliationDiffPaise: totalActualInvoiceValuePaise - totalAgreedPoValuePaise,
           totalPoFreightExpensesPaise,
+          totalExpectedProfitPaise: totalProjectedGrossProfitPaise,
           totalProjectedGrossProfitPaise,
+          totalRealizedRevenuePaise,
+          totalRealizedCogsPaise,
+          totalRealizedProfitPaise,
           weightedAvgMarginPercent,
+          overallRealizedMarginPercent,
         },
         ...paged,
       });

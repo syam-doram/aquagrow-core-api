@@ -2,6 +2,7 @@ import mongoose from 'mongoose';
 import { Product, Batch } from '../db.js';
 import { StockMovement } from '../models/stockMovement.js';
 import { normaliseQuantity } from '../utils/unitConversion.js';
+import { computeBaseUnitsPerPackage, isPackageContainerUnit } from '../utils/packageConversion.js';
 import { fromPaise, multiplyRatePaiseByQty, toPaiseOptional } from '../utils/money.js';
 import { withTransaction } from '../utils/transaction.js';
 import { logAudit } from '../utils/auditLog.js';
@@ -167,13 +168,17 @@ export async function deductStockFEFO(params: DeductStockFefoParams) {
     throw new ErpError(404, 'PRODUCT_NOT_FOUND', `Product not found or inactive: ${productId}`);
   }
 
-  const baseQty = normaliseQuantity(
-    requestedQuantity,
-    requestedUnit || product.baseStockUnit,
-    product.packSize ?? undefined,
-    product.baseStockUnit,
-    product.unitConversions
-  );
+  const baseUnitsPerPackage = computeBaseUnitsPerPackage(product);
+  const effUnit = requestedUnit || product.baseStockUnit;
+  const baseQty = isPackageContainerUnit(effUnit, product.packageType)
+    ? Math.round(requestedQuantity * baseUnitsPerPackage * 1_000_000) / 1_000_000
+    : normaliseQuantity(
+        requestedQuantity,
+        effUnit,
+        product.packSize ?? undefined,
+        product.baseStockUnit,
+        product.unitConversions
+      );
   if (baseQty <= 0) {
     throw new ErpError(400, 'INVALID_QUANTITY', `Quantity must be positive for ${product.name}`);
   }
@@ -354,6 +359,7 @@ export async function deductStockFEFO(params: DeductStockFefoParams) {
   return {
     product: updatedProduct,
     baseQuantity: baseQty,
+    baseUnitsPerPackage,
     allocations: batchAllocations,
     costSnapshotPaise: totalCostSnapshotPaise,
     balanceBefore: currentStock,

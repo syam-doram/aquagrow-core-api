@@ -570,8 +570,9 @@ const ProductSchema = new mongoose.Schema({
   minStockAlert: { type: Number, default: 0, min: 0 },
   mrp: { type: Number },                     // Manufacturer Retail Price (₹)
   mrpPaise: { type: Number, min: 0 },
-  purchaseRate: { type: Number },            // confidential purchase rate per unit (₹)
+  purchaseRate: { type: Number },            // confidential purchase rate (₹)
   purchaseRatePaise: { type: Number, min: 0 },
+  pricingBasis: { type: String, enum: ['per_package', 'per_base_unit'] },
   rateTaxBasis: { type: String, enum: ['inclusive', 'exclusive'], default: 'inclusive' },
   gstRate: { type: Number, default: 0, min: 0, max: 100 }, // GST % e.g. 5, 12, 18
   gstInclusive: { type: Boolean, default: true },

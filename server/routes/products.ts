@@ -27,7 +27,7 @@ import { receiveStockIntoBatch } from '../services/inventoryService.js';
 import { CompanyMaster } from '../models/companyMaster.js';
 import { isValidPackageType, normalizePackageType } from '../utils/packageConversion.js';
 import { sendErpError } from '../services/erpErrors.js';
-import { evaluateProductBillingReadiness } from '../utils/productReadiness.js';
+import { evaluateProductBillingReadiness, computeNormalizedProductPricing } from '../utils/productReadiness.js';
 
 const TAX_CLASSIFICATION_VALUES = ['unverified', 'taxable', 'exempt', 'nil_rated', 'zero_rated'] as const;
 
@@ -579,6 +579,7 @@ router.post('/', requireAnyAdmin, requirePermission('products:create'), async (r
       mrpPaise,
       purchaseRate: purchaseRatePaise != null ? fromPaise(purchaseRatePaise) : undefined,
       purchaseRatePaise,
+      pricingBasis: req.body.pricingBasis === 'per_base_unit' ? 'per_base_unit' : 'per_package',
       rateTaxBasis: isFinancial && rateTaxBasis ? rateTaxBasis : 'inclusive',
       gstRate: resolvedGstRate,
       gstInclusive: gstInclusive ?? true,
@@ -631,7 +632,7 @@ router.put('/:id', requireAnyAdmin, requirePermission('products:edit'), async (r
     const allowedCatalogFields = [
       'company', 'companyId', 'brand', 'brandId', 'name', 'code', 'category', 'subcategory',
       'productType', 'hsnCode', 'packageType', 'packSize', 'unit', 'baseStockUnit', 'unitConversions',
-      'batchTracking', 'expiryTracking', 'minStockAlert', 'gstRate', 'gstInclusive', 'allowLooseSale',
+      'batchTracking', 'expiryTracking', 'minStockAlert', 'pricingBasis', 'gstRate', 'gstInclusive', 'allowLooseSale',
       'defaultScheme', 'isReturnable', 'returnPolicyNotes', 'image', 'usageInstructions',
       'sellingDiscountPercent', 'isActive',
     ] as const;
@@ -760,9 +761,24 @@ router.put('/:id/selling-price', requireAnyAdmin, requirePermission('products:pr
     if (!effectiveMrpPaise || effectiveMrpPaise <= 0) {
       return res.status(400).json({ error: 'A positive MRP is required before approving selling price' });
     }
-    if (sellingPaise > effectiveMrpPaise) {
+    const candidateDoc = {
+      ...(typeof existing.toObject === 'function' ? existing.toObject() : existing),
+      mrpPaise: effectiveMrpPaise,
+      mrp: fromPaise(effectiveMrpPaise),
+      approvedSellingRatePaise: sellingPaise,
+      approvedSellingRate: fromPaise(sellingPaise),
+      ...(req.body.pricingBasis !== undefined ? { pricingBasis: req.body.pricingBasis } : {}),
+      ...(gstRate !== undefined ? { gstRate: Number(gstRate) } : {}),
+      ...(gstInclusive !== undefined ? { gstInclusive: Boolean(gstInclusive) } : {}),
+    };
+    const normCheck = computeNormalizedProductPricing(candidateDoc);
+    if (
+      normCheck.mrpPerPackagePaise != null &&
+      normCheck.sellingRateInclGstPerPackagePaise != null &&
+      normCheck.sellingRateInclGstPerPackagePaise > normCheck.mrpPerPackagePaise
+    ) {
       return res.status(400).json({
-        error: 'approvedSellingRate cannot exceed MRP',
+        error: 'Approved GST-inclusive selling rate per package cannot exceed MRP',
         code: 'SELLING_RATE_EXCEEDS_MRP',
       });
     }
@@ -770,6 +786,9 @@ router.put('/:id/selling-price', requireAnyAdmin, requirePermission('products:pr
     const updates: any = {
       approvedSellingRate: fromPaise(sellingPaise),
       approvedSellingRatePaise: sellingPaise,
+      ...(req.body.pricingBasis === 'per_base_unit' || req.body.pricingBasis === 'per_package'
+        ? { pricingBasis: req.body.pricingBasis }
+        : {}),
     };
     if (sellingDiscountPercent != null) updates.sellingDiscountPercent = Number(sellingDiscountPercent);
     if (mrp != null) {
