@@ -560,8 +560,9 @@ const ProductSchema = new mongoose.Schema({
   category: { type: String, enum: ['Feed', 'Medicine', 'Mineral', 'Minerals', 'Probiotic', 'Disinfectant', 'Chemical', 'Equipment', 'IoT', 'Packaging', 'Other'], required: true },
   productType: { type: String },             // type/subcategory
   hsnCode: { type: String },                 // HSN code for GST compliance
+  packageType: { type: String, enum: ['Bag', 'Bottle', 'Packet', 'Box', 'Can', 'Piece'], default: 'Bag' },
   packSize: { type: Number },                // e.g., 25 for 25kg bag
-  unit: { type: String },                    // e.g., 'kg', 'bag', 'bottle'
+  unit: { type: String },                    // e.g., 'kg', 'g', 'L', 'ml', 'pcs'
   baseStockUnit: { type: String, required: true }, // unit used for stock accounting, e.g., 'kg'
   unitConversions: [{ unit: String, factorToBase: Number }],
   batchTracking: { type: Boolean, default: false },
@@ -569,8 +570,9 @@ const ProductSchema = new mongoose.Schema({
   minStockAlert: { type: Number, default: 0, min: 0 },
   mrp: { type: Number },                     // Manufacturer Retail Price (₹)
   mrpPaise: { type: Number, min: 0 },
-  purchaseRate: { type: Number },            // confidential purchase rate per unit (₹)
+  purchaseRate: { type: Number },            // confidential purchase rate (₹)
   purchaseRatePaise: { type: Number, min: 0 },
+  pricingBasis: { type: String, enum: ['per_package', 'per_base_unit'] },
   rateTaxBasis: { type: String, enum: ['inclusive', 'exclusive'], default: 'inclusive' },
   gstRate: { type: Number, default: 0, min: 0, max: 100 }, // GST % e.g. 5, 12, 18
   gstInclusive: { type: Boolean, default: true },

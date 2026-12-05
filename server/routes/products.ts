@@ -24,8 +24,10 @@ import { fromPaise, toPaise, toPaiseOptional } from '../utils/money.js';
 import { normaliseQuantity } from '../utils/unitConversion.js';
 import { withTransaction } from '../utils/transaction.js';
 import { receiveStockIntoBatch } from '../services/inventoryService.js';
+import { CompanyMaster } from '../models/companyMaster.js';
+import { isValidPackageType, normalizePackageType } from '../utils/packageConversion.js';
 import { sendErpError } from '../services/erpErrors.js';
-import { evaluateProductBillingReadiness } from '../utils/productReadiness.js';
+import { evaluateProductBillingReadiness, computeNormalizedProductPricing } from '../utils/productReadiness.js';
 
 const TAX_CLASSIFICATION_VALUES = ['unverified', 'taxable', 'exempt', 'nil_rated', 'zero_rated'] as const;
 
@@ -463,6 +465,7 @@ router.post('/', requireAnyAdmin, requirePermission('products:create'), async (r
       subcategory,
       productType,
       hsnCode,
+      packageType,
       packSize,
       unit,
       baseStockUnit,
@@ -492,11 +495,38 @@ router.post('/', requireAnyAdmin, requirePermission('products:create'), async (r
       sellingDiscountPercent,
     } = req.body;
 
-    if (!company || !name || !code || !category || !baseStockUnit) {
-      return res.status(400).json({ error: 'company, name, code, category, baseStockUnit are required' });
+    let resolvedCompanyName = company ? String(company).trim() : '';
+    const validCompanyId = companyId && mongoose.Types.ObjectId.isValid(companyId) ? companyId : undefined;
+    const validBrandId = brandId && mongoose.Types.ObjectId.isValid(brandId) ? brandId : undefined;
+    if (!resolvedCompanyName && (validBrandId || validCompanyId)) {
+      const compDoc: any = await CompanyMaster.findById(validBrandId || validCompanyId).select('name').lean();
+      if (compDoc?.name) resolvedCompanyName = String(compDoc.name).trim();
     }
 
-    const existing = await Product.findOne({ code: String(code).trim() });
+    const resolvedPackageType = packageType ? String(packageType).trim() : normalizePackageType(undefined, unit || baseStockUnit);
+    if (packageType && !isValidPackageType(resolvedPackageType)) {
+      return res.status(400).json({ error: 'packageType must be one of: Bag, Bottle, Packet, Box, Can, Piece' });
+    }
+
+    const resolvedBaseStockUnit =
+      (baseStockUnit && String(baseStockUnit).trim()) ||
+      (unit && String(unit).trim()) ||
+      resolvedPackageType.toLowerCase();
+
+    const resolvedName = name ? String(name).trim() : '';
+    if (!resolvedCompanyName || !resolvedName || !category) {
+      return res.status(400).json({ error: 'company (or companyId/brandId), name, and category are required' });
+    }
+
+    const generatedCode =
+      code && String(code).trim()
+        ? String(code).trim().toUpperCase()
+        : `${resolvedCompanyName.replace(/[^A-Za-z0-9]/g, '').slice(0, 4).toUpperCase() || 'SKU'}-${resolvedName
+            .replace(/[^A-Za-z0-9]/g, '')
+            .slice(0, 6)
+            .toUpperCase()}-${Date.now().toString(36).toUpperCase().slice(-4)}`;
+
+    const existing = await Product.findOne({ code: generatedCode });
     if (existing) return res.status(409).json({ error: 'Product code already exists' });
 
     const isFinancial = isFinancialAuthorized(req.user?.role);
@@ -519,10 +549,10 @@ router.post('/', requireAnyAdmin, requirePermission('products:create'), async (r
     // Note: Opening stock must be initialized via explicit approved Batch/OpeningStock workflow, not arbitrary field overwrite.
     const product = await Product.create({
       tenantId: req.user.tenantId || 'shop',
-      companyId: companyId && mongoose.Types.ObjectId.isValid(companyId) ? companyId : undefined,
-      company: String(company).trim(),
+      companyId: validCompanyId,
+      company: resolvedCompanyName,
       brand: brand ? String(brand).trim() : undefined,
-      brandId: brandId && mongoose.Types.ObjectId.isValid(brandId) ? brandId : undefined,
+      brandId: validBrandId,
       preferredSupplierId:
         isFinancial && preferredSupplierId && mongoose.Types.ObjectId.isValid(preferredSupplierId)
           ? preferredSupplierId
@@ -531,15 +561,16 @@ router.post('/', requireAnyAdmin, requirePermission('products:create'), async (r
         isFinancial && Array.isArray(supplierIds)
           ? supplierIds.filter((s: any) => mongoose.Types.ObjectId.isValid(String(s)))
           : [],
-      name: String(name).trim(),
-      code: String(code).trim(),
+      name: resolvedName,
+      code: generatedCode,
       category,
       subcategory: subcategory ? String(subcategory).trim() : undefined,
       productType,
       hsnCode: hsnCode ? String(hsnCode).trim() : undefined,
-      packSize,
-      unit,
-      baseStockUnit,
+      packageType: resolvedPackageType,
+      packSize: packSize != null && Number(packSize) > 0 ? Number(packSize) : undefined,
+      unit: unit ? String(unit).trim() : resolvedBaseStockUnit,
+      baseStockUnit: resolvedBaseStockUnit,
       unitConversions: Array.isArray(unitConversions) ? unitConversions : [],
       batchTracking: batchTracking ?? false,
       expiryTracking: expiryTracking ?? false,
@@ -548,6 +579,7 @@ router.post('/', requireAnyAdmin, requirePermission('products:create'), async (r
       mrpPaise,
       purchaseRate: purchaseRatePaise != null ? fromPaise(purchaseRatePaise) : undefined,
       purchaseRatePaise,
+      pricingBasis: req.body.pricingBasis === 'per_base_unit' ? 'per_base_unit' : 'per_package',
       rateTaxBasis: isFinancial && rateTaxBasis ? rateTaxBasis : 'inclusive',
       gstRate: resolvedGstRate,
       gstInclusive: gstInclusive ?? true,
@@ -599,11 +631,15 @@ router.put('/:id', requireAnyAdmin, requirePermission('products:edit'), async (r
 
     const allowedCatalogFields = [
       'company', 'companyId', 'brand', 'brandId', 'name', 'code', 'category', 'subcategory',
-      'productType', 'hsnCode', 'packSize', 'unit', 'baseStockUnit', 'unitConversions',
-      'batchTracking', 'expiryTracking', 'minStockAlert', 'gstRate', 'gstInclusive', 'allowLooseSale',
+      'productType', 'hsnCode', 'packageType', 'packSize', 'unit', 'baseStockUnit', 'unitConversions',
+      'batchTracking', 'expiryTracking', 'minStockAlert', 'pricingBasis', 'gstRate', 'gstInclusive', 'allowLooseSale',
       'defaultScheme', 'isReturnable', 'returnPolicyNotes', 'image', 'usageInstructions',
       'sellingDiscountPercent', 'isActive',
     ] as const;
+
+    if (req.body.packageType !== undefined && !isValidPackageType(String(req.body.packageType).trim())) {
+      return res.status(400).json({ error: 'packageType must be one of: Bag, Bottle, Packet, Box, Can, Piece' });
+    }
 
     const updates: Record<string, any> = {};
     for (const field of allowedCatalogFields) {
@@ -725,9 +761,24 @@ router.put('/:id/selling-price', requireAnyAdmin, requirePermission('products:pr
     if (!effectiveMrpPaise || effectiveMrpPaise <= 0) {
       return res.status(400).json({ error: 'A positive MRP is required before approving selling price' });
     }
-    if (sellingPaise > effectiveMrpPaise) {
+    const candidateDoc = {
+      ...(typeof existing.toObject === 'function' ? existing.toObject() : existing),
+      mrpPaise: effectiveMrpPaise,
+      mrp: fromPaise(effectiveMrpPaise),
+      approvedSellingRatePaise: sellingPaise,
+      approvedSellingRate: fromPaise(sellingPaise),
+      ...(req.body.pricingBasis !== undefined ? { pricingBasis: req.body.pricingBasis } : {}),
+      ...(gstRate !== undefined ? { gstRate: Number(gstRate) } : {}),
+      ...(gstInclusive !== undefined ? { gstInclusive: Boolean(gstInclusive) } : {}),
+    };
+    const normCheck = computeNormalizedProductPricing(candidateDoc);
+    if (
+      normCheck.mrpPerPackagePaise != null &&
+      normCheck.sellingRateInclGstPerPackagePaise != null &&
+      normCheck.sellingRateInclGstPerPackagePaise > normCheck.mrpPerPackagePaise
+    ) {
       return res.status(400).json({
-        error: 'approvedSellingRate cannot exceed MRP',
+        error: 'Approved GST-inclusive selling rate per package cannot exceed MRP',
         code: 'SELLING_RATE_EXCEEDS_MRP',
       });
     }
@@ -735,6 +786,9 @@ router.put('/:id/selling-price', requireAnyAdmin, requirePermission('products:pr
     const updates: any = {
       approvedSellingRate: fromPaise(sellingPaise),
       approvedSellingRatePaise: sellingPaise,
+      ...(req.body.pricingBasis === 'per_base_unit' || req.body.pricingBasis === 'per_package'
+        ? { pricingBasis: req.body.pricingBasis }
+        : {}),
     };
     if (sellingDiscountPercent != null) updates.sellingDiscountPercent = Number(sellingDiscountPercent);
     if (mrp != null) {

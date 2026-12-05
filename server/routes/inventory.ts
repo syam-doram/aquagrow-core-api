@@ -23,6 +23,7 @@ import {
 } from '../utils/serializer.js';
 import { fromPaise, multiplyRatePaiseByQty, toPaise, toPaiseOptional } from '../utils/money.js';
 import { normaliseQuantity } from '../utils/unitConversion.js';
+import { computeBaseUnitsPerPackage, isPackageContainerUnit } from '../utils/packageConversion.js';
 import { withTransaction } from '../utils/transaction.js';
 import { logAudit } from '../utils/auditLog.js';
 import {
@@ -54,7 +55,7 @@ router.get('/batches', requirePermission('products:view'), async (req: any, res)
     }
 
     const batches = await Batch.find(filter)
-      .populate('productId', 'name code company baseStockUnit category')
+      .populate('productId', 'name code company baseStockUnit category packageType packSize unit pricingBasis allowLooseSale unitConversions')
       .sort({ expiryDate: 1, createdAt: 1 })
       .limit(Math.min(500, Number(req.query.limit) || 200));
 
@@ -92,15 +93,25 @@ router.post('/opening-stock', requireAnyAdmin, requirePermission('products:creat
       const prod: any = await Product.findById(productId).session(session);
       if (!prod) throw Object.assign(new Error('Product not found'), { statusCode: 404 });
 
-      const baseQty = normaliseQuantity(
-        Number(quantity),
-        unit || prod.baseStockUnit,
-        prod.packSize ?? undefined,
-        prod.baseStockUnit,
-        prod.unitConversions
-      );
+      const factor = computeBaseUnitsPerPackage(prod);
+      const effUnit = unit || prod.packageType || prod.baseStockUnit;
+      const isPkgUnit = isPackageContainerUnit(effUnit, prod.packageType);
+      const baseQty = isPkgUnit
+        ? Math.round(Number(quantity) * factor * 1_000_000) / 1_000_000
+        : normaliseQuantity(
+            Number(quantity),
+            effUnit,
+            prod.packSize ?? undefined,
+            prod.baseStockUnit,
+            prod.unitConversions
+          );
       const mrpPaise = toPaiseOptional(mrp) ?? prod.mrpPaise;
-      const purchaseRatePaise = isFinancial ? toPaiseOptional(purchaseRate) : undefined;
+      const rawPurchasePaise = isFinancial ? toPaiseOptional(purchaseRate) : undefined;
+      const purchaseRateBasis = req.body.rateBasis === 'per_base_unit' ? 'per_base_unit' : 'per_package';
+      const purchaseRatePaise =
+        rawPurchasePaise != null && (purchaseRateBasis === 'per_package' || isPkgUnit) && factor > 0
+          ? Math.round(rawPurchasePaise / factor)
+          : rawPurchasePaise;
       const refId = new mongoose.Types.ObjectId();
 
       const resBatch = await receiveStockIntoBatch({

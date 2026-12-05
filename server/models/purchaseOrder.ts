@@ -4,10 +4,20 @@ import mongoose from 'mongoose';
 
 const PurchaseOrderItemSchema = new mongoose.Schema(
   {
+    companyId:          { type: mongoose.Schema.Types.ObjectId, ref: 'CompanyMaster' },
+    brandId:            { type: mongoose.Schema.Types.ObjectId, ref: 'CompanyMaster' },
     productId:          { type: mongoose.Schema.Types.ObjectId, ref: 'Product', required: true },
+    productCode:        { type: String },
     productName:        { type: String },
     brandName:          { type: String },
+    category:           { type: String },
+    packageType:        { type: String, enum: ['Bag', 'Bottle', 'Packet', 'Box', 'Can', 'Piece'], default: 'Bag' },
+    packSize:           { type: Number },
+    measurementUnit:    { type: String },
+    baseUnitsPerPackage:{ type: Number, default: 1 },
     unit:               { type: String },
+    orderedPackages:    { type: Number, min: 0.001 },
+    receivedPackages:   { type: Number, default: 0, min: 0 },
     orderedQty:         { type: Number, required: true, min: 0.001 },
     freeQty:            { type: Number, default: 0, min: 0 },
     schemeDescription:  { type: String },
@@ -18,6 +28,8 @@ const PurchaseOrderItemSchema = new mongoose.Schema(
     rejectedQty:        { type: Number, default: 0, min: 0 },
     rate:               { type: Number },
     ratePaise:          { type: Number, min: 0 },
+    ratePerPackage:     { type: Number },
+    ratePerPackagePaise:{ type: Number, min: 0 },
     taxBasis:           { type: String, enum: ['inclusive', 'exclusive'], default: 'exclusive' },
     discountPercent:    { type: Number, default: 0, min: 0, max: 100 },
     discountAmountPaise:{ type: Number, default: 0, min: 0 },
@@ -120,6 +132,12 @@ const PurchaseOrderSchema = new mongoose.Schema(
     paidAmount:               { type: Number, default: 0 },
     paidAmountPaise:          { type: Number, default: 0, min: 0 },
     balancePaise:             { type: Number, default: 0, min: 0 },
+    reconciliationStatus: {
+      type: String,
+      enum: ['Pending', 'Partially Received', 'Matched', 'Discrepancy', 'Completed'],
+      default: 'Pending',
+    },
+    hasUnresolvedDiscrepancies: { type: Boolean, default: false },
     idempotencyKey:           { type: String, sparse: true, unique: true },
   },
   { timestamps: true, collection: 'purchaseorders' }

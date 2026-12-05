@@ -1,4 +1,135 @@
 import { toPaiseOptional } from './money.js';
+import { computeBaseUnitsPerPackage } from './packageConversion.js';
+
+export type PricingBasis = 'per_package' | 'per_base_unit';
+
+export interface NormalizedProductPricing {
+  pricingBasis: PricingBasis;
+  baseUnitsPerPackage: number;
+  gstRate: number;
+  purchaseTaxBasis: 'inclusive' | 'exclusive';
+  sellingTaxBasis: 'inclusive' | 'exclusive';
+  mrpPerPackagePaise: number | null;
+  mrpPerBaseUnitPaise: number | null;
+  purchaseRatePerPackagePaise: number | null;
+  purchaseRateInclGstPerPackagePaise: number | null;
+  purchaseRateExclGstPerPackagePaise: number | null;
+  sellingRatePerPackagePaise: number | null;
+  sellingRateInclGstPerPackagePaise: number | null;
+  sellingRateExclGstPerPackagePaise: number | null;
+  sellingRatePerBaseUnitPaise: number | null;
+  wholesaleExceedsMrp: boolean;
+}
+
+/**
+ * Normalizes MRP, wholesale purchase rate, and approved selling rate onto the
+ * SAME package and tax basis so comparisons, margin math, and billing remain consistent.
+ *
+ * Package-based pricing ('per_package') is the default across Shop ERP unless explicitly 'per_base_unit'.
+ */
+export function computeNormalizedProductPricing(product: any): NormalizedProductPricing {
+  const baseUnitsPerPackage = computeBaseUnitsPerPackage({
+    packageType: product?.packageType,
+    packSize: product?.packSize,
+    unit: product?.unit || product?.baseStockUnit,
+    baseStockUnit: product?.baseStockUnit,
+    unitConversions: product?.unitConversions,
+  });
+  const pricingBasis: PricingBasis =
+    product?.pricingBasis === 'per_base_unit' ? 'per_base_unit' : 'per_package';
+
+  const gstNum = product?.gstRate != null && Number.isFinite(Number(product.gstRate))
+    ? Math.max(0, Number(product.gstRate))
+    : 0;
+  const purchaseTaxBasis: 'inclusive' | 'exclusive' =
+    product?.rateTaxBasis === 'exclusive' ? 'exclusive' : 'inclusive';
+  const sellingTaxBasis: 'inclusive' | 'exclusive' =
+    product?.gstInclusive === false ? 'exclusive' : 'inclusive';
+
+  const rawMrpPaise =
+    product?.mrpPaise != null ? Number(product.mrpPaise) : toPaiseOptional(product?.mrp) ?? null;
+  const rawSellPaise =
+    product?.approvedSellingRatePaise != null
+      ? Number(product.approvedSellingRatePaise)
+      : toPaiseOptional(product?.approvedSellingRate) ?? null;
+  const rawPurchasePaise =
+    product?.purchaseRatePaise != null
+      ? Number(product.purchaseRatePaise)
+      : toPaiseOptional(product?.purchaseRate) ?? null;
+
+  const mrpPerPackagePaise = rawMrpPaise;
+  const mrpPerBaseUnitPaise =
+    rawMrpPaise != null && baseUnitsPerPackage > 0 ? Math.round(rawMrpPaise / baseUnitsPerPackage) : rawMrpPaise;
+
+  const convertToInclusive = (paise: number, basis: 'inclusive' | 'exclusive') => {
+    if (basis === 'exclusive' && gstNum > 0) {
+      return Math.round((paise * (100 + gstNum)) / 100);
+    }
+    return paise;
+  };
+  const convertToExclusive = (paise: number, basis: 'inclusive' | 'exclusive') => {
+    if (basis === 'inclusive' && gstNum > 0) {
+      return Math.round((paise * 100) / (100 + gstNum));
+    }
+    return paise;
+  };
+
+  let sellingRatePerPackagePaise: number | null = null;
+  let sellingRatePerBaseUnitPaise: number | null = null;
+  if (rawSellPaise != null) {
+    if (pricingBasis === 'per_base_unit') {
+      sellingRatePerBaseUnitPaise = rawSellPaise;
+      sellingRatePerPackagePaise = Math.round(rawSellPaise * baseUnitsPerPackage);
+    } else {
+      sellingRatePerPackagePaise = rawSellPaise;
+      sellingRatePerBaseUnitPaise =
+        baseUnitsPerPackage > 0 ? Math.round(rawSellPaise / baseUnitsPerPackage) : rawSellPaise;
+    }
+  }
+
+  let purchaseRatePerPackagePaise: number | null = null;
+  if (rawPurchasePaise != null) {
+    purchaseRatePerPackagePaise =
+      pricingBasis === 'per_base_unit'
+        ? Math.round(rawPurchasePaise * baseUnitsPerPackage)
+        : rawPurchasePaise;
+  }
+
+  const sellingRateInclGstPerPackagePaise =
+    sellingRatePerPackagePaise != null ? convertToInclusive(sellingRatePerPackagePaise, sellingTaxBasis) : null;
+  const sellingRateExclGstPerPackagePaise =
+    sellingRatePerPackagePaise != null ? convertToExclusive(sellingRatePerPackagePaise, sellingTaxBasis) : null;
+
+  const purchaseRateInclGstPerPackagePaise =
+    purchaseRatePerPackagePaise != null ? convertToInclusive(purchaseRatePerPackagePaise, purchaseTaxBasis) : null;
+  const purchaseRateExclGstPerPackagePaise =
+    purchaseRatePerPackagePaise != null ? convertToExclusive(purchaseRatePerPackagePaise, purchaseTaxBasis) : null;
+
+  const wholesaleExceedsMrp = Boolean(
+    mrpPerPackagePaise != null &&
+      mrpPerPackagePaise > 0 &&
+      purchaseRateInclGstPerPackagePaise != null &&
+      purchaseRateInclGstPerPackagePaise > mrpPerPackagePaise
+  );
+
+  return {
+    pricingBasis,
+    baseUnitsPerPackage,
+    gstRate: gstNum,
+    purchaseTaxBasis,
+    sellingTaxBasis,
+    mrpPerPackagePaise,
+    mrpPerBaseUnitPaise,
+    purchaseRatePerPackagePaise,
+    purchaseRateInclGstPerPackagePaise,
+    purchaseRateExclGstPerPackagePaise,
+    sellingRatePerPackagePaise,
+    sellingRateInclGstPerPackagePaise,
+    sellingRateExclGstPerPackagePaise,
+    sellingRatePerBaseUnitPaise,
+    wholesaleExceedsMrp,
+  };
+}
 
 export interface ProductBillingError {
   code:
@@ -16,6 +147,7 @@ export interface ProductConfigReadiness {
   mrpPaise: number | null;
   approvedSellingRatePaise: number | null;
   purchaseRatePaise: number | null;
+  pricing: NormalizedProductPricing;
   billingEligible: boolean;
   sellableNow: boolean;
   billingErrors: ProductBillingError[];
@@ -31,13 +163,15 @@ const APPROVED_ZERO_GST_STATUSES = new Set(['exempt', 'nil_rated', 'zero_rated']
  * Evaluates whether a Product has valid, complete required pricing & verified tax config
  * for billing and computes non-mutating Admin review flags.
  *
- * Strictly does NOT treat unverified default gstRate=0 as an approved tax classification.
+ * Strictly compares MRP and approved selling rate on the SAME package + GST-inclusive basis,
+ * and does NOT treat unverified default gstRate=0 as an approved tax classification.
  */
 export function evaluateProductBillingReadiness(
   product: any,
   options: { checkStock?: boolean } = {}
 ): ProductConfigReadiness {
   const name = product?.name || product?.code || 'Product';
+  const pricing = computeNormalizedProductPricing(product);
   const mrpPaise =
     product?.mrpPaise != null ? Number(product.mrpPaise) : toPaiseOptional(product?.mrp) ?? null;
   const approvedSellingRatePaise =
@@ -74,14 +208,14 @@ export function evaluateProductBillingReadiness(
   }
 
   if (
-    mrpPaise != null &&
-    mrpPaise > 0 &&
-    approvedSellingRatePaise != null &&
-    approvedSellingRatePaise > mrpPaise
+    pricing.mrpPerPackagePaise != null &&
+    pricing.mrpPerPackagePaise > 0 &&
+    pricing.sellingRateInclGstPerPackagePaise != null &&
+    pricing.sellingRateInclGstPerPackagePaise > pricing.mrpPerPackagePaise
   ) {
     billingErrors.push({
       code: 'SELLING_RATE_EXCEEDS_MRP',
-      message: `Product "${name}" (${product?.code || product?._id}) has approved selling rate above MRP. Admin pricing correction required.`,
+      message: `Product "${name}" (${product?.code || product?._id}) has GST-inclusive package selling rate above MRP. Admin pricing correction required.`,
     });
     adminReviewFlags.push('SELLING_RATE_EXCEEDS_MRP');
   }
@@ -130,6 +264,7 @@ export function evaluateProductBillingReadiness(
     mrpPaise,
     approvedSellingRatePaise,
     purchaseRatePaise,
+    pricing,
     billingEligible: billingErrors.length === 0,
     sellableNow: billingErrors.length === 0 && stockQty > 0,
     billingErrors,
