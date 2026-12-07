@@ -354,14 +354,181 @@ router.get('/:id/print', requireAnyAdmin, requirePermission('purchases:view'), a
     const po: any = await PurchaseOrder.findById(req.params.id).populate('supplierId');
     if (!po) return res.status(404).json({ error: 'Purchase order not found' });
 
-    const buyerEntity = await CompanyMaster.findOne({ recordType: 'shop_entity', isActive: true }).sort({ isDefault: -1 });
     const role = req.user?.role;
+    const financialOk = isFinancialAuthorized(role);
+
+    const [buyerEntity, poCompanyEntity, goodsReceipts, shipments, expenses] = await Promise.all([
+      CompanyMaster.findOne({ recordType: 'shop_entity', isActive: true }).sort({ isDefault: -1 }),
+      po.companyId && !po.companyName
+        ? CompanyMaster.findById(po.companyId).select('name shortName code').catch(() => null)
+        : Promise.resolve(null),
+      GoodsReceipt.find({ purchaseOrderId: po._id }).sort({ receiptDate: -1 }),
+      PurchaseShipment.find({ purchaseOrderId: po._id }).sort({ createdAt: -1 }),
+      PurchaseExpense.find({ purchaseOrderId: po._id }).sort({ expenseDate: -1 }),
+    ]);
+
+    const serializedPo = serializePurchaseOrder(po, role);
+    if (!serializedPo.companyName && poCompanyEntity?.name) {
+      serializedPo.companyName = poCompanyEntity.name;
+    }
+
+    const serializedGrs = (goodsReceipts || []).map((gr: any) => serializeGoodsReceipt(gr, role));
+    const serializedShipments = (shipments || []).map((s: any) => serializePurchaseShipment(s));
+    const safeExpenses = financialOk
+      ? (expenses || []).map((e: any) => serializePurchaseExpense(e, role))
+      : [];
+
+    const resolvedReceivedDate =
+      serializedPo.receivedDate ||
+      serializedPo.grnCompletedAt ||
+      serializedGrs[0]?.receiptDate ||
+      serializedGrs[0]?.createdAt ||
+      null;
+    if (resolvedReceivedDate && !serializedPo.receivedDate) {
+      serializedPo.receivedDate = resolvedReceivedDate;
+    }
+
+    const latestShipment = serializedShipments[0] || null;
+    const expWithVehicle = (expenses || []).find(
+      (e: any) =>
+        e?.vehicleDetails &&
+        (e.vehicleDetails.vehicleNumber ||
+          e.vehicleDetails.driverName ||
+          e.vehicleDetails.driverPhone ||
+          e.vehicleDetails.ownership ||
+          e.vehicleDetails.vehicleType ||
+          e.vehicleDetails.from ||
+          e.vehicleDetails.to)
+    );
+    const expVehicle = expWithVehicle?.vehicleDetails;
+
+    const vehicleDetails = {
+      ownership: latestShipment?.ownership || po.vehicleDetails?.ownership || expVehicle?.ownership || null,
+      vehicleType: latestShipment?.vehicleType || po.vehicleDetails?.vehicleType || expVehicle?.vehicleType || null,
+      vehicleNumber: latestShipment?.vehicleNumber || po.vehicleDetails?.vehicleNumber || expVehicle?.vehicleNumber || null,
+      driverName: latestShipment?.driverName || po.vehicleDetails?.driverName || expVehicle?.driverName || null,
+      driverPhone: latestShipment?.driverPhone || po.vehicleDetails?.driverPhone || expVehicle?.driverPhone || null,
+    };
+    const hasVehicleDetails = Object.values(vehicleDetails).some(Boolean);
+
+    const logistics = {
+      shipmentNumber: latestShipment?.shipmentNumber || null,
+      logisticsStatus: latestShipment?.logisticsStatus || po.logisticsStatus || 'awaiting_loading',
+      supplierLoadingLocation:
+        latestShipment?.supplierLoadingLocation || po.supplierLoadingLocation || expVehicle?.from || null,
+      shopUnloadingLocation:
+        latestShipment?.shopUnloadingLocation || po.shopUnloadingLocation || expVehicle?.to || null,
+      loadingAt: latestShipment?.loadingAt || po.loadedAt || null,
+      dispatchedAt: latestShipment?.dispatchedAt || po.dispatchedAt || null,
+      arrivedAt: latestShipment?.arrivedAt || po.arrivedAt || null,
+      unloadedAt: latestShipment?.unloadedAt || po.unloadedAt || null,
+      grnCompletedAt: latestShipment?.grnCompletedAt || po.grnCompletedAt || null,
+      notes: latestShipment?.notes || null,
+      vehicleDetails: hasVehicleDetails ? vehicleDetails : null,
+    };
+
+    let totals: any = undefined;
+    if (financialOk) {
+      const poItems = Array.isArray(po.items) ? po.items : [];
+      const itemsSubtotalFallbackPaise = poItems.reduce((sum: number, it: any) => {
+        const taxable = Number(it.taxableAmountPaise ?? 0);
+        if (taxable > 0) return sum + taxable;
+        const total = Number(it.totalAmountPaise ?? toPaise(it.totalAmount || 0));
+        const gst = Number(it.gstAmountPaise ?? 0);
+        return sum + Math.max(0, total - gst);
+      }, 0);
+      const itemsGstFallbackPaise = poItems.reduce(
+        (sum: number, it: any) => sum + Number(it.gstAmountPaise ?? 0),
+        0
+      );
+      const itemsTotalFallbackPaise = poItems.reduce(
+        (sum: number, it: any) => sum + Number(it.totalAmountPaise ?? toPaise(it.totalAmount || 0)),
+        0
+      );
+
+      const subtotalPaise =
+        Number(po.subtotalPaise ?? 0) > 0 ? Number(po.subtotalPaise) : itemsSubtotalFallbackPaise;
+      const itemDiscountTotalPaise = Number(po.itemDiscountTotalPaise ?? 0);
+      const orderDiscountPercent = Number(po.orderDiscountPercent ?? 0);
+      const orderDiscountPaise = Number(po.orderDiscountPaise ?? 0);
+      const gstTotalPaise = po.gstTotalPaise != null ? Number(po.gstTotalPaise) : itemsGstFallbackPaise;
+      const totalExpectedAmountPaise = Number(
+        po.totalExpectedAmountPaise ??
+          (po.totalExpectedAmount != null ? toPaise(po.totalExpectedAmount) : itemsTotalFallbackPaise)
+      );
+      const grSumPaise = (goodsReceipts || []).reduce(
+        (sum: number, gr: any) => sum + Number(gr.totalExpectedCostPaise ?? 0),
+        0
+      );
+      const totalReceivedAmountPaise = Number(
+        po.totalReceivedAmountPaise ??
+          (po.totalReceivedAmount != null ? toPaise(po.totalReceivedAmount) : grSumPaise)
+      );
+      const totalExpensesPaise = (expenses || []).reduce(
+        (sum: number, e: any) => sum + Number(e.amountPaise ?? toPaise(e.amount || 0)),
+        0
+      );
+      const allocatedExpenseTotalPaise = Number(
+        po.allocatedExpenseTotalPaise ??
+          (expenses || [])
+            .filter((e: any) => e.allocatedToBatches === true)
+            .reduce((sum: number, e: any) => sum + Number(e.amountPaise ?? toPaise(e.amount || 0)), 0)
+      );
+      const unallocatedExpensesPaise = Math.max(0, totalExpensesPaise - allocatedExpenseTotalPaise);
+      const landedBasePaise =
+        totalReceivedAmountPaise > 0 ? totalReceivedAmountPaise : totalExpectedAmountPaise;
+      const totalLandedCostPaise =
+        Number(po.totalLandedCostPaise ?? 0) > 0 && unallocatedExpensesPaise === 0
+          ? Number(po.totalLandedCostPaise)
+          : landedBasePaise + totalExpensesPaise;
+      const paidAmountPaise = Number(po.paidAmountPaise ?? toPaise(po.paidAmount || 0));
+      const creditNoteAdjustedPaise = Number(po.creditNoteAdjustedPaise ?? 0);
+      const isCancelledPo = normalizePoStatus(po.status) === 'CANCELLED';
+      const rawBalance = Math.max(
+        0,
+        (totalReceivedAmountPaise > 0 ? totalReceivedAmountPaise : totalExpectedAmountPaise) -
+          paidAmountPaise -
+          creditNoteAdjustedPaise
+      );
+      const balancePaise = isCancelledPo
+        ? 0
+        : Number(po.balancePaise != null ? po.balancePaise : rawBalance);
+
+      totals = {
+        subtotalPaise,
+        itemDiscountTotalPaise,
+        orderDiscountPercent,
+        orderDiscountPaise,
+        gstTotalPaise,
+        totalExpectedAmountPaise,
+        totalReceivedAmountPaise,
+        totalExpensesPaise,
+        allocatedExpenseTotalPaise,
+        unallocatedExpensesPaise,
+        totalLandedCostPaise,
+        paidAmountPaise,
+        creditNoteAdjustedPaise,
+        balancePaise,
+        paymentStatus: po.paymentStatus || 'unpaid',
+        totalExpectedAmount: fromPaise(totalExpectedAmountPaise),
+        totalReceivedAmount: fromPaise(totalReceivedAmountPaise),
+        totalExpenses: fromPaise(totalExpensesPaise),
+        totalLandedCost: fromPaise(totalLandedCostPaise),
+        paidAmount: fromPaise(paidAmountPaise),
+        balance: fromPaise(balancePaise),
+      };
+    }
 
     res.json({
       printedAt: new Date().toISOString(),
+      redactedFinancials: !financialOk,
       buyer: serializeCompanyMaster(buyerEntity, role),
       supplier: serializeSupplier(po.supplierId, role),
-      purchaseOrder: serializePurchaseOrder(po, role),
+      purchaseOrder: serializedPo,
+      goodsReceipts: serializedGrs,
+      shipments: serializedShipments,
+      logistics,
+      ...(financialOk ? { expenses: safeExpenses, totals } : {}),
     });
   } catch (err) {
     sendErpError(res, err, '[purchaseOrders print GET]');

@@ -857,3 +857,156 @@ test('Cancelled PO Reorder, Approved/Partially Received PO Clone, Draft Editing 
   assert.ok(store.auditLogs.some((a) => a.action === 'PO_REORDER' && String(a.documentId) === reorderedPo._id));
   assert.ok(store.auditLogs.some((a) => a.action === 'PO_CLONE' && String(a.documentId) === clonedPo._id));
 });
+
+test('Phase 4B UAT: PO Print payload exposes Order/Received Dates, Vehicle Details, GRNs, Expenses & Totals with RBAC gating', async (t) => {
+  const { store, supId, compId, p1Id } = createLifecycleHarness(t);
+  t.mock.method(CompanyMaster, 'findOne', () => {
+    const q: any = Promise.resolve({ _id: compId, name: 'Kakatiya Aqua Needs', recordType: 'shop_entity', isActive: true });
+    q.sort = () => q;
+    q.lean = () => q;
+    return q;
+  });
+
+  const ownerToken = signAccess({ id: 'owner-print-1', role: ROLES.SUPER_ADMIN, tokenVersion: 0 });
+  const invToken = signAccess({ id: 'inv-print-1', role: ROLES.INVENTORY_ADMIN, tokenVersion: 0 });
+
+  const poId = new mongoose.Types.ObjectId();
+  const orderDate = new Date('2026-11-14T00:00:00.000Z');
+  const grDate = new Date('2026-12-07T14:02:52.000Z');
+  store.purchaseOrders.set(String(poId), {
+    _id: poId,
+    poNumber: 'PO-20261207-0002',
+    companyId: compId,
+    supplierId: supId,
+    supplierName: 'Godavari Feeds',
+    purchaseType: 'owned',
+    paymentType: 'credit',
+    paymentTermsDays: 30,
+    supplierInvoiceNumber: 'SRAC/F2079',
+    supplierInvoiceDate: orderDate,
+    orderDate,
+    expectedDeliveryDate: orderDate,
+    // Intentionally omit receivedDate on PO to confirm GoodsReceipt fallback resolves Received Date cleanly
+    logisticsStatus: 'grn_completed',
+    status: 'CLOSED',
+    reconciliationStatus: 'Completed',
+    paymentStatus: 'unpaid',
+    subtotalPaise: 5108922,
+    gstTotalPaise: 197267,
+    orderDiscountPercent: 0,
+    orderDiscountPaise: 0,
+    allocatedExpenseTotalPaise: 500000,
+    totalExpectedAmountPaise: 5306189,
+    totalExpectedAmount: 53061.89,
+    totalReceivedAmountPaise: 5306189,
+    totalReceivedAmount: 53061.89,
+    totalLandedCostPaise: 5806189,
+    paidAmountPaise: 0,
+    paidAmount: 0,
+    balancePaise: 5306189,
+    items: [
+      {
+        productId: p1Id,
+        productName: 'CPF Starter Feed',
+        brandName: 'CPF India',
+        category: 'Feed',
+        packageType: 'Bag',
+        packSize: 25,
+        measurementUnit: 'kg',
+        orderedPackages: 2,
+        receivedPackages: 2,
+        orderedQty: 2,
+        receivedQty: 2,
+        freeQty: 0,
+        ratePerPackagePaise: 187000,
+        ratePerPackage: 1870,
+        gstPercent: 5,
+        totalAmountPaise: 374000,
+        totalAmount: 3740,
+      },
+    ],
+    createdBy: 'owner-print-1',
+    createdAt: orderDate,
+  });
+
+  const grId = new mongoose.Types.ObjectId();
+  store.goodsReceipts.set(String(grId), {
+    _id: grId,
+    purchaseOrderId: poId,
+    receiptNumber: 'GR-20261207-0001',
+    receiptDate: grDate,
+    supplierInvoiceNumber: 'SRAC/F2079',
+    supplierInvoiceDate: orderDate,
+    totalAcceptedQty: 2,
+    totalExpectedCostPaise: 5306189,
+    createdAt: grDate,
+  });
+
+  const shipId = new mongoose.Types.ObjectId();
+  store.shipments.set(String(shipId), {
+    _id: shipId,
+    shipmentNumber: 'SHIP-20261207-0001',
+    purchaseOrderId: poId,
+    supplierId: supId,
+    ownership: 'hired',
+    vehicleType: 'lorry',
+    vehicleNumber: 'AP26TL3183',
+    driverName: 'Sardhar',
+    driverPhone: '9014093103',
+    logisticsStatus: 'grn_completed',
+    supplierLoadingLocation: 'Nellore',
+    shopUnloadingLocation: 'Kakatiya Aqua Needs Main Godown',
+    dispatchedAt: new Date('2026-12-07T13:58:39.000Z'),
+    grnCompletedAt: grDate,
+  });
+
+  const expId = new mongoose.Types.ObjectId();
+  store.purchaseExpenses.set(String(expId), {
+    _id: expId,
+    purchaseOrderId: poId,
+    category: 'transport',
+    amountPaise: 500000,
+    amount: 5000,
+    allocatedToBatches: true,
+    expenseDate: grDate,
+  });
+
+  // Financial Admin print response includes all dates, vehicle details, GRNs, expenses, and exact totals
+  const ownerRes = await fetch(`${baseUrl}/api/purchase-orders/${poId}/print`, {
+    headers: { Authorization: `Bearer ${ownerToken}` },
+  });
+  assert.equal(ownerRes.status, 200);
+  const ownerPrint: any = await ownerRes.json();
+  assert.equal(ownerPrint.redactedFinancials, false);
+  assert.equal(ownerPrint.purchaseOrder.companyName, 'CPF India');
+  assert.equal(new Date(ownerPrint.purchaseOrder.orderDate).toISOString(), orderDate.toISOString());
+  assert.equal(new Date(ownerPrint.purchaseOrder.receivedDate).toISOString(), grDate.toISOString());
+  assert.equal(ownerPrint.logistics.shipmentNumber, 'SHIP-20261207-0001');
+  assert.equal(ownerPrint.logistics.vehicleDetails.vehicleNumber, 'AP26TL3183');
+  assert.equal(ownerPrint.logistics.vehicleDetails.driverName, 'Sardhar');
+  assert.equal(ownerPrint.logistics.supplierLoadingLocation, 'Nellore');
+  assert.equal(ownerPrint.goodsReceipts.length, 1);
+  assert.equal(ownerPrint.goodsReceipts[0].receiptNumber, 'GR-20261207-0001');
+  assert.equal(ownerPrint.expenses.length, 1);
+  assert.equal(ownerPrint.totals.subtotalPaise, 5108922);
+  assert.equal(ownerPrint.totals.gstTotalPaise, 197267);
+  assert.equal(ownerPrint.totals.totalExpectedAmountPaise, 5306189);
+  assert.equal(ownerPrint.totals.totalReceivedAmountPaise, 5306189);
+  assert.equal(ownerPrint.totals.totalExpensesPaise, 500000);
+  assert.equal(ownerPrint.totals.totalLandedCostPaise, 5806189);
+  assert.equal(ownerPrint.totals.balancePaise, 5306189);
+
+  // Non-financial inventory_admin gets operational dates & vehicle details cleanly while totals & expenses stay redacted
+  const invRes = await fetch(`${baseUrl}/api/purchase-orders/${poId}/print`, {
+    headers: { Authorization: `Bearer ${invToken}` },
+  });
+  assert.equal(invRes.status, 200);
+  const invPrint: any = await invRes.json();
+  assert.equal(invPrint.redactedFinancials, true);
+  assert.equal(new Date(invPrint.purchaseOrder.orderDate).toISOString(), orderDate.toISOString());
+  assert.equal(new Date(invPrint.purchaseOrder.receivedDate).toISOString(), grDate.toISOString());
+  assert.equal(invPrint.logistics.vehicleDetails.vehicleNumber, 'AP26TL3183');
+  assert.equal(invPrint.totals, undefined);
+  assert.equal(invPrint.expenses, undefined);
+  assert.equal(invPrint.purchaseOrder.totalExpectedAmountPaise, undefined);
+});
