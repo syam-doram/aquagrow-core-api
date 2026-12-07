@@ -49,7 +49,7 @@ import {
   reviewLeaveRequest,
   upsertStaffSalaryProfile,
 } from '../services/hrmsShopService.js';
-import { upsertPurchaseShipmentLogistics } from '../services/procurementService.js';
+import { addPurchaseOrderExpense, upsertPurchaseShipmentLogistics } from '../services/procurementService.js';
 
 let server: Server;
 let baseUrl: string;
@@ -298,6 +298,21 @@ function createPhase3bHarness(t: any) {
   t.mock.method(PurchaseExpense, 'find', (filter: any = {}) =>
     wrapQuery(store.purchaseExpenses.filter((e) => matchSimple(e, filter)).map((e) => deepClone(e)))
   );
+  t.mock.method(PurchaseExpense, 'findOne', (filter: any = {}) => {
+    const found = store.purchaseExpenses.find((e) => matchSimple(e, filter));
+    return wrapQuery(found ? deepClone(found) : null);
+  });
+  t.mock.method(PurchaseExpense, 'create', async (docs: any) => {
+    const arr = Array.isArray(docs) ? docs : [docs];
+    const created = arr.map((d) => {
+      const validationErr = new PurchaseExpense(d).validateSync();
+      if (validationErr) throw validationErr;
+      const doc = { _id: new mongoose.Types.ObjectId(), ...deepClone(d), createdAt: new Date(), updatedAt: new Date() };
+      store.purchaseExpenses.push(doc);
+      return attachSave(new Map([[String(doc._id), doc]]), doc);
+    });
+    return created;
+  });
   t.mock.method(PurchaseShipment, 'find', (filter: any = {}) =>
     wrapQuery(Array.from(store.shipments.values()).filter((s) => matchSimple(s, filter)).map((s) => deepClone(s)))
   );
@@ -312,6 +327,8 @@ function createPhase3bHarness(t: any) {
   t.mock.method(PurchaseShipment, 'create', async (docs: any) => {
     const arr = Array.isArray(docs) ? docs : [docs];
     const created = arr.map((d) => {
+      const validationErr = new PurchaseShipment(d).validateSync();
+      if (validationErr) throw validationErr;
       const doc = { _id: new mongoose.Types.ObjectId(), ...deepClone(d), createdAt: new Date(), updatedAt: new Date() };
       store.shipments.set(String(doc._id), doc);
       return attachSave(store.shipments, doc);
@@ -990,4 +1007,97 @@ test('7. RBAC custom role validation, self-role block, and owner escalation guar
   });
   assert.equal(assignRes.status, 200);
   assert.equal(store.staffUsers.get(String(targetStaffId)).role, 'logistics_coord');
+});
+
+// ── Test 8: PO Logistics with Vehicle Details & Transport Expenses (Mongoose Schema Validated) ──
+test('8. Financial PO logistics POST/PUT saves structured vehicleDetails expenses without 400 validation failure', async (t) => {
+  const store = createPhase3bHarness(t);
+  const poId = new mongoose.Types.ObjectId();
+  const supplierId = new mongoose.Types.ObjectId();
+  store.purchaseOrders.set(String(poId), {
+    _id: poId,
+    poNumber: 'PO-20261205-0001',
+    status: 'DRAFT',
+    logisticsStatus: 'awaiting_loading',
+    orderDate: new Date('2026-12-05T06:00:00.000Z'),
+    supplierId,
+    supplierName: 'Avanti Feeds Ltd',
+  });
+
+  const superToken = signAccess({ id: '507f1f77bcf86cd799439099', role: ROLES.SUPER_ADMIN, col: 'admin', name: 'Super' });
+
+  // Negative transport cost rejected cleanly with 400 BEFORE mutating shipment
+  const badCostRes = await fetch(`${baseUrl}/api/purchase-orders/${poId}/logistics`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${superToken}` },
+    body: JSON.stringify({
+      ownership: 'hired',
+      vehicleType: 'pickup',
+      vehicleNumber: 'AP26TL3183',
+      logisticsStatus: 'dispatched',
+      freightCost: -50,
+    }),
+  });
+  assert.equal(badCostRes.status, 400);
+  assert.equal(store.shipments.size, 0);
+
+  // Financial user saves logistics + pickup vehicleType + freight & loading expenses -> 201
+  const okPostRes = await fetch(`${baseUrl}/api/purchase-orders/${poId}/logistics`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${superToken}` },
+    body: JSON.stringify({
+      ownership: 'hired',
+      vehicleType: 'pickup',
+      vehicleNumber: 'AP26TL3183',
+      driverName: 'Sardhar',
+      driverPhone: '9014093103',
+      supplierLoadingLocation: 'Bustop Near',
+      shopUnloadingLocation: 'Kakatiya Aqua Needs Main Godown',
+      logisticsStatus: 'dispatched',
+      freightCost: 1500,
+      loadingCost: 300,
+      paymentMethod: 'Bank',
+      idempotencyKey: 'log-test-1',
+    }),
+  });
+  assert.equal(okPostRes.status, 201);
+  const okPostBody: any = await okPostRes.json();
+  assert.equal(okPostBody.shipment?.vehicleNumber, 'AP26TL3183');
+  assert.equal(okPostBody.createdExpenses?.length, 2);
+  assert.equal(okPostBody.createdExpenses?.[0]?.vehicleDetails?.vehicleNumber, 'AP26TL3183');
+  assert.equal(okPostBody.createdExpenses?.[0]?.vehicleDetails?.vehicleType, 'pickup');
+  assert.equal(okPostBody.createdExpenses?.[0]?.vehicleDetails?.driverName, 'Sardhar');
+  assert.equal(okPostBody.createdExpenses?.[0]?.vehicleDetails?.from, 'Bustop Near');
+  assert.equal(okPostBody.createdExpenses?.[0]?.vehicleDetails?.to, 'Kakatiya Aqua Needs Main Godown');
+
+  // Repeating with same idempotencyKey does not duplicate expenses on PUT
+  const putRes = await fetch(`${baseUrl}/api/purchase-orders/${poId}/logistics`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${superToken}` },
+    body: JSON.stringify({
+      shipmentId: String(okPostBody.shipment._id),
+      ownership: 'hired',
+      vehicleType: 'truck',
+      vehicleNumber: 'AP26TL3183',
+      logisticsStatus: 'arrived_at_shop',
+      freightCost: 1500,
+      loadingCost: 300,
+      paymentMethod: 'Bank Transfer',
+      idempotencyKey: 'log-test-1',
+    }),
+  });
+  assert.equal(putRes.status, 200);
+  assert.equal(store.purchaseExpenses.length, 2);
+
+  // Direct service call with string vehicleDetails normalizes safely instead of CastError
+  const direct = await addPurchaseOrderExpense({
+    purchaseOrderId: String(poId),
+    category: 'unloading',
+    amount: 250,
+    paymentMethod: 'Bank Transfer' as any,
+    vehicleDetails: 'AP26TL3183',
+    createdBy: '507f1f77bcf86cd799439099',
+  });
+  assert.equal(direct.expense.vehicleDetails?.vehicleNumber, 'AP26TL3183');
+  assert.equal(direct.expense.paymentMethod, 'Bank');
 });

@@ -236,9 +236,25 @@ function createPhase4Harness(t: any) {
     );
     return wrapQuery(list.map((p) => deepClone(p)));
   });
+  t.mock.method(Product, 'findOne', (filter: any = {}) => {
+    const found = Array.from(store.products.values()).find((p) => !filter.code || p.code === filter.code);
+    return wrapQuery(found ? attachSave(store.products, found) : null);
+  });
   t.mock.method(Product, 'findById', (id: string) => {
     const p = store.products.get(String(id));
     return wrapQuery(p ? attachSave(store.products, p) : null);
+  });
+  t.mock.method(Product, 'create', async (data: any) => {
+    const doc = { _id: new mongoose.Types.ObjectId(), ...deepClone(data), createdAt: new Date() };
+    store.products.set(String(doc._id), doc);
+    return attachSave(store.products, doc);
+  });
+  t.mock.method(Product, 'findByIdAndUpdate', (id: string, update: any) => {
+    const p = store.products.get(String(id));
+    if (!p) return wrapQuery(null);
+    const updated = { ...deepClone(p), ...(update?.$set ? deepClone(update.$set) : {}) };
+    store.products.set(String(p._id), updated);
+    return wrapQuery(attachSave(store.products, updated));
   });
   t.mock.method(Product, 'findOneAndUpdate', (filter: any, update: any, opts?: any) => {
     const p = store.products.get(String(filter._id));
@@ -778,4 +794,228 @@ test('Phase 4: Credit (Appu) billing strictly validates approval, agreement, act
   assert.equal(waPrepRes.status, 200);
   const waPrep = await waPrepRes.json();
   assert.match(waPrep.messageText, /3% of biomass daily/);
+});
+
+test('Phase 4B Pricing Correction: MRP-discount Cash/Credit rates, GST-aware profit, pending approval preservation & billing confidentiality', async (t) => {
+  const store = createPhase4Harness(t);
+
+  const ownerToken = signAccess({ id: 'owner-pricing-1', role: ROLES.OWNER, col: 'admin', name: 'Owner' });
+  const invToken = signAccess({ id: 'inv-pricing-1', role: ROLES.INVENTORY_ADMIN, col: 'admin', name: 'InvAdmin' });
+  const staffToken = signAccess({ id: 'staff-pricing-1', role: ROLES.BILLING_STAFF, col: 'staff', name: 'Cashier' });
+
+  // 1. Validate discount limits (< 0 or > 100 rejected cleanly with 400)
+  const badDiscRes = await fetch(`${baseUrl}/api/products`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${ownerToken}` },
+    body: JSON.stringify({
+      company: 'Avanti',
+      name: 'Invalid Disc Feed',
+      category: 'Feed',
+      packageType: 'Bag',
+      packSize: 25,
+      unit: 'kg',
+      baseStockUnit: 'kg',
+      mrp: 1500,
+      cashSellingDiscountPercent: 105,
+      creditSellingDiscountPercent: 5,
+    }),
+  });
+  assert.equal(badDiscRes.status, 400);
+
+  // 2. Owner creates product with GST-exclusive Purchase Rate (₹1,000 + 5% = ₹1,050), MRP ₹1,500, Cash 10% (₹1,350), Credit 5% (₹1,425)
+  const createRes = await fetch(`${baseUrl}/api/products`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${ownerToken}` },
+    body: JSON.stringify({
+      company: 'Avanti',
+      name: 'SuperFeed 25kg',
+      code: 'SF-25',
+      category: 'Feed',
+      packageType: 'Bag',
+      packSize: 25,
+      unit: 'kg',
+      baseStockUnit: 'kg',
+      mrp: 1500,
+      purchaseRate: 1000,
+      rateTaxBasis: 'exclusive',
+      gstRate: 5,
+      hsnCode: '230990',
+      taxClassificationStatus: 'taxable',
+      taxVerified: true,
+      cashSellingDiscountPercent: 10,
+      creditSellingDiscountPercent: 5,
+    }),
+  });
+  assert.equal(createRes.status, 201);
+  const created: any = await createRes.json();
+  assert.equal(created.purchaseRateInclGstPerPackagePaise, 105000);
+  assert.equal(created.purchaseDiscountPercent, 30);
+  assert.equal(created.cashSellingRatePerPackagePaise, 135000);
+  assert.equal(created.creditSellingRatePerPackagePaise, 142500);
+  assert.equal(created.gstInclusive, true);
+  // Accounting GP: Net Rev excl. 5% GST vs Purchase Cost excl. 5% GST (₹1,000 = 100000p)
+  assert.equal(created.cashNetRevenueExclGstPaise, 128571);
+  assert.equal(created.cashGrossProfitPaise, 28571);
+  assert.equal(created.creditNetRevenueExclGstPaise, 135714);
+  assert.equal(created.creditGrossProfitPaise, 35714);
+
+  // Seed sellable batch & approved farmer with active culture so we can verify billing & preservation
+  const prodDoc = store.products.get(String(created._id));
+  prodDoc.stockQuantity = 200;
+  store.products.set(String(created._id), prodDoc);
+  const bDualId = new mongoose.Types.ObjectId();
+  store.batches.set(String(bDualId), {
+    _id: bDualId,
+    productId: created._id,
+    batchNumber: 'SF-B1',
+    availableQuantity: 200,
+    quantity: 200,
+    landedCostPaise: 4000, // ₹40/kg = ₹1,000/25kg bag
+    status: 'active',
+  });
+  const fId = new mongoose.Types.ObjectId();
+  store.farmers.set(String(fId), {
+    _id: fId,
+    farmerCode: 'FRM-DUAL-1',
+    name: 'Lakshmi Farmers',
+    phoneNumber: '9876540001',
+    isActive: true,
+    creditStatus: 'approved',
+    creditLimitPaise: 500000,
+    totalCreditPaise: 0,
+    creditApproval: {
+      status: 'approved',
+      approvedLimitPaise: 500000,
+      agreementNumber: 'AGR-DUAL-1',
+      agreementValidUntil: new Date(Date.now() + 60 * 86400 * 1000),
+    },
+    agreementDocs: [{ agreementNumber: 'AGR-DUAL-1', verified: true }],
+  });
+  const cId = new mongoose.Types.ObjectId();
+  store.cultures.set(String(cId), {
+    _id: cId,
+    farmerId: fId,
+    cultureId: 'CUL-DUAL-1',
+    cropType: 'Vannamei',
+    status: 'active',
+  });
+
+  // 3. Edit Product with new discounts (Cash 20% = 1200, Credit 10% = 1350) + below-cost check? Preserve existing approved rates!
+  const editRes = await fetch(`${baseUrl}/api/products/${created._id}`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${ownerToken}` },
+    body: JSON.stringify({
+      mrp: 1500,
+      gstRate: 5,
+      cashSellingDiscountPercent: 40, // 1500 * 0.60 = ₹900 (< ₹1,000 landed cost -> below-cost warning!)
+      creditSellingDiscountPercent: 10, // 1500 * 0.90 = ₹1,350
+    }),
+  });
+  assert.equal(editRes.status, 200);
+  const edited: any = await editRes.json();
+  // Existing approved rates MUST remain preserved until reviewed & approved!
+  assert.equal(edited.cashSellingRatePerPackagePaise, 135000);
+  assert.equal(edited.creditSellingRatePerPackagePaise, 142500);
+  assert.equal(edited.pendingPriceReview?.hasPending, true);
+  assert.equal(edited.pendingPriceReview?.cashSellingRatePaise, 90000);
+  assert.equal(edited.pendingPriceReview?.creditSellingRatePaise, 135000);
+  assert.equal(edited.pendingPriceReview?.belowCostWarning, true);
+
+  // 4. Staff Cash & Credit Billing BEFORE review approval still use preserved Cash (₹1,350) and Credit (₹1,425), GST-inclusive (NO extra GST added)
+  const cashBillBeforeRes = await fetch(`${baseUrl}/api/shop/sales`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${staffToken}` },
+    body: JSON.stringify({
+      customerType: 'walk_in',
+      billingMode: 'cash',
+      walkInCustomer: { name: 'Walk-in Cash' },
+      items: [{ productId: String(created._id), quantity: 1, unit: 'Bag' }],
+      payment: { method: 'Cash' },
+      idempotencyKey: 'dual-cash-before',
+    }),
+  });
+  assert.equal(cashBillBeforeRes.status, 201);
+  const cashBillBefore: any = await cashBillBeforeRes.json();
+  assert.equal(cashBillBefore.totalAmountPaise, 135000);
+  assert.equal(cashBillBefore.subtotalPaise + cashBillBefore.gstTotalPaise, 135000);
+
+  const creditBillBeforeRes = await fetch(`${baseUrl}/api/shop/sales`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${staffToken}` },
+    body: JSON.stringify({
+      customerType: 'shop_farmer',
+      billingMode: 'credit',
+      strictCreditValidation: true,
+      farmerId: String(fId),
+      cultureId: String(cId),
+      items: [{ productId: String(created._id), quantity: 1, unit: 'Bag' }],
+      payment: { method: 'Credit' },
+      idempotencyKey: 'dual-credit-before',
+    }),
+  });
+  assert.equal(creditBillBeforeRes.status, 201);
+  const creditBillBefore: any = await creditBillBeforeRes.json();
+  assert.equal(creditBillBefore.totalAmountPaise, 142500);
+  assert.equal(creditBillBefore.subtotalPaise + creditBillBefore.gstTotalPaise, 142500);
+
+  // 5. Confidentiality check: inventory_admin & billing_staff must not see purchase costs, purchase discounts, profit, or margins; billing_staff also must not see selling discounts
+  const staffProdRes = await fetch(`${baseUrl}/api/products/${created._id}`, {
+    headers: { Authorization: `Bearer ${staffToken}` },
+  });
+  assert.equal(staffProdRes.status, 200);
+  const staffProd: any = await staffProdRes.json();
+  assert.equal(staffProd.cashSellingRatePerPackagePaise, 135000);
+  assert.equal(staffProd.creditSellingRatePerPackagePaise, 142500);
+  assert.equal(staffProd.purchaseRate, undefined);
+  assert.equal(staffProd.purchaseRateInclGst, undefined);
+  assert.equal(staffProd.purchaseDiscountPercent, undefined);
+  assert.equal(staffProd.cashSellingDiscountPercent, undefined);
+  assert.equal(staffProd.creditSellingDiscountPercent, undefined);
+  assert.equal(staffProd.cashGrossProfitPaise, undefined);
+  assert.equal(staffProd.creditGrossProfitPaise, undefined);
+  assert.equal(staffProd.grossProfitPaise, undefined);
+  assert.equal(staffProd.belowCostWarning, undefined);
+
+  const invProdRes = await fetch(`${baseUrl}/api/products/${created._id}`, {
+    headers: { Authorization: `Bearer ${invToken}` },
+  });
+  const invProd: any = await invProdRes.json();
+  assert.equal(invProd.purchaseRate, undefined);
+  assert.equal(invProd.purchaseDiscountPercent, undefined);
+  assert.equal(invProd.cashGrossProfitPaise, undefined);
+  assert.equal(invProd.creditGrossProfitPaise, undefined);
+
+  // 6. Admin reviews & approves revised rates -> live Cash (₹1,200 @ 20%) and Credit (₹1,350 @ 10%) become active!
+  const approveRes = await fetch(`${baseUrl}/api/products/${created._id}/selling-price`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${ownerToken}` },
+    body: JSON.stringify({
+      approvePending: true,
+      mrp: 1500,
+      cashSellingDiscountPercent: 20,
+      creditSellingDiscountPercent: 10,
+      gstRate: 5,
+    }),
+  });
+  assert.equal(approveRes.status, 200);
+  const approved: any = await approveRes.json();
+  assert.equal(approved.pendingPriceReview?.hasPending, false);
+  assert.equal(approved.cashSellingRatePerPackagePaise, 120000);
+  assert.equal(approved.creditSellingRatePerPackagePaise, 135000);
+
+  const cashBillAfterRes = await fetch(`${baseUrl}/api/shop/sales`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${staffToken}` },
+    body: JSON.stringify({
+      customerType: 'walk_in',
+      billingMode: 'cash',
+      walkInCustomer: { name: 'Walk-in Cash After' },
+      items: [{ productId: String(created._id), quantity: 1, unit: 'Bag' }],
+      payment: { method: 'Cash' },
+      idempotencyKey: 'dual-cash-after',
+    }),
+  });
+  assert.equal(cashBillAfterRes.status, 201);
+  const cashBillAfter: any = await cashBillAfterRes.json();
+  assert.equal(cashBillAfter.totalAmountPaise, 120000);
 });

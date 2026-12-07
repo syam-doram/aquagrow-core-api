@@ -4,7 +4,7 @@ import mongoose from 'mongoose';
 const VehicleDetailsSchema = new mongoose.Schema(
   {
     ownership:     { type: String, enum: ['own', 'hired'] },
-    vehicleType:   { type: String, enum: ['auto', 'mini_lorry', 'lorry', 'truck', 'other'] },
+    vehicleType:   { type: String, enum: ['auto', 'mini_lorry', 'lorry', 'truck', 'pickup', 'other'] },
     vehicleNumber: { type: String },
     driverName:    { type: String },
     driverPhone:   { type: String },

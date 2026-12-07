@@ -572,6 +572,9 @@ const ProductSchema = new mongoose.Schema({
   mrpPaise: { type: Number, min: 0 },
   purchaseRate: { type: Number },            // confidential purchase rate (₹)
   purchaseRatePaise: { type: Number, min: 0 },
+  purchaseRateInclGst: { type: Number },     // auto-calculated GST-inclusive purchase rate (₹)
+  purchaseRateInclGstPaise: { type: Number, min: 0 },
+  purchaseDiscountPercent: { type: Number }, // ((MRP - PurchaseInclGst) / MRP) * 100
   pricingBasis: { type: String, enum: ['per_package', 'per_base_unit'] },
   rateTaxBasis: { type: String, enum: ['inclusive', 'exclusive'], default: 'inclusive' },
   gstRate: { type: Number, default: 0, min: 0, max: 100 }, // GST % e.g. 5, 12, 18
@@ -608,6 +611,30 @@ const ProductSchema = new mongoose.Schema({
   approvedSellingRate: { type: Number },     // Owner approved rate (₹)
   approvedSellingRatePaise: { type: Number, min: 0 },
   sellingDiscountPercent: { type: Number, default: 0, min: 0, max: 100 }, // % discount for farmer
+  cashSellingDiscountPercent: { type: Number, default: 0, min: 0, max: 100 },
+  cashSellingRate: { type: Number },
+  cashSellingRatePaise: { type: Number, min: 0 },
+  creditSellingDiscountPercent: { type: Number, default: 0, min: 0, max: 100 },
+  creditSellingRate: { type: Number },
+  creditSellingRatePaise: { type: Number, min: 0 },
+  pendingPriceReview: {
+    hasPending: { type: Boolean, default: false },
+    mrp: { type: Number },
+    mrpPaise: { type: Number, min: 0 },
+    gstRate: { type: Number, min: 0, max: 100 },
+    cashSellingDiscountPercent: { type: Number, min: 0, max: 100 },
+    cashSellingRate: { type: Number },
+    cashSellingRatePaise: { type: Number, min: 0 },
+    creditSellingDiscountPercent: { type: Number, min: 0, max: 100 },
+    creditSellingRate: { type: Number },
+    creditSellingRatePaise: { type: Number, min: 0 },
+    belowCostWarning: { type: Boolean, default: false },
+    warnings: [{ type: String }],
+    submittedBy: { type: String },
+    submittedAt: { type: Date },
+    reviewedBy: { type: String },
+    reviewedAt: { type: Date },
+  },
   isActive: { type: Boolean, default: true },
 }, { timestamps: true });
 ProductSchema.index({ tenantId: 1, isActive: 1, category: 1, name: 1 });
@@ -717,6 +744,7 @@ const InvoiceSchema = new mongoose.Schema({
     productCode: { type: String },
     hsnCode: { type: String },
     unit: { type: String },
+    appliedRateMode: { type: String, enum: ['cash', 'credit'] },
     usageInstructions: {
       purpose: { type: String },
       dosage: { type: String },
@@ -760,6 +788,7 @@ const InvoiceSchema = new mongoose.Schema({
   costOfGoodsPaise: { type: Number, min: 0 }, // redacted for non-financial staff
   grossProfitPaise: { type: Number },         // redacted for non-financial staff
   paymentMode: { type: String, enum: ['Cash', 'UPI', 'Bank', 'Credit', 'Mixed'] },
+  billingMode: { type: String, enum: ['cash', 'credit'] },
   paymentStatus: { type: String, enum: ['unpaid', 'partial', 'paid', 'refunded', 'cancelled'], default: 'unpaid' },
   status: { type: String, enum: ['draft', 'finalized', 'paid', 'cancelled'], default: 'draft' },
   customerAcknowledgement: {

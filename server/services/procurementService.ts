@@ -1056,6 +1056,29 @@ export async function addPurchaseOrderExpense(params: {
     const amountPaise = toPaise(params.amount);
     if (amountPaise < 0) throw new ErpError(400, 'INVALID_EXPENSE_AMOUNT', 'Expense amount must be >= 0');
     const safeAttachment = validateSafeAttachmentInput({ attachmentUrl: params.attachmentUrl });
+    const rawPaymentMethod = params.paymentMethod as any;
+    const normalizedPaymentMethod =
+      rawPaymentMethod === 'Bank Transfer' ? 'Bank' : (rawPaymentMethod || 'Cash');
+
+    const rawVehicle = params.vehicleDetails;
+    const normalizedVehicleDetails =
+      typeof rawVehicle === 'string'
+        ? (rawVehicle.trim() ? { vehicleNumber: rawVehicle.trim() } : undefined)
+        : rawVehicle && typeof rawVehicle === 'object'
+          ? {
+              ...(rawVehicle.ownership ? { ownership: rawVehicle.ownership } : {}),
+              ...(rawVehicle.vehicleType ? { vehicleType: rawVehicle.vehicleType } : {}),
+              ...(rawVehicle.vehicleNumber ? { vehicleNumber: String(rawVehicle.vehicleNumber).trim() } : {}),
+              ...(rawVehicle.driverName ? { driverName: String(rawVehicle.driverName).trim() } : {}),
+              ...(rawVehicle.driverPhone ? { driverPhone: String(rawVehicle.driverPhone).trim() } : {}),
+              ...(rawVehicle.from ? { from: String(rawVehicle.from).trim() } : {}),
+              ...(rawVehicle.to ? { to: String(rawVehicle.to).trim() } : {}),
+            }
+          : undefined;
+    const safeVehicleDetails =
+      normalizedVehicleDetails && Object.keys(normalizedVehicleDetails).length > 0
+        ? normalizedVehicleDetails
+        : undefined;
 
     const [expense] = await PurchaseExpense.create(
       [
@@ -1067,12 +1090,12 @@ export async function addPurchaseOrderExpense(params: {
           amountPaise,
           amount: fromPaise(amountPaise),
           expenseDate: params.expenseDate ? new Date(params.expenseDate) : new Date(),
-          paymentMethod: params.paymentMethod || 'Cash',
+          paymentMethod: normalizedPaymentMethod,
           paymentStatus: params.paymentStatus || 'paid',
           referenceNumber: params.referenceNumber,
           paidBy: params.paidBy,
           notes: params.notes,
-          vehicleDetails: params.vehicleDetails,
+          vehicleDetails: safeVehicleDetails,
           attachmentUrl: safeAttachment.attachmentUrl,
           ...(cleanKey ? { idempotencyKey: cleanKey } : {}),
           createdBy: params.createdBy,
