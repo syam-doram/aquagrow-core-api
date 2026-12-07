@@ -18,12 +18,34 @@ import {
 } from '../utils/money.js';
 import { computeBaseUnitsPerPackage, normalizePackageType } from '../utils/packageConversion.js';
 import { normaliseQuantity } from '../utils/unitConversion.js';
+import { computeNormalizedProductPricing } from '../utils/productReadiness.js';
 import { validateSafeAttachmentInput } from '../utils/attachmentValidation.js';
 import { withTransaction } from '../utils/transaction.js';
 import { logAudit } from '../utils/auditLog.js';
 import { receiveStockIntoBatch } from './inventoryService.js';
-import { nextSequenceNumber } from './sequenceService.js';
+import { getIstDateKey, nextSequenceNumber } from './sequenceService.js';
 import { ErpError } from './erpErrors.js';
+
+export const PO_CANCELLATION_REASONS = [
+  'Incorrect Product / Quantity',
+  'Incorrect Purchase Rates',
+  'Supplier Stock Unavailable',
+  'Supplier Delivery Delay',
+  'Duplicate Order',
+  'Order No Longer Required',
+  'Other',
+] as const;
+
+export type PoCancellationReason = (typeof PO_CANCELLATION_REASONS)[number];
+
+export const CLONEABLE_PO_STATUSES = new Set<CanonicalPoStatus>([
+  'APPROVED',
+  'ORDERED',
+  'DISPATCHED',
+  'PARTIALLY_RECEIVED',
+  'RECEIVED',
+  'CLOSED',
+]);
 
 export type CanonicalPoStatus =
   | 'DRAFT'
@@ -87,6 +109,249 @@ export function isValidPoTransition(fromRaw: string, toRaw: string): boolean {
   return (PO_ALLOWED_TRANSITIONS[from] || []).includes(to);
 }
 
+export interface PoLineInput {
+  _id?: string;
+  purchaseItemId?: string;
+  companyId?: string;
+  brandId?: string;
+  productId: string;
+  productName?: string;
+  brandName?: string;
+  category?: string;
+  packageType?: string;
+  packSize?: number;
+  measurementUnit?: string;
+  unit?: string;
+  orderedPackages?: number;
+  orderedQty?: number;
+  freeQty?: number;
+  schemeDescription?: string;
+  rate?: number;
+  ratePaise?: number;
+  ratePerPackage?: number;
+  ratePerPackagePaise?: number;
+  taxBasis?: 'inclusive' | 'exclusive';
+  discountPercent?: number;
+  discountAmount?: number;
+  discountAmountPaise?: number;
+  gstPercent?: number;
+  batchNumber?: string;
+  manufactureDate?: string | Date;
+  expiryDate?: string | Date;
+  mrp?: number;
+  mrpPaise?: number;
+}
+
+async function normalizePoLinesAndTotals(params: {
+  items: PoLineInput[];
+  orderDiscountPercent?: number;
+  orderDiscountAmount?: number;
+  orderDiscountPaise?: number;
+  stripOperationalBatchFields?: boolean;
+  existingItems?: any[];
+  preserveExistingFinancials?: boolean;
+  session: mongoose.ClientSession;
+}) {
+  const {
+    items,
+    orderDiscountPercent = 0,
+    orderDiscountAmount,
+    orderDiscountPaise: rawOrderDiscPaise,
+    stripOperationalBatchFields = false,
+    existingItems = [],
+    preserveExistingFinancials = false,
+    session,
+  } = params;
+
+  const existingByItemId = new Map<string, any>();
+  const existingByProductId = new Map<string, any>();
+  for (const prev of existingItems) {
+    if (prev?._id) existingByItemId.set(String(prev._id), prev);
+    if (prev?.productId) existingByProductId.set(String(prev.productId), prev);
+  }
+
+  const enrichedItems: any[] = [];
+  let subtotalPaise = 0;
+  let itemDiscountTotalPaise = 0;
+  let gstTotalPaise = 0;
+  let linesTotalPaise = 0;
+
+  for (const item of items) {
+    const rawPackages = item.orderedPackages != null ? Number(item.orderedPackages) : null;
+    const orderedQty =
+      rawPackages != null && Number.isFinite(rawPackages) && rawPackages > 0
+        ? rawPackages
+        : Number(item.orderedQty);
+    const freeQty = Math.max(0, Number(item.freeQty ?? 0));
+    if (!item.productId || !Number.isFinite(orderedQty) || orderedQty <= 0) {
+      throw new ErpError(400, 'INVALID_PO_ITEM', 'Each PO item requires a productId and positive ordered quantity');
+    }
+
+    const product: any = await Product.findById(item.productId)
+      .select('name code category company companyId brand brandId packageType packSize unit baseStockUnit unitConversions gstRate gstInclusive rateTaxBasis mrp mrpPaise')
+      .session(session);
+    if (!product) {
+      throw new ErpError(404, 'PRODUCT_NOT_FOUND', `Product not found: ${item.productId}`);
+    }
+
+    const prevLine =
+      (item._id && existingByItemId.get(String(item._id))) ||
+      (item.purchaseItemId && existingByItemId.get(String(item.purchaseItemId))) ||
+      existingByProductId.get(String(product._id));
+
+    const resolvedPackageType = normalizePackageType(
+      item.packageType || product.packageType,
+      product.unit || product.baseStockUnit
+    );
+    const resolvedPackSize = Number(item.packSize ?? product.packSize ?? 1);
+    const resolvedMeasurementUnit = item.measurementUnit || product.unit || product.baseStockUnit;
+    const baseUnitsPerPackage = computeBaseUnitsPerPackage({
+      packageType: resolvedPackageType,
+      packSize: resolvedPackSize,
+      unit: resolvedMeasurementUnit,
+      baseStockUnit: product.baseStockUnit,
+      unitConversions: product.unitConversions,
+    });
+
+    const explicitRateProvided =
+      item.ratePerPackagePaise != null ||
+      item.ratePerPackage != null ||
+      item.ratePaise != null ||
+      item.rate != null;
+
+    let ratePaise =
+      item.ratePerPackagePaise != null
+        ? Math.round(Number(item.ratePerPackagePaise))
+        : item.ratePerPackage != null
+          ? toPaiseOptional(item.ratePerPackage) ?? 0
+          : item.ratePaise != null
+            ? Math.round(Number(item.ratePaise))
+            : toPaiseOptional(item.rate) ?? 0;
+
+    if (preserveExistingFinancials && !explicitRateProvided && prevLine) {
+      ratePaise = Number(prevLine.ratePerPackagePaise ?? prevLine.ratePaise ?? toPaiseOptional(prevLine.ratePerPackage ?? prevLine.rate) ?? 0);
+    }
+
+    const discountPercent =
+      preserveExistingFinancials && item.discountPercent == null && prevLine
+        ? Number(prevLine.discountPercent ?? 0)
+        : Number(item.discountPercent) || 0;
+
+    const itemFlatDiscPaise =
+      item.discountAmountPaise != null
+        ? Math.round(Number(item.discountAmountPaise))
+        : toPaiseOptional(item.discountAmount) ?? 0;
+
+    const taxBasis =
+      preserveExistingFinancials && !item.taxBasis && prevLine
+        ? (prevLine.taxBasis || product.rateTaxBasis || 'exclusive')
+        : (item.taxBasis || product.rateTaxBasis || 'exclusive');
+
+    const gstPercent =
+      preserveExistingFinancials && item.gstPercent == null && prevLine
+        ? Number(prevLine.gstPercent ?? product.gstRate ?? 0)
+        : Number(item.gstPercent ?? product.gstRate ?? 0);
+
+    if (!Number.isFinite(ratePaise) || ratePaise < 0) {
+      throw new ErpError(400, 'INVALID_RATE', `Purchase rate cannot be negative for ${product.name}`);
+    }
+    if (!Number.isFinite(gstPercent) || gstPercent < 0 || gstPercent > 100) {
+      throw new ErpError(400, 'INVALID_GST_RATE', `GST percentage must be between 0 and 100 for ${product.name}`);
+    }
+    if (!Number.isFinite(discountPercent) || discountPercent < 0 || discountPercent > 100) {
+      throw new ErpError(400, 'INVALID_DISCOUNT', `Discount percentage must be between 0 and 100 for ${product.name}`);
+    }
+
+    const lineCost = computePurchaseLineCostPaise({
+      ratePaise,
+      billedQty: orderedQty,
+      freeQty,
+      discountPercent,
+      discountAmountPaise: itemFlatDiscPaise,
+      gstPercent,
+      rateTaxBasis: taxBasis,
+    });
+
+    subtotalPaise += lineCost.taxablePaise;
+    itemDiscountTotalPaise += lineCost.discountPaise;
+    gstTotalPaise += lineCost.gstPaise;
+    linesTotalPaise += lineCost.totalPayablePaise;
+
+    const itemMrpPaise =
+      item.mrpPaise != null
+        ? Math.round(Number(item.mrpPaise))
+        : toPaiseOptional(item.mrp) ?? product.mrpPaise ?? toPaiseOptional(product.mrp);
+
+    const orderedPackages = rawPackages != null && rawPackages > 0 ? rawPackages : orderedQty;
+
+    enrichedItems.push({
+      companyId:
+        item.companyId && mongoose.Types.ObjectId.isValid(item.companyId)
+          ? item.companyId
+          : product.companyId,
+      brandId:
+        item.brandId && mongoose.Types.ObjectId.isValid(item.brandId)
+          ? item.brandId
+          : product.brandId,
+      productId: product._id,
+      productCode: product.code,
+      productName: product.name || item.productName || '',
+      brandName: item.brandName || product.brand || product.company || '',
+      category: item.category || product.category,
+      packageType: resolvedPackageType,
+      packSize: resolvedPackSize,
+      measurementUnit: resolvedMeasurementUnit,
+      baseUnitsPerPackage,
+      unit: item.unit || (rawPackages != null ? resolvedPackageType.toLowerCase() : product.baseStockUnit),
+      orderedPackages,
+      receivedPackages: 0,
+      orderedQty,
+      freeQty,
+      schemeDescription: item.schemeDescription,
+      rate: fromPaise(ratePaise),
+      ratePaise,
+      ratePerPackage: fromPaise(ratePaise),
+      ratePerPackagePaise: ratePaise,
+      taxBasis,
+      discountPercent,
+      discountAmountPaise: lineCost.discountPaise,
+      taxableAmountPaise: lineCost.taxablePaise,
+      gstPercent,
+      gstAmountPaise: lineCost.gstPaise,
+      totalAmount: fromPaise(lineCost.totalPayablePaise),
+      totalAmountPaise: lineCost.totalPayablePaise,
+      ...(stripOperationalBatchFields
+        ? {}
+        : {
+            batchNumber: item.batchNumber,
+            manufactureDate: item.manufactureDate ? new Date(item.manufactureDate) : undefined,
+            expiryDate: item.expiryDate ? new Date(item.expiryDate) : undefined,
+          }),
+      mrpPaise: itemMrpPaise,
+    });
+  }
+
+  const normalizedOrderDiscPct = Number(orderDiscountPercent) || 0;
+  if (!Number.isFinite(normalizedOrderDiscPct) || normalizedOrderDiscPct < 0 || normalizedOrderDiscPct > 100) {
+    throw new ErpError(400, 'INVALID_DISCOUNT', 'Order discount percentage must be between 0 and 100');
+  }
+  const { discountPaise: pctOrderDisc } = applyDiscountPercentPaise(linesTotalPaise, normalizedOrderDiscPct);
+  const flatOrderDisc =
+    rawOrderDiscPaise != null ? Math.max(0, Math.round(Number(rawOrderDiscPaise))) : toPaiseOptional(orderDiscountAmount) ?? 0;
+  const orderDiscountPaise = Math.min(linesTotalPaise, pctOrderDisc + flatOrderDisc);
+  const totalExpectedAmountPaise = Math.max(0, linesTotalPaise - orderDiscountPaise);
+
+  return {
+    enrichedItems,
+    subtotalPaise,
+    itemDiscountTotalPaise,
+    orderDiscountPercent: normalizedOrderDiscPct,
+    orderDiscountPaise,
+    gstTotalPaise,
+    totalExpectedAmountPaise,
+  };
+}
+
 /** Create a wholesale Purchase Order in DRAFT status (never modifies sellable inventory). */
 export async function createPurchaseOrder(params: {
   tenantId?: string;
@@ -101,39 +366,12 @@ export async function createPurchaseOrder(params: {
   orderDiscountPercent?: number;
   orderDiscountAmount?: number;
   orderDiscountPaise?: number;
-  items: Array<{
-    companyId?: string;
-    brandId?: string;
-    productId: string;
-    productName?: string;
-    brandName?: string;
-    category?: string;
-    packageType?: string;
-    packSize?: number;
-    measurementUnit?: string;
-    unit?: string;
-    orderedPackages?: number;
-    orderedQty?: number;
-    freeQty?: number;
-    schemeDescription?: string;
-    rate?: number;
-    ratePaise?: number;
-    ratePerPackage?: number;
-    ratePerPackagePaise?: number;
-    taxBasis?: 'inclusive' | 'exclusive';
-    discountPercent?: number;
-    discountAmount?: number;
-    discountAmountPaise?: number;
-    gstPercent?: number;
-    batchNumber?: string;
-    manufactureDate?: string | Date;
-    expiryDate?: string | Date;
-    mrp?: number;
-    mrpPaise?: number;
-  }>;
+  items: PoLineInput[];
   expectedDeliveryDate?: string | Date;
   orderDate?: string | Date;
   notes?: string;
+  sourcePoId?: string;
+  sourceAction?: 'reorder' | 'clone';
   idempotencyKey?: string;
   createdBy: string;
 }) {
@@ -154,6 +392,8 @@ export async function createPurchaseOrder(params: {
     expectedDeliveryDate,
     orderDate,
     notes,
+    sourcePoId,
+    sourceAction,
     idempotencyKey,
     createdBy,
   } = params;
@@ -171,6 +411,34 @@ export async function createPurchaseOrder(params: {
       if (existing) return { purchaseOrder: existing, _idempotent: true };
     }
 
+    let resolvedSourcePo: any = null;
+    let resolvedSourceAction: 'reorder' | 'clone' | undefined = undefined;
+    if (sourcePoId) {
+      if (!mongoose.Types.ObjectId.isValid(sourcePoId)) {
+        throw new ErpError(400, 'INVALID_SOURCE_PO', 'Invalid sourcePoId');
+      }
+      resolvedSourcePo = await PurchaseOrder.findById(sourcePoId).session(session);
+      if (!resolvedSourcePo) {
+        throw new ErpError(404, 'SOURCE_PO_NOT_FOUND', 'Source Purchase Order not found');
+      }
+      const sourceStatus = normalizePoStatus(resolvedSourcePo.status);
+      resolvedSourceAction = sourceAction || (sourceStatus === 'CANCELLED' ? 'reorder' : 'clone');
+      if (resolvedSourceAction === 'reorder' && sourceStatus !== 'CANCELLED') {
+        throw new ErpError(
+          409,
+          'PO_REORDER_REQUIRES_CANCELLED',
+          `Reorder is only allowed from CANCELLED Purchase Orders (source ${resolvedSourcePo.poNumber} is ${sourceStatus}).`
+        );
+      }
+      if (resolvedSourceAction === 'clone' && !CLONEABLE_PO_STATUSES.has(sourceStatus)) {
+        throw new ErpError(
+          409,
+          'PO_NOT_CLONEABLE',
+          `Clone Order is available for approved, in-progress, partially received, and completed POs (source ${resolvedSourcePo.poNumber} is ${sourceStatus}).`
+        );
+      }
+    }
+
     const supplier: any = await Supplier.findById(supplierId).session(session);
     if (!supplier || supplier.isActive === false) {
       throw new ErpError(404, 'SUPPLIER_NOT_FOUND', 'Supplier not found or inactive');
@@ -184,126 +452,16 @@ export async function createPurchaseOrder(params: {
       }
     }
 
+    const computed = await normalizePoLinesAndTotals({
+      items,
+      orderDiscountPercent,
+      orderDiscountAmount,
+      orderDiscountPaise: rawOrderDiscPaise,
+      stripOperationalBatchFields: Boolean(resolvedSourcePo),
+      session,
+    });
+
     const poNumber = await nextSequenceNumber('PO', { tenantId, dateScope: 'day', session });
-    const enrichedItems: any[] = [];
-    let subtotalPaise = 0;
-    let itemDiscountTotalPaise = 0;
-    let gstTotalPaise = 0;
-    let linesTotalPaise = 0;
-
-    for (const item of items) {
-      const rawPackages = item.orderedPackages != null ? Number(item.orderedPackages) : null;
-      const orderedQty = rawPackages != null && Number.isFinite(rawPackages) && rawPackages > 0
-        ? rawPackages
-        : Number(item.orderedQty);
-      const freeQty = Math.max(0, Number(item.freeQty ?? 0));
-      if (!item.productId || !Number.isFinite(orderedQty) || orderedQty <= 0) {
-        throw new ErpError(400, 'INVALID_PO_ITEM', 'Each PO item requires a productId and positive ordered quantity');
-      }
-
-      const product: any = await Product.findById(item.productId)
-        .select('name code category company companyId brand brandId packageType packSize unit baseStockUnit unitConversions gstRate gstInclusive rateTaxBasis mrp mrpPaise')
-        .session(session);
-      if (!product) {
-        throw new ErpError(404, 'PRODUCT_NOT_FOUND', `Product not found: ${item.productId}`);
-      }
-
-      const resolvedPackageType = normalizePackageType(item.packageType || product.packageType, product.unit || product.baseStockUnit);
-      const resolvedPackSize = Number(item.packSize ?? product.packSize ?? 1);
-      const resolvedMeasurementUnit = item.measurementUnit || product.unit || product.baseStockUnit;
-      const baseUnitsPerPackage = computeBaseUnitsPerPackage({
-        packageType: resolvedPackageType,
-        packSize: resolvedPackSize,
-        unit: resolvedMeasurementUnit,
-        baseStockUnit: product.baseStockUnit,
-        unitConversions: product.unitConversions,
-      });
-
-      const ratePaise =
-        item.ratePerPackagePaise != null
-          ? Math.round(Number(item.ratePerPackagePaise))
-          : item.ratePerPackage != null
-            ? toPaiseOptional(item.ratePerPackage) ?? 0
-            : item.ratePaise != null
-              ? Math.round(Number(item.ratePaise))
-              : toPaiseOptional(item.rate) ?? 0;
-      const itemFlatDiscPaise =
-        item.discountAmountPaise != null
-          ? Math.round(Number(item.discountAmountPaise))
-          : toPaiseOptional(item.discountAmount) ?? 0;
-      const taxBasis = item.taxBasis || product.rateTaxBasis || 'exclusive';
-      const gstPercent = Number(item.gstPercent ?? product.gstRate ?? 0);
-
-      const lineCost = computePurchaseLineCostPaise({
-        ratePaise,
-        billedQty: orderedQty,
-        freeQty,
-        discountPercent: Number(item.discountPercent) || 0,
-        discountAmountPaise: itemFlatDiscPaise,
-        gstPercent,
-        rateTaxBasis: taxBasis,
-      });
-
-      subtotalPaise += lineCost.taxablePaise;
-      itemDiscountTotalPaise += lineCost.discountPaise;
-      gstTotalPaise += lineCost.gstPaise;
-      linesTotalPaise += lineCost.totalPayablePaise;
-
-      const itemMrpPaise =
-        item.mrpPaise != null
-          ? Math.round(Number(item.mrpPaise))
-          : toPaiseOptional(item.mrp) ?? product.mrpPaise ?? toPaiseOptional(product.mrp);
-
-      const orderedPackages = rawPackages != null && rawPackages > 0 ? rawPackages : orderedQty;
-
-      enrichedItems.push({
-        companyId:
-          item.companyId && mongoose.Types.ObjectId.isValid(item.companyId)
-            ? item.companyId
-            : product.companyId,
-        brandId:
-          item.brandId && mongoose.Types.ObjectId.isValid(item.brandId)
-            ? item.brandId
-            : product.brandId,
-        productId: product._id,
-        productCode: product.code,
-        productName: product.name || item.productName || '',
-        brandName: item.brandName || product.brand || product.company || '',
-        category: item.category || product.category,
-        packageType: resolvedPackageType,
-        packSize: resolvedPackSize,
-        measurementUnit: resolvedMeasurementUnit,
-        baseUnitsPerPackage,
-        unit: item.unit || (rawPackages != null ? resolvedPackageType.toLowerCase() : product.baseStockUnit),
-        orderedPackages,
-        receivedPackages: 0,
-        orderedQty,
-        freeQty,
-        schemeDescription: item.schemeDescription,
-        rate: fromPaise(ratePaise),
-        ratePaise,
-        ratePerPackage: fromPaise(ratePaise),
-        ratePerPackagePaise: ratePaise,
-        taxBasis,
-        discountPercent: Number(item.discountPercent) || 0,
-        discountAmountPaise: lineCost.discountPaise,
-        taxableAmountPaise: lineCost.taxablePaise,
-        gstPercent,
-        gstAmountPaise: lineCost.gstPaise,
-        totalAmount: fromPaise(lineCost.totalPayablePaise),
-        totalAmountPaise: lineCost.totalPayablePaise,
-        batchNumber: item.batchNumber,
-        manufactureDate: item.manufactureDate ? new Date(item.manufactureDate) : undefined,
-        expiryDate: item.expiryDate ? new Date(item.expiryDate) : undefined,
-        mrpPaise: itemMrpPaise,
-      });
-    }
-
-    const { discountPaise: pctOrderDisc } = applyDiscountPercentPaise(linesTotalPaise, orderDiscountPercent || 0);
-    const flatOrderDisc =
-      rawOrderDiscPaise != null ? Math.max(0, Math.round(Number(rawOrderDiscPaise))) : toPaiseOptional(orderDiscountAmount) ?? 0;
-    const orderDiscountPaise = Math.min(linesTotalPaise, pctOrderDisc + flatOrderDisc);
-    const totalExpectedAmountPaise = Math.max(0, linesTotalPaise - orderDiscountPaise);
 
     const [po] = await PurchaseOrder.create(
       [
@@ -311,29 +469,44 @@ export async function createPurchaseOrder(params: {
           tenantId,
           poNumber,
           status: 'DRAFT',
+          reconciliationStatus: 'Pending',
+          hasUnresolvedDiscrepancies: false,
           companyId: resolvedCompany?._id,
-          companyName: resolvedCompany?.name || enrichedItems[0]?.brandName,
+          companyName: resolvedCompany?.name || computed.enrichedItems[0]?.brandName,
           companyDealId: companyDealId && mongoose.Types.ObjectId.isValid(companyDealId) ? companyDealId : undefined,
           supplierId: supplier._id,
           supplierName: supplier.name,
           purchaseType,
           paymentType,
           paymentTermsDays: paymentTermsDays ?? supplier.paymentTermsDays ?? 0,
-          supplierInvoiceNumber: supplierInvoiceNumber?.trim(),
-          supplierInvoiceDate: supplierInvoiceDate ? new Date(supplierInvoiceDate) : undefined,
-          items: enrichedItems,
-          subtotalPaise,
-          itemDiscountTotalPaise,
-          orderDiscountPercent: Number(orderDiscountPercent) || 0,
-          orderDiscountPaise,
-          gstTotalPaise,
-          totalExpectedAmount: fromPaise(totalExpectedAmountPaise),
-          totalExpectedAmountPaise,
-          totalLandedCostPaise: totalExpectedAmountPaise,
-          balancePaise: purchaseType === 'consignment' ? 0 : totalExpectedAmountPaise,
+          supplierInvoiceNumber: resolvedSourcePo ? undefined : supplierInvoiceNumber?.trim(),
+          supplierInvoiceDate: resolvedSourcePo ? undefined : supplierInvoiceDate ? new Date(supplierInvoiceDate) : undefined,
+          items: computed.enrichedItems,
+          subtotalPaise: computed.subtotalPaise,
+          itemDiscountTotalPaise: computed.itemDiscountTotalPaise,
+          orderDiscountPercent: computed.orderDiscountPercent,
+          orderDiscountPaise: computed.orderDiscountPaise,
+          gstTotalPaise: computed.gstTotalPaise,
+          allocatedExpenseTotalPaise: 0,
+          totalExpectedAmount: fromPaise(computed.totalExpectedAmountPaise),
+          totalExpectedAmountPaise: computed.totalExpectedAmountPaise,
+          totalReceivedAmount: 0,
+          totalReceivedAmountPaise: 0,
+          totalLandedCostPaise: computed.totalExpectedAmountPaise,
+          creditNoteAdjustedPaise: 0,
+          paidAmount: 0,
+          paidAmountPaise: 0,
+          balancePaise: purchaseType === 'consignment' ? 0 : computed.totalExpectedAmountPaise,
           orderDate: orderDate ? new Date(orderDate) : new Date(),
           expectedDeliveryDate: expectedDeliveryDate ? new Date(expectedDeliveryDate) : undefined,
           notes,
+          ...(resolvedSourcePo
+            ? {
+                sourcePoId: resolvedSourcePo._id,
+                sourcePoNumber: resolvedSourcePo.poNumber,
+                sourceAction: resolvedSourceAction,
+              }
+            : {}),
           ...(cleanKey ? { idempotencyKey: cleanKey } : {}),
           createdBy,
         },
@@ -341,18 +514,397 @@ export async function createPurchaseOrder(params: {
       { session }
     );
 
+    const auditAction =
+      resolvedSourceAction === 'reorder'
+        ? 'PO_REORDER'
+        : resolvedSourceAction === 'clone'
+          ? 'PO_CLONE'
+          : 'PO_CREATE';
+
     await logAudit({
       tenantId,
-      action: 'PO_CREATE',
+      action: auditAction,
       userId: createdBy,
       collection: 'purchaseorders',
       documentId: po._id,
       before: null,
       after: po.toObject(),
+      ...(resolvedSourcePo
+        ? {
+            reason: `Created draft PO ${poNumber} via ${resolvedSourceAction} from ${resolvedSourcePo.poNumber}`,
+            metadata: {
+              sourcePoId: String(resolvedSourcePo._id),
+              sourcePoNumber: resolvedSourcePo.poNumber,
+              sourceAction: resolvedSourceAction,
+            },
+          }
+        : {}),
       session,
     });
 
     return { purchaseOrder: po, _idempotent: false };
+  });
+}
+
+/**
+ * Build a sanitized editable Draft PO prefill payload for Reorder (CANCELLED PO) or
+ * Clone (completed / approved / partially received PO), comparing previous agreed rates
+ * alongside live Product Master purchase rates for financial roles.
+ */
+export async function buildPoCopyDraft(params: {
+  purchaseOrderId: string;
+  mode: 'reorder' | 'clone';
+  isFinancial: boolean;
+}) {
+  const { purchaseOrderId, mode, isFinancial } = params;
+  const po: any = await PurchaseOrder.findById(purchaseOrderId)
+    .populate('supplierId', 'name isActive paymentTermsDays')
+    .lean();
+  if (!po) {
+    throw new ErpError(404, 'PO_NOT_FOUND', 'Purchase order not found');
+  }
+
+  const canonicalStatus = normalizePoStatus(po.status);
+  if (mode === 'reorder' && canonicalStatus !== 'CANCELLED') {
+    throw new ErpError(
+      409,
+      'PO_REORDER_REQUIRES_CANCELLED',
+      `Reorder is only allowed for cancelled Purchase Orders (current status: ${canonicalStatus}).`
+    );
+  }
+  if (mode === 'clone' && !CLONEABLE_PO_STATUSES.has(canonicalStatus)) {
+    throw new ErpError(
+      409,
+      'PO_NOT_CLONEABLE',
+      `Clone Order is available for completed, approved, ordered, or partially received Purchase Orders (current status: ${canonicalStatus}).`
+    );
+  }
+
+  const productIds = [
+    ...new Set((po.items || []).map((it: any) => String(it.productId)).filter((id: string) => mongoose.Types.ObjectId.isValid(id))),
+  ];
+  const products: any[] = productIds.length
+    ? await Product.find({ _id: { $in: productIds } })
+        .select('name code company companyId brand brandId category packageType packSize unit baseStockUnit unitConversions pricingBasis gstRate gstInclusive rateTaxBasis purchaseRate purchaseRatePaise mrp mrpPaise isActive')
+        .lean()
+    : [];
+  const productMap = new Map<string, any>();
+  for (const p of products) productMap.set(String(p._id), p);
+
+  const items = (po.items || []).map((it: any) => {
+    const pid = String(it.productId?._id || it.productId || '');
+    const prod = productMap.get(pid);
+    const orderedPkgs = Number(it.orderedPackages ?? it.orderedQty ?? 0);
+    const prevRatePaise =
+      it.ratePerPackagePaise != null
+        ? Math.round(Number(it.ratePerPackagePaise))
+        : it.ratePaise != null
+          ? Math.round(Number(it.ratePaise))
+          : toPaiseOptional(it.ratePerPackage ?? it.rate) ?? 0;
+
+    const normMaster = prod ? computeNormalizedProductPricing(prod) : null;
+    const masterRatePaise = normMaster?.purchaseRatePerPackagePaise ?? null;
+
+    return {
+      companyId: it.companyId ? String(it.companyId) : prod?.companyId ? String(prod.companyId) : '',
+      brandId: it.brandId ? String(it.brandId) : prod?.brandId ? String(prod.brandId) : '',
+      productId: pid,
+      productCode: it.productCode || prod?.code || '',
+      productName: prod?.name || it.productName || '',
+      brandName: it.brandName || prod?.brand || prod?.company || po.companyName || '',
+      category: it.category || prod?.category || '',
+      packageType: normalizePackageType(it.packageType || prod?.packageType, prod?.unit || prod?.baseStockUnit),
+      packSize: Number(it.packSize ?? prod?.packSize ?? 1),
+      measurementUnit: it.measurementUnit || prod?.unit || prod?.baseStockUnit || it.unit || 'kg',
+      orderedPackages: orderedPkgs,
+      freeQty: Number(it.freeQty || 0),
+      isProductActive: prod ? prod.isActive !== false : false,
+      ...(isFinancial
+        ? {
+            rate: fromPaise(prevRatePaise),
+            ratePerPackage: fromPaise(prevRatePaise),
+            ratePerPackagePaise: prevRatePaise,
+            gstPercent: Number(it.gstPercent ?? prod?.gstRate ?? 0),
+            discountPercent: Number(it.discountPercent ?? 0),
+            taxBasis: (it.taxBasis || prod?.rateTaxBasis || 'exclusive') as 'inclusive' | 'exclusive',
+            previousRatePerPackage: fromPaise(prevRatePaise),
+            previousRatePerPackagePaise: prevRatePaise,
+            previousGstPercent: Number(it.gstPercent ?? 0),
+            previousDiscountPercent: Number(it.discountPercent ?? 0),
+            previousTaxBasis: (it.taxBasis || 'exclusive') as 'inclusive' | 'exclusive',
+            currentMasterPurchaseRate: masterRatePaise != null ? fromPaise(masterRatePaise) : null,
+            currentMasterPurchaseRatePaise: masterRatePaise,
+            currentMasterRateTaxBasis: normMaster?.purchaseTaxBasis || prod?.rateTaxBasis || 'inclusive',
+            currentMasterGstPercent: Number(prod?.gstRate ?? 0),
+          }
+        : {}),
+    };
+  });
+
+  const supObj = po.supplierId && typeof po.supplierId === 'object' ? po.supplierId : null;
+  return {
+    sourcePoId: String(po._id),
+    sourcePoNumber: po.poNumber,
+    sourceStatus: canonicalStatus,
+    sourceAction: mode,
+    redactedFinancials: !isFinancial,
+    supplierId: supObj?._id ? String(supObj._id) : String(po.supplierId || ''),
+    supplierName: supObj?.name || po.supplierName || '',
+    supplierActive: supObj ? supObj.isActive !== false : true,
+    companyId: po.companyId ? String(po.companyId) : '',
+    companyName: po.companyName || '',
+    companyDealId: isFinancial && po.companyDealId ? String(po.companyDealId) : '',
+    purchaseType: po.purchaseType || 'owned',
+    paymentType: po.paymentType || 'credit',
+    paymentTermsDays: isFinancial ? Number(po.paymentTermsDays ?? supObj?.paymentTermsDays ?? 0) : 0,
+    orderDiscountPercent: isFinancial ? Number(po.orderDiscountPercent || 0) : 0,
+    orderDate: getIstDateKey(new Date()),
+    expectedDeliveryDate: '',
+    notes: '',
+    items,
+  };
+}
+
+/**
+ * Edit an existing Purchase Order. Full item, quantity, supplier, rate, GST, and discount
+ * edits are permitted strictly in DRAFT status; metadata-only updates preserve historical rules.
+ */
+export async function updateDraftPurchaseOrder(params: {
+  tenantId?: string;
+  purchaseOrderId: string;
+  isFinancial: boolean;
+  updatedBy: string;
+  body: Record<string, any>;
+}) {
+  const { tenantId = 'shop', purchaseOrderId, isFinancial, updatedBy, body } = params;
+
+  return withTransaction(async (session) => {
+    const po: any = await PurchaseOrder.findById(purchaseOrderId).session(session);
+    if (!po) throw new ErpError(404, 'PO_NOT_FOUND', 'Purchase order not found');
+
+    const current = normalizePoStatus(po.status);
+    if (current === 'CANCELLED' || current === 'CLOSED') {
+      throw new ErpError(409, 'PO_NOT_EDITABLE', `Cannot update a PO in status ${current}`);
+    }
+
+    const structuralKeys = [
+      'items',
+      'supplierId',
+      'companyId',
+      'companyDealId',
+      'purchaseType',
+      'paymentType',
+      'orderDiscountPercent',
+      'orderDiscountAmount',
+      'orderDiscountPaise',
+      'orderDate',
+    ];
+    const hasStructuralChanges = structuralKeys.some((k) => body[k] !== undefined);
+
+    if (current !== 'DRAFT') {
+      if (hasStructuralChanges) {
+        throw new ErpError(
+          409,
+          'PO_NOT_EDITABLE',
+          `Only DRAFT Purchase Orders can edit products, quantities, supplier, rates, GST, or discounts (current status: ${current}).`
+        );
+      }
+      const allowedMetadata = ['expectedDeliveryDate', 'notes', 'supplierInvoiceNumber', 'supplierInvoiceDate', 'paymentTermsDays'];
+      const before = po.toObject();
+      let changed = false;
+      for (const field of allowedMetadata) {
+        if (body[field] !== undefined) {
+          po[field] =
+            field === 'expectedDeliveryDate' || field === 'supplierInvoiceDate'
+              ? (body[field] ? new Date(body[field]) : undefined)
+              : body[field];
+          changed = true;
+        }
+      }
+      if (changed) {
+        po.updatedBy = updatedBy;
+        await po.save({ session });
+        await logAudit({
+          tenantId,
+          action: 'PO_UPDATE',
+          userId: updatedBy,
+          collection: 'purchaseorders',
+          documentId: po._id,
+          before,
+          after: po.toObject(),
+          session,
+        });
+      }
+      return po;
+    }
+
+    // Enforce zero GRN / receipt / invoice side effects on DRAFT before structural edit
+    const [grCount, invCount] = await Promise.all([
+      GoodsReceipt.countDocuments({ purchaseOrderId: po._id }).session(session),
+      SupplierPurchaseInvoice.countDocuments({
+        purchaseOrderId: po._id,
+        reviewStatus: { $ne: 'REJECTED' },
+      }).session(session),
+    ]);
+    const hasReceivedQty = (po.items || []).some(
+      (it: any) => Number(it.receivedPackages ?? it.receivedQty ?? 0) > 0
+    );
+    if (grCount > 0 || invCount > 0 || hasReceivedQty) {
+      throw new ErpError(
+        409,
+        'PO_HAS_RECEIPTS',
+        `Draft PO ${po.poNumber} cannot be edited while linked receipts or supplier invoices exist.`
+      );
+    }
+
+    if (!isFinancial) {
+      const hasRateMutation =
+        body.orderDiscountPercent != null && Number(body.orderDiscountPercent) !== Number(po.orderDiscountPercent || 0) ||
+        body.orderDiscountAmount != null ||
+        body.orderDiscountPaise != null ||
+        (Array.isArray(body.items) &&
+          body.items.some(
+            (it: any) =>
+              it.rate != null ||
+              it.ratePaise != null ||
+              it.ratePerPackage != null ||
+              it.ratePerPackagePaise != null ||
+              it.discountPercent != null ||
+              it.discountAmount != null ||
+              it.discountAmountPaise != null
+          ));
+      if (hasRateMutation) {
+        throw new ErpError(
+          403,
+          'FINANCIAL_ACCESS_REQUIRED',
+          'Financial authorization is required to set or modify wholesale purchase rates or discounts.'
+        );
+      }
+    }
+
+    const before = po.toObject();
+
+    if (body.supplierId && String(body.supplierId) !== String(po.supplierId)) {
+      const supplier: any = await Supplier.findById(body.supplierId).session(session);
+      if (!supplier || supplier.isActive === false) {
+        throw new ErpError(404, 'SUPPLIER_NOT_FOUND', 'Supplier not found or inactive');
+      }
+      po.supplierId = supplier._id;
+      po.supplierName = supplier.name;
+    }
+
+    if (body.companyId !== undefined) {
+      if (body.companyId) {
+        const comp: any = await CompanyMaster.findById(body.companyId).session(session);
+        if (!comp || comp.isActive === false) {
+          throw new ErpError(404, 'COMPANY_NOT_FOUND', 'Company master record not found or inactive');
+        }
+        po.companyId = comp._id;
+        po.companyName = comp.name;
+      } else {
+        po.companyId = undefined;
+      }
+    }
+
+    if (body.companyDealId !== undefined) {
+      po.companyDealId =
+        body.companyDealId && mongoose.Types.ObjectId.isValid(body.companyDealId)
+          ? body.companyDealId
+          : undefined;
+    }
+    if (body.purchaseType === 'owned' || body.purchaseType === 'consignment') {
+      po.purchaseType = body.purchaseType;
+    }
+    if (body.paymentType === 'cash' || body.paymentType === 'credit') {
+      po.paymentType = body.paymentType;
+    }
+    if (body.paymentTermsDays !== undefined && isFinancial) {
+      po.paymentTermsDays = Math.max(0, Number(body.paymentTermsDays || 0));
+    }
+    if (body.orderDate !== undefined) {
+      po.orderDate = body.orderDate ? new Date(body.orderDate) : new Date();
+    }
+    if (body.expectedDeliveryDate !== undefined) {
+      po.expectedDeliveryDate = body.expectedDeliveryDate ? new Date(body.expectedDeliveryDate) : undefined;
+    }
+    if (body.notes !== undefined) {
+      po.notes = body.notes;
+    }
+
+    const incomingItems: PoLineInput[] = Array.isArray(body.items)
+      ? body.items
+      : (po.items || []).map((it: any) => ({
+          _id: it._id ? String(it._id) : undefined,
+          companyId: it.companyId ? String(it.companyId) : undefined,
+          brandId: it.brandId ? String(it.brandId) : undefined,
+          productId: String(it.productId),
+          productName: it.productName,
+          brandName: it.brandName,
+          category: it.category,
+          packageType: it.packageType,
+          packSize: it.packSize,
+          measurementUnit: it.measurementUnit,
+          unit: it.unit,
+          orderedPackages: it.orderedPackages ?? it.orderedQty,
+          orderedQty: it.orderedQty,
+          freeQty: it.freeQty,
+          ratePerPackagePaise: it.ratePerPackagePaise ?? it.ratePaise,
+          taxBasis: it.taxBasis,
+          discountPercent: it.discountPercent,
+          discountAmountPaise: it.discountAmountPaise,
+          gstPercent: it.gstPercent,
+          mrpPaise: it.mrpPaise,
+        }));
+
+    if (incomingItems.length === 0) {
+      throw new ErpError(400, 'ITEMS_REQUIRED', 'Draft Purchase Order must include at least one item.');
+    }
+
+    const computed = await normalizePoLinesAndTotals({
+      items: incomingItems,
+      orderDiscountPercent: isFinancial
+        ? (body.orderDiscountPercent !== undefined ? body.orderDiscountPercent : po.orderDiscountPercent || 0)
+        : (po.orderDiscountPercent || 0),
+      orderDiscountAmount: isFinancial ? body.orderDiscountAmount : undefined,
+      orderDiscountPaise: isFinancial ? body.orderDiscountPaise : undefined,
+      stripOperationalBatchFields: true,
+      existingItems: po.items || [],
+      preserveExistingFinancials: !isFinancial,
+      session,
+    });
+
+    po.items = computed.enrichedItems;
+    if (!po.companyId && computed.enrichedItems[0]?.brandName) {
+      po.companyName = computed.enrichedItems[0].brandName;
+    }
+    po.subtotalPaise = computed.subtotalPaise;
+    po.itemDiscountTotalPaise = computed.itemDiscountTotalPaise;
+    po.orderDiscountPercent = computed.orderDiscountPercent;
+    po.orderDiscountPaise = computed.orderDiscountPaise;
+    po.gstTotalPaise = computed.gstTotalPaise;
+    po.totalExpectedAmount = fromPaise(computed.totalExpectedAmountPaise);
+    po.totalExpectedAmountPaise = computed.totalExpectedAmountPaise;
+    po.totalLandedCostPaise = computed.totalExpectedAmountPaise;
+    po.balancePaise = po.purchaseType === 'consignment' ? 0 : computed.totalExpectedAmountPaise;
+    po.status = 'DRAFT';
+    po.reconciliationStatus = 'Pending';
+    po.updatedBy = updatedBy;
+
+    await po.save({ session });
+
+    await logAudit({
+      tenantId,
+      action: 'PO_DRAFT_UPDATE',
+      userId: updatedBy,
+      collection: 'purchaseorders',
+      documentId: po._id,
+      before,
+      after: po.toObject(),
+      reason: `Edited Draft PO ${po.poNumber}`,
+      session,
+    });
+
+    return po;
   });
 }
 
@@ -362,10 +914,13 @@ export async function transitionPurchaseOrderStatus(params: {
   purchaseOrderId: string;
   targetStatus: string;
   reason?: string;
+  cancellationReason?: string;
+  cancellationExplanation?: string;
   allowCloseShort?: boolean;
   supplierInvoiceNumber?: string;
   supplierInvoiceDate?: string | Date;
   updatedBy: string;
+  updatedByName?: string;
 }) {
   const target = normalizePoStatus(params.targetStatus);
 
@@ -375,6 +930,9 @@ export async function transitionPurchaseOrderStatus(params: {
 
     const current = normalizePoStatus(po.status);
     if (current === target) {
+      if (target === 'CANCELLED') {
+        throw new ErpError(409, 'PO_ALREADY_CANCELLED', `Purchase Order ${po.poNumber} is already cancelled.`);
+      }
       return po;
     }
     if (!isValidPoTransition(current, target)) {
@@ -383,6 +941,116 @@ export async function transitionPurchaseOrderStatus(params: {
         'INVALID_PO_TRANSITION',
         `Cannot transition PO ${po.poNumber} from ${current} to ${target}`
       );
+    }
+
+    if (target === 'CANCELLED') {
+      const reasonVal = String(params.cancellationReason ?? params.reason ?? '').trim();
+      if (!PO_CANCELLATION_REASONS.includes(reasonVal as PoCancellationReason)) {
+        throw new ErpError(
+          400,
+          'CANCELLATION_REASON_REQUIRED',
+          `Cancellation reason is mandatory and must be selected from: ${PO_CANCELLATION_REASONS.join(', ')}.`
+        );
+      }
+      const explanationVal = String(params.cancellationExplanation ?? '').trim();
+      if (reasonVal === 'Other' && !explanationVal) {
+        throw new ErpError(
+          400,
+          'CANCELLATION_EXPLANATION_REQUIRED',
+          'Additional explanation is mandatory when cancellation reason is "Other".'
+        );
+      }
+
+      // Guard 1: Prevent direct cancellation if any posted GRN / received quantity exists
+      const [grCount, postedInvCount, pendingInvCount, activePaymentCount, activeExpenseCount] =
+        await Promise.all([
+          GoodsReceipt.countDocuments({ purchaseOrderId: po._id }).session(session),
+          SupplierPurchaseInvoice.countDocuments({
+            purchaseOrderId: po._id,
+            reviewStatus: 'GRN_POSTED',
+          }).session(session),
+          SupplierPurchaseInvoice.countDocuments({
+            purchaseOrderId: po._id,
+            reviewStatus: { $in: ['PENDING_REVIEW', 'DISCREPANCY_REVIEW', 'RESOLVED_READY_TO_POST'] },
+          }).session(session),
+          SupplierPayment.countDocuments({
+            $or: [{ purchaseOrderId: po._id }, { 'poAllocations.purchaseOrderId': po._id }],
+          }).session(session),
+          PurchaseExpense.countDocuments({
+            purchaseOrderId: po._id,
+          }).session(session),
+        ]);
+
+      const hasReceivedQty = (po.items || []).some(
+        (it: any) =>
+          Number(it.receivedPackages ?? it.receivedQty ?? 0) > 0 ||
+          Number(it.receivedFreeQty ?? 0) > 0
+      );
+      if (grCount > 0 || postedInvCount > 0 || hasReceivedQty || Number(po.totalReceivedAmountPaise || 0) > 0) {
+        throw new ErpError(
+          409,
+          'PO_HAS_POSTED_GRN',
+          `Cannot cancel PO ${po.poNumber} because posted Goods Receipts (GRNs) exist. Record a Supplier Return / credit note instead.`
+        );
+      }
+
+      if (
+        activePaymentCount > 0 ||
+        Number(po.paidAmountPaise || 0) > 0 ||
+        Number(po.creditNoteAdjustedPaise || 0) > 0 ||
+        activeExpenseCount > 0 ||
+        Number(po.allocatedExpenseTotalPaise || 0) > 0
+      ) {
+        throw new ErpError(
+          409,
+          'PO_HAS_FINANCIAL_TRANSACTIONS',
+          `Cannot cancel PO ${po.poNumber} because unreversed supplier payments or procurement expense transactions exist on this order.`
+        );
+      }
+
+      if (pendingInvCount > 0) {
+        throw new ErpError(
+          409,
+          'PO_HAS_PENDING_INVOICES',
+          `Cannot cancel PO ${po.poNumber} while ${pendingInvCount} submitted supplier invoice(s) remain under review. Reject those invoices first.`
+        );
+      }
+
+      const before = po.toObject();
+      const now = new Date();
+      po.status = 'CANCELLED';
+      po.cancellationReason = reasonVal;
+      po.cancellationExplanation = explanationVal || undefined;
+      po.cancelledBy = params.updatedBy;
+      if (params.updatedByName) po.cancelledByName = params.updatedByName;
+      po.cancelledAt = now;
+      po.reconciliationStatus = 'Not Applicable';
+      po.hasUnresolvedDiscrepancies = false;
+      po.balancePaise = 0;
+
+      await po.save({ session });
+
+      await logAudit({
+        tenantId: params.tenantId || 'shop',
+        action: 'PO_CANCELLED',
+        userId: params.updatedBy,
+        collection: 'purchaseorders',
+        documentId: po._id,
+        before,
+        after: po.toObject(),
+        reason: explanationVal ? `${reasonVal} — ${explanationVal}` : reasonVal,
+        metadata: {
+          poNumber: po.poNumber,
+          cancellationReason: reasonVal,
+          cancellationExplanation: explanationVal || null,
+          cancelledBy: params.updatedBy,
+          ...(params.updatedByName ? { cancelledByName: params.updatedByName } : {}),
+          cancelledAt: now.toISOString(),
+        },
+        session,
+      });
+
+      return po;
     }
 
     if (target === 'CLOSED' || target === 'RECEIVED') {
@@ -429,11 +1097,6 @@ export async function transitionPurchaseOrderStatus(params: {
     } else if (target === 'CLOSED') {
       po.closedBy = params.updatedBy;
       po.closedAt = now;
-    } else if (target === 'CANCELLED') {
-      po.cancelledBy = params.updatedBy;
-      po.cancelledAt = now;
-      if (params.reason) po.cancellationReason = params.reason;
-      po.balancePaise = 0;
     }
 
     if (params.supplierInvoiceNumber) po.supplierInvoiceNumber = params.supplierInvoiceNumber.trim();
@@ -1052,6 +1715,9 @@ export async function addPurchaseOrderExpense(params: {
 
     const po = await PurchaseOrder.findById(params.purchaseOrderId).session(session);
     if (!po) throw new ErpError(404, 'PO_NOT_FOUND', 'Purchase order not found');
+    if (normalizePoStatus(po.status) === 'CANCELLED') {
+      throw new ErpError(409, 'PO_CANCELLED', `Cannot add expenses to cancelled Purchase Order ${po.poNumber}.`);
+    }
 
     const amountPaise = toPaise(params.amount);
     if (amountPaise < 0) throw new ErpError(400, 'INVALID_EXPENSE_AMOUNT', 'Expense amount must be >= 0');
@@ -1142,6 +1808,9 @@ export async function allocatePurchaseOrderExpenses(params: {
   return withTransaction(async (session) => {
     const po: any = await PurchaseOrder.findById(purchaseOrderId).session(session);
     if (!po) throw new ErpError(404, 'PO_NOT_FOUND', 'Purchase order not found');
+    if (normalizePoStatus(po.status) === 'CANCELLED') {
+      throw new ErpError(409, 'PO_CANCELLED', `Cannot allocate expenses on cancelled Purchase Order ${po.poNumber}.`);
+    }
 
     const grs: any[] = await GoodsReceipt.find({ purchaseOrderId: po._id }).session(session);
     const batchIds = [...new Set(
@@ -1483,7 +2152,7 @@ export async function upsertPurchaseShipmentLogistics(params: {
   return withTransaction(async (session) => {
     const po: any = await PurchaseOrder.findById(purchaseOrderId).session(session);
     if (!po) throw new ErpError(404, 'PO_NOT_FOUND', 'Purchase order not found');
-    if (po.status === 'CANCELLED' || po.status === 'cancelled') {
+    if (normalizePoStatus(po.status) === 'CANCELLED') {
       throw new ErpError(409, 'PO_CANCELLED', 'Cannot update logistics on a cancelled Purchase Order');
     }
 

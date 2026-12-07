@@ -118,18 +118,22 @@ export const authenticate = async (req: any, res: any, next: any) => {
     // Live account status check when database is online
     if (mongoose.connection.readyState === 1 && payload.id && mongoose.Types.ObjectId.isValid(payload.id)) {
       if (payload.col === 'staff') {
-        const staff = await StaffUserMongo.findById(payload.id).select('active role tenantId').lean() as any;
+        const staff = await StaffUserMongo.findById(payload.id).select('active role name email tenantId').lean() as any;
         if (!staff || !staff.active) {
           return res.status(403).json({ error: 'Staff account is deactivated or missing.' });
         }
         req.user.role = staff.role;
+        if (staff.name) req.user.name = staff.name;
+        if (staff.email) req.user.email = staff.email;
         if (staff.tenantId) req.user.tenantId = staff.tenantId;
       } else if (payload.col === 'admin') {
-        const admin = await AdminUserMongo.findById(payload.id).select('isActive role permissions').lean() as any;
+        const admin = await AdminUserMongo.findById(payload.id).select('isActive role name email permissions').lean() as any;
         if (!admin || !admin.isActive) {
           return res.status(403).json({ error: 'Admin account is disabled or missing.' });
         }
         req.user.role = admin.role;
+        if (admin.name) req.user.name = admin.name;
+        if (admin.email) req.user.email = admin.email;
         req.user.permissions = admin.permissions;
       } else if (payload.col === 'user') {
         const mobileUser = await UserMongo.findById(payload.id).select('_id role').lean() as any;

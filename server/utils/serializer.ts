@@ -260,6 +260,12 @@ export function serializeGoodsReceipt(gr: any, userRole?: string): any {
 export function serializePurchaseOrder(po: any, userRole?: string): any {
   if (!po) return null;
   const doc = toPlainObject(po);
+  const isCancelled = ['CANCELLED', 'cancelled'].includes(String(doc.status || ''));
+
+  if (isCancelled) {
+    doc.reconciliationStatus = 'Not Applicable';
+    doc.hasUnresolvedDiscrepancies = false;
+  }
 
   if (!isFinancialAuthorized(userRole)) {
     delete doc.subtotalPaise;
@@ -287,7 +293,7 @@ export function serializePurchaseOrder(po: any, userRole?: string): any {
         const receivedPkgs = Number(i.receivedPackages ?? i.receivedQty ?? 0);
         i.orderedPackages = orderedPkgs;
         i.receivedPackages = receivedPkgs;
-        i.pendingPackages = Math.max(0, Math.round((orderedPkgs - receivedPkgs) * 1_000_000) / 1_000_000);
+        i.pendingPackages = isCancelled ? 0 : Math.max(0, Math.round((orderedPkgs - receivedPkgs) * 1_000_000) / 1_000_000);
         delete i.rate;
         delete i.ratePaise;
         delete i.ratePerPackage;
@@ -310,7 +316,7 @@ export function serializePurchaseOrder(po: any, userRole?: string): any {
       const receivedPkgs = Number(i.receivedPackages ?? i.receivedQty ?? 0);
       i.orderedPackages = orderedPkgs;
       i.receivedPackages = receivedPkgs;
-      i.pendingPackages = Math.max(0, Math.round((orderedPkgs - receivedPkgs) * 1_000_000) / 1_000_000);
+      i.pendingPackages = isCancelled ? 0 : Math.max(0, Math.round((orderedPkgs - receivedPkgs) * 1_000_000) / 1_000_000);
       return i;
     });
   }

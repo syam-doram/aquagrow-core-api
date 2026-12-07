@@ -909,6 +909,17 @@ export async function postSupplierInvoiceGrn(params: {
 
     const po: any = await PurchaseOrder.findById(inv.purchaseOrderId).session(session);
     if (!po) throw new ErpError(404, 'PO_NOT_FOUND', 'Linked Purchase Order not found');
+    const canonicalPoStatus = normalizePoStatus(po.status);
+    if (canonicalPoStatus === 'CANCELLED') {
+      throw new ErpError(409, 'PO_CANCELLED', `Cannot post Goods Receipt for cancelled Purchase Order ${po.poNumber}.`);
+    }
+    if (!['APPROVED', 'ORDERED', 'DISPATCHED', 'PARTIALLY_RECEIVED'].includes(canonicalPoStatus)) {
+      throw new ErpError(
+        409,
+        'PO_NOT_RECEIVABLE',
+        `Purchase Order ${po.poNumber} in status ${canonicalPoStatus} cannot accept Goods Receipt posting.`
+      );
+    }
 
     const grId = new mongoose.Types.ObjectId();
     const receiptNumber = await nextSequenceNumber('GR', { tenantId, dateScope: 'day', session });
