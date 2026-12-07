@@ -362,6 +362,12 @@ export async function createSaleInvoice(params: CreateSaleInvoiceParams) {
       }
       const approvedRatePaise = readiness.approvedSellingRatePaise;
       const normPricing = readiness.pricing;
+      const resolvedBillingMode: 'cash' | 'credit' =
+        billingMode === 'credit'
+          ? 'credit'
+          : billingMode === 'cash'
+            ? 'cash'
+            : (enforceStrictCredit || payment?.method === 'Credit' || payment?.method === 'Mixed' ? 'credit' : 'cash');
       const effBilledUnit =
         reqUnit ||
         (prod.pricingBasis === 'per_package' || prod.packageType
@@ -383,25 +389,40 @@ export async function createSaleInvoice(params: CreateSaleInvoiceParams) {
       let pricingRatePaise: number;
       let pricingQty: number;
       if (isExplicitBaseRate) {
-        pricingRatePaise = normPricing.sellingRatePerBaseUnitPaise ?? approvedRatePaise;
+        pricingRatePaise =
+          resolvedBillingMode === 'credit'
+            ? (normPricing.creditSellingRatePerBaseUnitPaise ?? normPricing.sellingRatePerBaseUnitPaise ?? approvedRatePaise)
+            : (normPricing.cashSellingRatePerBaseUnitPaise ?? normPricing.sellingRatePerBaseUnitPaise ?? approvedRatePaise);
         pricingQty = deduction.baseQuantity;
       } else if (isLegacyUnpackedFixture) {
-        pricingRatePaise = approvedRatePaise;
+        pricingRatePaise =
+          resolvedBillingMode === 'credit'
+            ? (prod.creditSellingRatePaise ?? approvedRatePaise)
+            : (prod.cashSellingRatePaise ?? approvedRatePaise);
         pricingQty = qty;
       } else {
-        pricingRatePaise = normPricing.sellingRatePerPackagePaise ?? approvedRatePaise;
+        pricingRatePaise =
+          resolvedBillingMode === 'credit'
+            ? (normPricing.creditSellingRatePerPackagePaise ?? normPricing.sellingRatePerPackagePaise ?? approvedRatePaise)
+            : (normPricing.cashSellingRatePerPackagePaise ?? normPricing.sellingRatePerPackagePaise ?? approvedRatePaise);
         pricingQty =
           normPricing.baseUnitsPerPackage > 0
             ? Math.round((deduction.baseQuantity / normPricing.baseUnitsPerPackage) * 1_000_000) / 1_000_000
             : qty;
       }
 
+      const usesDualInclRate =
+        resolvedBillingMode === 'credit'
+          ? prod.creditSellingRatePaise != null || prod.creditSellingRate != null
+          : prod.cashSellingRatePaise != null || prod.cashSellingRate != null;
+      const lineGstInclusive = usesDualInclRate ? true : prod.gstInclusive !== false;
+
       const linePricing = computeLinePricingPaise({
         ratePaise: pricingRatePaise,
         quantity: pricingQty,
         discountPercent: effectiveDiscount,
         gstPercent: prod.gstRate ?? 0,
-        gstInclusive: prod.gstInclusive !== false,
+        gstInclusive: lineGstInclusive,
       });
       const displayUnitPricePaise = qty > 0 ? Math.round(linePricing.grossPaise / qty) : pricingRatePaise;
 
@@ -418,6 +439,7 @@ export async function createSaleInvoice(params: CreateSaleInvoiceParams) {
         productCode: prod.code,
         hsnCode: prod.hsnCode,
         unit: effBilledUnit,
+        appliedRateMode: resolvedBillingMode,
         usageInstructions: prod.usageInstructions
           ? {
               purpose: prod.usageInstructions.purpose,
@@ -525,6 +547,7 @@ export async function createSaleInvoice(params: CreateSaleInvoiceParams) {
           cultureId: linkedCulture?._id,
           pondId: pondId || linkedCulture?.pondId,
           items: resolvedItems,
+          billingMode: enforceStrictCredit || billingMode === 'credit' ? 'credit' : 'cash',
           subtotalPaise,
           discountTotalPaise,
           gstTotalPaise,

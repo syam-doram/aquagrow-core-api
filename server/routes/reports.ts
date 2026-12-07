@@ -999,7 +999,7 @@ router.get(
       const [products, batches] = await Promise.all([
         allProductIds.length > 0
           ? Product.find({ _id: { $in: allProductIds } })
-              .select('name code company brand category packageType packSize unit baseStockUnit pricingBasis gstRate gstInclusive rateTaxBasis mrp mrpPaise approvedSellingRate approvedSellingRatePaise purchaseRate purchaseRatePaise landedCostPerUnit landedCostPerUnitPaise unitConversions')
+              .select('name code company brand category packageType packSize unit baseStockUnit pricingBasis gstRate gstInclusive rateTaxBasis mrp mrpPaise approvedSellingRate approvedSellingRatePaise cashSellingRate cashSellingRatePaise cashSellingDiscountPercent creditSellingRate creditSellingRatePaise creditSellingDiscountPercent purchaseRate purchaseRatePaise landedCostPerUnit landedCostPerUnitPaise unitConversions')
               .lean()
           : [],
         receiptIds.length > 0

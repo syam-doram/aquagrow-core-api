@@ -10,7 +10,7 @@
  *  - profit / margin / grossProfitPaise / costSnapshotPaise / transportCharges
  *  - confidential farmer notes/documents unless permitted
  */
-import { FINANCIAL_AUTHORIZED_ROLES } from '../constants/roles.js';
+import { ADMIN_ROLES, FINANCIAL_AUTHORIZED_ROLES } from '../constants/roles.js';
 import { computeProfitMetricsPaise, fromPaise } from './money.js';
 import { evaluateProductBillingReadiness } from './productReadiness.js';
 import { computeBaseUnitsPerPackage, normalizePackageType } from './packageConversion.js';
@@ -34,15 +34,22 @@ export function serializeProduct(product: any, userRole?: string): any {
   const doc = toPlainObject(product);
   const readiness = evaluateProductBillingReadiness(doc);
   const financialAuthorized = isFinancialAuthorized(userRole);
+  const isAdminViewer = Boolean(userRole && ADMIN_ROLES.has(userRole));
+  const pNorm = readiness.pricing;
 
   if (!financialAuthorized) {
     delete doc.purchaseRate;
     delete doc.purchaseRatePaise;
+    delete doc.purchaseRateInclGst;
+    delete doc.purchaseRateInclGstPaise;
+    delete doc.purchaseDiscountPercent;
     delete doc.rateTaxBasis;
     delete doc.totalPurchaseCost;
     delete doc.totalPurchaseCostPaise;
     delete doc.landedCostPerUnit;
     delete doc.landedCostPerUnitPaise;
+    delete doc.landedCostInclGstPerPackagePaise;
+    delete doc.landedCostNetExclGstPerPackagePaise;
     delete doc.discountAmount;
     delete doc.discountAmountPaise;
     delete doc.discountPercentage;
@@ -53,56 +60,127 @@ export function serializeProduct(product: any, userRole?: string): any {
     delete doc.grossProfitPaise;
     delete doc.profitMarginPercent;
     delete doc.markupPercent;
+    delete doc.cashNetRevenueExclGstPaise;
+    delete doc.cashOutputGstPaise;
+    delete doc.cashGrossProfitPaise;
+    delete doc.cashGrossMarginPercent;
+    delete doc.creditNetRevenueExclGstPaise;
+    delete doc.creditOutputGstPaise;
+    delete doc.creditGrossProfitPaise;
+    delete doc.creditGrossMarginPercent;
+    delete doc.belowCostCash;
+    delete doc.belowCostCredit;
+    delete doc.belowCostWarning;
     delete doc.purchaseRatePerPackagePaise;
     delete doc.purchaseRateInclGstPerPackagePaise;
     delete doc.purchaseRateExclGstPerPackagePaise;
     delete doc.wholesaleExceedsMrp;
+    if (doc.pendingPriceReview && typeof doc.pendingPriceReview === 'object') {
+      doc.pendingPriceReview = {
+        ...doc.pendingPriceReview,
+        belowCostWarning: undefined,
+        warnings: Array.isArray(doc.pendingPriceReview.warnings)
+          ? doc.pendingPriceReview.warnings.filter((w: string) => !/below.*cost|purchase|wholesale/i.test(w))
+          : [],
+      };
+    }
+    // Ordinary billing / shop staff must never see discount percentages, profit, or margins.
+    if (!isAdminViewer) {
+      delete doc.sellingDiscountPercent;
+      delete doc.cashSellingDiscountPercent;
+      delete doc.creditSellingDiscountPercent;
+      delete doc.pendingPriceReview;
+      delete doc.creditBelowCashWarning;
+    }
   } else {
-    const pNorm = readiness.pricing;
     doc.purchaseRatePerPackagePaise = pNorm.purchaseRatePerPackagePaise;
     doc.purchaseRateInclGstPerPackagePaise = pNorm.purchaseRateInclGstPerPackagePaise;
     doc.purchaseRateExclGstPerPackagePaise = pNorm.purchaseRateExclGstPerPackagePaise;
+    doc.purchaseRateInclGst = pNorm.purchaseRateInclGstPerPackagePaise != null
+      ? fromPaise(pNorm.purchaseRateInclGstPerPackagePaise)
+      : undefined;
+    doc.purchaseDiscountPercent = pNorm.purchaseDiscountPercent;
+    doc.landedCostInclGstPerPackagePaise = pNorm.landedCostInclGstPerPackagePaise;
+    doc.landedCostNetExclGstPerPackagePaise = pNorm.landedCostNetExclGstPerPackagePaise;
     doc.wholesaleExceedsMrp = pNorm.wholesaleExceedsMrp;
+    doc.belowCostCash = pNorm.belowCostCash;
+    doc.belowCostCredit = pNorm.belowCostCredit;
+    doc.belowCostWarning = pNorm.belowCostWarning;
 
-    const batchUnitCostPaise = doc.landedCostPerUnitPaise != null ? Number(doc.landedCostPerUnitPaise) : null;
-    const costPerPkgPaise =
-      batchUnitCostPaise != null && batchUnitCostPaise > 0
-        ? (pNorm.pricingBasis === 'per_package' && pNorm.baseUnitsPerPackage > 0
-            ? Math.round(batchUnitCostPaise * pNorm.baseUnitsPerPackage)
-            : batchUnitCostPaise)
-        : pNorm.purchaseRateInclGstPerPackagePaise;
+    if (pNorm.cashProfit) {
+      doc.cashNetRevenueExclGstPaise = pNorm.cashProfit.netRevenuePaise;
+      doc.cashOutputGstPaise = pNorm.cashProfit.outputGstPaise;
+      doc.cashGrossProfitPaise = pNorm.cashProfit.grossProfitPaise;
+      doc.cashGrossMarginPercent = pNorm.cashProfit.grossMarginPercent;
+      doc.grossProfitPaise = pNorm.cashProfit.grossProfitPaise;
+      doc.profitMarginPercent = pNorm.cashProfit.grossMarginPercent;
+      doc.markupPercent = pNorm.cashProfit.markupPercent;
+    }
+    if (pNorm.creditProfit) {
+      doc.creditNetRevenueExclGstPaise = pNorm.creditProfit.netRevenuePaise;
+      doc.creditOutputGstPaise = pNorm.creditProfit.outputGstPaise;
+      doc.creditGrossProfitPaise = pNorm.creditProfit.grossProfitPaise;
+      doc.creditGrossMarginPercent = pNorm.creditProfit.grossMarginPercent;
+    }
 
-    const sellForComparePaise =
-      costPerPkgPaise != null && costPerPkgPaise > 0
-        ? (pNorm.sellingRateInclGstPerPackagePaise ?? readiness.approvedSellingRatePaise)
-        : null;
-
-    if (sellForComparePaise != null && costPerPkgPaise != null && costPerPkgPaise > 0) {
-      const metrics = computeProfitMetricsPaise({
-        sellingPricePaise: sellForComparePaise,
-        landedCostPaise: costPerPkgPaise,
-      });
-      doc.grossProfitPaise = metrics.grossProfitPaise;
-      doc.profitMarginPercent = metrics.profitMarginPercent;
-      doc.markupPercent = metrics.markupPercent;
+    // Legacy fallback when only raw cost & selling rate exist
+    if (doc.grossProfitPaise == null) {
+      const batchUnitCostPaise = doc.landedCostPerUnitPaise != null ? Number(doc.landedCostPerUnitPaise) : null;
+      const costPerPkgPaise =
+        batchUnitCostPaise != null && batchUnitCostPaise > 0
+          ? (pNorm.pricingBasis === 'per_package' && pNorm.baseUnitsPerPackage > 0
+              ? Math.round(batchUnitCostPaise * pNorm.baseUnitsPerPackage)
+              : batchUnitCostPaise)
+          : pNorm.purchaseRateInclGstPerPackagePaise;
+      const sellForComparePaise =
+        costPerPkgPaise != null && costPerPkgPaise > 0
+          ? (pNorm.sellingRateInclGstPerPackagePaise ?? readiness.approvedSellingRatePaise)
+          : null;
+      if (sellForComparePaise != null && costPerPkgPaise != null && costPerPkgPaise > 0) {
+        const metrics = computeProfitMetricsPaise({
+          sellingPricePaise: sellForComparePaise,
+          landedCostPaise: costPerPkgPaise,
+        });
+        doc.grossProfitPaise = metrics.grossProfitPaise;
+        doc.profitMarginPercent = metrics.profitMarginPercent;
+        doc.markupPercent = metrics.markupPercent;
+      }
     }
   }
 
   doc.packageType = doc.packageType || normalizePackageType(undefined, doc.unit || doc.baseStockUnit);
-  doc.baseUnitsPerPackage = readiness.pricing.baseUnitsPerPackage;
-  doc.pricingBasis = readiness.pricing.pricingBasis;
-  doc.sellingTaxBasis = readiness.pricing.sellingTaxBasis;
-  doc.mrpPerPackagePaise = readiness.pricing.mrpPerPackagePaise;
-  doc.sellingRatePerPackagePaise = readiness.pricing.sellingRatePerPackagePaise;
-  doc.sellingRateInclGstPerPackagePaise = readiness.pricing.sellingRateInclGstPerPackagePaise;
-  doc.sellingRateExclGstPerPackagePaise = readiness.pricing.sellingRateExclGstPerPackagePaise;
-  doc.sellingRatePerBaseUnitPaise = readiness.pricing.sellingRatePerBaseUnitPaise;
+  doc.baseUnitsPerPackage = pNorm.baseUnitsPerPackage;
+  doc.pricingBasis = pNorm.pricingBasis;
+  doc.sellingTaxBasis = pNorm.sellingTaxBasis;
+  doc.mrpPerPackagePaise = pNorm.mrpPerPackagePaise;
+  doc.sellingRatePerPackagePaise = pNorm.sellingRatePerPackagePaise;
+  doc.sellingRateInclGstPerPackagePaise = pNorm.sellingRateInclGstPerPackagePaise;
+  doc.sellingRateExclGstPerPackagePaise = pNorm.sellingRateExclGstPerPackagePaise;
+  doc.sellingRatePerBaseUnitPaise = pNorm.sellingRatePerBaseUnitPaise;
+
+  // Cash & Credit approved selling rates (available to billing staff & admins; discounts redacted for staff above)
+  doc.cashSellingRatePerPackagePaise = pNorm.cashSellingRatePerPackagePaise;
+  doc.cashSellingRateInclGstPerPackagePaise = pNorm.cashSellingRateInclGstPerPackagePaise;
+  doc.cashSellingRateExclGstPerPackagePaise = pNorm.cashSellingRateExclGstPerPackagePaise;
+  doc.cashSellingRatePerBaseUnitPaise = pNorm.cashSellingRatePerBaseUnitPaise;
+  doc.creditSellingRatePerPackagePaise = pNorm.creditSellingRatePerPackagePaise;
+  doc.creditSellingRateInclGstPerPackagePaise = pNorm.creditSellingRateInclGstPerPackagePaise;
+  doc.creditSellingRateExclGstPerPackagePaise = pNorm.creditSellingRateExclGstPerPackagePaise;
+  doc.creditSellingRatePerBaseUnitPaise = pNorm.creditSellingRatePerBaseUnitPaise;
+  if (isAdminViewer || financialAuthorized) {
+    doc.cashSellingDiscountPercent = pNorm.cashSellingDiscountPercent;
+    doc.creditSellingDiscountPercent = pNorm.creditSellingDiscountPercent;
+    doc.creditBelowCashWarning = pNorm.creditBelowCashWarning;
+  }
+
   doc.allowLooseSale = Boolean(doc.allowLooseSale);
   doc.billingEligible = readiness.billingEligible;
   doc.sellableNow = readiness.sellableNow;
   doc.adminReviewFlags = financialAuthorized
     ? readiness.adminReviewFlags
-    : readiness.adminReviewFlags.filter((f) => f !== 'MISSING_PURCHASE_RATE');
+    : readiness.adminReviewFlags.filter(
+        (f) => f !== 'MISSING_PURCHASE_RATE' && f !== 'BELOW_COST_SELLING' && f !== 'WHOLESALE_EXCEEDS_MRP'
+      );
   doc.adminReviewRequired = doc.adminReviewFlags.length > 0;
 
   return doc;

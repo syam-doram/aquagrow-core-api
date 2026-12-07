@@ -1,4 +1,10 @@
-import { toPaiseOptional } from './money.js';
+import {
+  computeAccountingGrossProfitPaise,
+  computePurchaseDiscountPercentPaise,
+  convertTaxBasisPaise,
+  toPaiseOptional,
+  type AccountingGrossProfitResult,
+} from './money.js';
 import { computeBaseUnitsPerPackage } from './packageConversion.js';
 
 export type PricingBasis = 'per_package' | 'per_base_unit';
@@ -14,10 +20,29 @@ export interface NormalizedProductPricing {
   purchaseRatePerPackagePaise: number | null;
   purchaseRateInclGstPerPackagePaise: number | null;
   purchaseRateExclGstPerPackagePaise: number | null;
+  purchaseDiscountPercent: number | null;
+  landedCostInclGstPerPackagePaise: number | null;
+  landedCostNetExclGstPerPackagePaise: number | null;
   sellingRatePerPackagePaise: number | null;
   sellingRateInclGstPerPackagePaise: number | null;
   sellingRateExclGstPerPackagePaise: number | null;
   sellingRatePerBaseUnitPaise: number | null;
+  cashSellingDiscountPercent: number;
+  cashSellingRatePerPackagePaise: number | null;
+  cashSellingRateInclGstPerPackagePaise: number | null;
+  cashSellingRateExclGstPerPackagePaise: number | null;
+  cashSellingRatePerBaseUnitPaise: number | null;
+  creditSellingDiscountPercent: number;
+  creditSellingRatePerPackagePaise: number | null;
+  creditSellingRateInclGstPerPackagePaise: number | null;
+  creditSellingRateExclGstPerPackagePaise: number | null;
+  creditSellingRatePerBaseUnitPaise: number | null;
+  cashProfit: AccountingGrossProfitResult | null;
+  creditProfit: AccountingGrossProfitResult | null;
+  belowCostCash: boolean;
+  belowCostCredit: boolean;
+  belowCostWarning: boolean;
+  creditBelowCashWarning: boolean;
   wholesaleExceedsMrp: boolean;
 }
 
@@ -52,40 +77,44 @@ export function computeNormalizedProductPricing(product: any): NormalizedProduct
     product?.approvedSellingRatePaise != null
       ? Number(product.approvedSellingRatePaise)
       : toPaiseOptional(product?.approvedSellingRate) ?? null;
+  const rawCashPaise =
+    product?.cashSellingRatePaise != null
+      ? Number(product.cashSellingRatePaise)
+      : toPaiseOptional(product?.cashSellingRate) ?? null;
+  const rawCreditPaise =
+    product?.creditSellingRatePaise != null
+      ? Number(product.creditSellingRatePaise)
+      : toPaiseOptional(product?.creditSellingRate) ?? null;
   const rawPurchasePaise =
     product?.purchaseRatePaise != null
       ? Number(product.purchaseRatePaise)
       : toPaiseOptional(product?.purchaseRate) ?? null;
+  const rawLandedUnitPaise =
+    product?.landedCostPerUnitPaise != null
+      ? Number(product.landedCostPerUnitPaise)
+      : toPaiseOptional(product?.landedCostPerUnit) ?? null;
 
   const mrpPerPackagePaise = rawMrpPaise;
   const mrpPerBaseUnitPaise =
     rawMrpPaise != null && baseUnitsPerPackage > 0 ? Math.round(rawMrpPaise / baseUnitsPerPackage) : rawMrpPaise;
 
-  const convertToInclusive = (paise: number, basis: 'inclusive' | 'exclusive') => {
-    if (basis === 'exclusive' && gstNum > 0) {
-      return Math.round((paise * (100 + gstNum)) / 100);
+  const scaleSellingRate = (paise: number | null): { pkg: number | null; unit: number | null } => {
+    if (paise == null) return { pkg: null, unit: null };
+    if (pricingBasis === 'per_base_unit') {
+      return { pkg: Math.round(paise * baseUnitsPerPackage), unit: paise };
     }
-    return paise;
-  };
-  const convertToExclusive = (paise: number, basis: 'inclusive' | 'exclusive') => {
-    if (basis === 'inclusive' && gstNum > 0) {
-      return Math.round((paise * 100) / (100 + gstNum));
-    }
-    return paise;
+    return {
+      pkg: paise,
+      unit: baseUnitsPerPackage > 0 ? Math.round(paise / baseUnitsPerPackage) : paise,
+    };
   };
 
-  let sellingRatePerPackagePaise: number | null = null;
-  let sellingRatePerBaseUnitPaise: number | null = null;
-  if (rawSellPaise != null) {
-    if (pricingBasis === 'per_base_unit') {
-      sellingRatePerBaseUnitPaise = rawSellPaise;
-      sellingRatePerPackagePaise = Math.round(rawSellPaise * baseUnitsPerPackage);
-    } else {
-      sellingRatePerPackagePaise = rawSellPaise;
-      sellingRatePerBaseUnitPaise =
-        baseUnitsPerPackage > 0 ? Math.round(rawSellPaise / baseUnitsPerPackage) : rawSellPaise;
-    }
-  }
+  const legacySellScaled = scaleSellingRate(rawSellPaise);
+  let sellingRatePerPackagePaise: number | null = legacySellScaled.pkg;
+  let sellingRatePerBaseUnitPaise: number | null = legacySellScaled.unit;
+
+  const cashScaled = scaleSellingRate(rawCashPaise);
+  const creditScaled = scaleSellingRate(rawCreditPaise);
 
   let purchaseRatePerPackagePaise: number | null = null;
   if (rawPurchasePaise != null) {
@@ -96,14 +125,147 @@ export function computeNormalizedProductPricing(product: any): NormalizedProduct
   }
 
   const sellingRateInclGstPerPackagePaise =
-    sellingRatePerPackagePaise != null ? convertToInclusive(sellingRatePerPackagePaise, sellingTaxBasis) : null;
+    sellingRatePerPackagePaise != null
+      ? convertTaxBasisPaise(sellingRatePerPackagePaise, gstNum, sellingTaxBasis, 'inclusive')
+      : null;
   const sellingRateExclGstPerPackagePaise =
-    sellingRatePerPackagePaise != null ? convertToExclusive(sellingRatePerPackagePaise, sellingTaxBasis) : null;
+    sellingRatePerPackagePaise != null
+      ? convertTaxBasisPaise(sellingRatePerPackagePaise, gstNum, sellingTaxBasis, 'exclusive')
+      : null;
+
+  // Cash & Credit rates derived via MRP discount are always GST-inclusive; fallback to raw legacy selling rate so gstInclusive=false is not double-taxed.
+  const cashRateExplicit = cashScaled.pkg != null;
+  const creditRateExplicit = creditScaled.pkg != null;
+  const cashSellingRatePerPackagePaise = cashRateExplicit
+    ? cashScaled.pkg!
+    : sellingRatePerPackagePaise;
+  const creditSellingRatePerPackagePaise = creditRateExplicit
+    ? creditScaled.pkg!
+    : sellingRatePerPackagePaise;
+
+  if (sellingRatePerPackagePaise == null && cashSellingRatePerPackagePaise != null) {
+    sellingRatePerPackagePaise = cashSellingRatePerPackagePaise;
+    sellingRatePerBaseUnitPaise =
+      baseUnitsPerPackage > 0
+        ? Math.round(cashSellingRatePerPackagePaise / baseUnitsPerPackage)
+        : cashSellingRatePerPackagePaise;
+  }
+
+  const cashSellingRateInclGstPerPackagePaise =
+    cashSellingRatePerPackagePaise != null
+      ? (cashRateExplicit
+          ? cashSellingRatePerPackagePaise
+          : (sellingRateInclGstPerPackagePaise ?? cashSellingRatePerPackagePaise))
+      : null;
+  const cashSellingRateExclGstPerPackagePaise =
+    cashSellingRateInclGstPerPackagePaise != null
+      ? convertTaxBasisPaise(cashSellingRateInclGstPerPackagePaise, gstNum, 'inclusive', 'exclusive')
+      : null;
+  const cashSellingRatePerBaseUnitPaise =
+    cashScaled.unit != null
+      ? cashScaled.unit
+      : cashSellingRatePerPackagePaise != null && baseUnitsPerPackage > 0
+        ? Math.round(cashSellingRatePerPackagePaise / baseUnitsPerPackage)
+        : cashSellingRatePerPackagePaise;
+
+  const creditSellingRateInclGstPerPackagePaise =
+    creditSellingRatePerPackagePaise != null
+      ? (creditRateExplicit
+          ? creditSellingRatePerPackagePaise
+          : (sellingRateInclGstPerPackagePaise ?? creditSellingRatePerPackagePaise))
+      : null;
+  const creditSellingRateExclGstPerPackagePaise =
+    creditSellingRateInclGstPerPackagePaise != null
+      ? convertTaxBasisPaise(creditSellingRateInclGstPerPackagePaise, gstNum, 'inclusive', 'exclusive')
+      : null;
+  const creditSellingRatePerBaseUnitPaise =
+    creditScaled.unit != null
+      ? creditScaled.unit
+      : creditSellingRatePerPackagePaise != null && baseUnitsPerPackage > 0
+        ? Math.round(creditSellingRatePerPackagePaise / baseUnitsPerPackage)
+        : creditSellingRatePerPackagePaise;
+
+  const deriveDiscountOnMrp = (explicitDisc: any, rateInclPaise: number | null): number => {
+    if (explicitDisc != null && Number.isFinite(Number(explicitDisc))) {
+      return Number(explicitDisc);
+    }
+    if (mrpPerPackagePaise != null && mrpPerPackagePaise > 0 && rateInclPaise != null) {
+      return Math.round(((mrpPerPackagePaise - rateInclPaise) / mrpPerPackagePaise) * 10000) / 100;
+    }
+    return 0;
+  };
+  const cashSellingDiscountPercent = deriveDiscountOnMrp(
+    product?.cashSellingDiscountPercent,
+    cashSellingRateInclGstPerPackagePaise
+  );
+  const creditSellingDiscountPercent = deriveDiscountOnMrp(
+    product?.creditSellingDiscountPercent,
+    creditSellingRateInclGstPerPackagePaise
+  );
 
   const purchaseRateInclGstPerPackagePaise =
-    purchaseRatePerPackagePaise != null ? convertToInclusive(purchaseRatePerPackagePaise, purchaseTaxBasis) : null;
+    purchaseRatePerPackagePaise != null
+      ? convertTaxBasisPaise(purchaseRatePerPackagePaise, gstNum, purchaseTaxBasis, 'inclusive')
+      : null;
   const purchaseRateExclGstPerPackagePaise =
-    purchaseRatePerPackagePaise != null ? convertToExclusive(purchaseRatePerPackagePaise, purchaseTaxBasis) : null;
+    purchaseRatePerPackagePaise != null
+      ? convertTaxBasisPaise(purchaseRatePerPackagePaise, gstNum, purchaseTaxBasis, 'exclusive')
+      : null;
+
+  const purchaseDiscountPercent =
+    mrpPerPackagePaise != null && mrpPerPackagePaise > 0 && purchaseRateInclGstPerPackagePaise != null
+      ? computePurchaseDiscountPercentPaise(mrpPerPackagePaise, purchaseRateInclGstPerPackagePaise)
+      : null;
+
+  const landedCostInclGstPerPackagePaise =
+    rawLandedUnitPaise != null && rawLandedUnitPaise > 0
+      ? (pricingBasis === 'per_base_unit'
+          ? rawLandedUnitPaise
+          : (baseUnitsPerPackage > 0 ? Math.round(rawLandedUnitPaise * baseUnitsPerPackage) : rawLandedUnitPaise))
+      : purchaseRateInclGstPerPackagePaise;
+
+  let landedCostNetExclGstPerPackagePaise: number | null = null;
+  if (rawLandedUnitPaise != null && rawLandedUnitPaise > 0 && landedCostInclGstPerPackagePaise != null) {
+    if (gstNum > 0 && purchaseRateInclGstPerPackagePaise != null && landedCostInclGstPerPackagePaise >= purchaseRateInclGstPerPackagePaise) {
+      const allocatedFreightPaise = landedCostInclGstPerPackagePaise - purchaseRateInclGstPerPackagePaise;
+      landedCostNetExclGstPerPackagePaise = (purchaseRateExclGstPerPackagePaise ?? 0) + allocatedFreightPaise;
+    } else if (gstNum > 0) {
+      landedCostNetExclGstPerPackagePaise = convertTaxBasisPaise(landedCostInclGstPerPackagePaise, gstNum, 'inclusive', 'exclusive');
+    } else {
+      landedCostNetExclGstPerPackagePaise = landedCostInclGstPerPackagePaise;
+    }
+  } else {
+    landedCostNetExclGstPerPackagePaise = purchaseRateExclGstPerPackagePaise;
+  }
+
+  const cashProfit =
+    cashSellingRateInclGstPerPackagePaise != null && landedCostNetExclGstPerPackagePaise != null && landedCostNetExclGstPerPackagePaise > 0
+      ? computeAccountingGrossProfitPaise({
+          sellingPricePaise: cashSellingRateInclGstPerPackagePaise,
+          landedCostNetPaise: landedCostNetExclGstPerPackagePaise,
+          gstPercent: gstNum,
+          gstInclusive: true,
+        })
+      : null;
+
+  const creditProfit =
+    creditSellingRateInclGstPerPackagePaise != null && landedCostNetExclGstPerPackagePaise != null && landedCostNetExclGstPerPackagePaise > 0
+      ? computeAccountingGrossProfitPaise({
+          sellingPricePaise: creditSellingRateInclGstPerPackagePaise,
+          landedCostNetPaise: landedCostNetExclGstPerPackagePaise,
+          gstPercent: gstNum,
+          gstInclusive: true,
+        })
+      : null;
+
+  const belowCostCash = Boolean(cashProfit && cashProfit.grossProfitPaise < 0);
+  const belowCostCredit = Boolean(creditProfit && creditProfit.grossProfitPaise < 0);
+  const belowCostWarning = belowCostCash || belowCostCredit;
+  const creditBelowCashWarning = Boolean(
+    cashSellingRateInclGstPerPackagePaise != null &&
+      creditSellingRateInclGstPerPackagePaise != null &&
+      creditSellingRateInclGstPerPackagePaise < cashSellingRateInclGstPerPackagePaise
+  );
 
   const wholesaleExceedsMrp = Boolean(
     mrpPerPackagePaise != null &&
@@ -123,10 +285,29 @@ export function computeNormalizedProductPricing(product: any): NormalizedProduct
     purchaseRatePerPackagePaise,
     purchaseRateInclGstPerPackagePaise,
     purchaseRateExclGstPerPackagePaise,
+    purchaseDiscountPercent,
+    landedCostInclGstPerPackagePaise,
+    landedCostNetExclGstPerPackagePaise,
     sellingRatePerPackagePaise,
-    sellingRateInclGstPerPackagePaise,
-    sellingRateExclGstPerPackagePaise,
+    sellingRateInclGstPerPackagePaise: sellingRateInclGstPerPackagePaise ?? cashSellingRateInclGstPerPackagePaise,
+    sellingRateExclGstPerPackagePaise: sellingRateExclGstPerPackagePaise ?? cashSellingRateExclGstPerPackagePaise,
     sellingRatePerBaseUnitPaise,
+    cashSellingDiscountPercent,
+    cashSellingRatePerPackagePaise,
+    cashSellingRateInclGstPerPackagePaise,
+    cashSellingRateExclGstPerPackagePaise,
+    cashSellingRatePerBaseUnitPaise,
+    creditSellingDiscountPercent,
+    creditSellingRatePerPackagePaise,
+    creditSellingRateInclGstPerPackagePaise,
+    creditSellingRateExclGstPerPackagePaise,
+    creditSellingRatePerBaseUnitPaise,
+    cashProfit,
+    creditProfit,
+    belowCostCash,
+    belowCostCredit,
+    belowCostWarning,
+    creditBelowCashWarning,
     wholesaleExceedsMrp,
   };
 }
@@ -175,9 +356,11 @@ export function evaluateProductBillingReadiness(
   const mrpPaise =
     product?.mrpPaise != null ? Number(product.mrpPaise) : toPaiseOptional(product?.mrp) ?? null;
   const approvedSellingRatePaise =
-    product?.approvedSellingRatePaise != null
+    pricing.cashSellingRatePerPackagePaise ??
+    pricing.creditSellingRatePerPackagePaise ??
+    (product?.approvedSellingRatePaise != null
       ? Number(product.approvedSellingRatePaise)
-      : toPaiseOptional(product?.approvedSellingRate) ?? null;
+      : toPaiseOptional(product?.approvedSellingRate) ?? null);
   const purchaseRatePaise =
     product?.purchaseRatePaise != null
       ? Number(product.purchaseRatePaise)
@@ -210,8 +393,12 @@ export function evaluateProductBillingReadiness(
   if (
     pricing.mrpPerPackagePaise != null &&
     pricing.mrpPerPackagePaise > 0 &&
-    pricing.sellingRateInclGstPerPackagePaise != null &&
-    pricing.sellingRateInclGstPerPackagePaise > pricing.mrpPerPackagePaise
+    ((pricing.sellingRateInclGstPerPackagePaise != null &&
+      pricing.sellingRateInclGstPerPackagePaise > pricing.mrpPerPackagePaise) ||
+      (pricing.cashSellingRateInclGstPerPackagePaise != null &&
+        pricing.cashSellingRateInclGstPerPackagePaise > pricing.mrpPerPackagePaise) ||
+      (pricing.creditSellingRateInclGstPerPackagePaise != null &&
+        pricing.creditSellingRateInclGstPerPackagePaise > pricing.mrpPerPackagePaise))
   ) {
     billingErrors.push({
       code: 'SELLING_RATE_EXCEEDS_MRP',
@@ -248,6 +435,15 @@ export function evaluateProductBillingReadiness(
 
   if (purchaseRatePaise == null || purchaseRatePaise <= 0) {
     adminReviewFlags.push('MISSING_PURCHASE_RATE');
+  }
+  if (pricing.wholesaleExceedsMrp) {
+    adminReviewFlags.push('WHOLESALE_EXCEEDS_MRP');
+  }
+  if (pricing.belowCostWarning) {
+    adminReviewFlags.push('BELOW_COST_SELLING');
+  }
+  if (product?.pendingPriceReview?.hasPending) {
+    adminReviewFlags.push('PENDING_PRICE_APPROVAL');
   }
 
   if (stockQty <= 0) {

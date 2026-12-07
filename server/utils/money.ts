@@ -362,6 +362,59 @@ export interface ProfitMetricsResult {
   markupPercent: number | null;
 }
 
+export interface AccountingGrossProfitResult {
+  grossSellingPaise: number;
+  outputGstPaise: number;
+  netRevenuePaise: number;
+  landedCostNetPaise: number;
+  grossProfitPaise: number;
+  grossMarginPercent: number;
+  markupPercent: number | null;
+}
+
+/** Convert integer paise cleanly between GST-inclusive and GST-exclusive basis using exact BigInt division. */
+export function convertTaxBasisPaise(
+  amountPaise: number,
+  gstPercent: number | string = 0,
+  fromBasis: 'inclusive' | 'exclusive',
+  toBasis: 'inclusive' | 'exclusive'
+): number {
+  const clean = assertNonNegativePaise(amountPaise, 'amountPaise');
+  if (fromBasis === toBasis || clean === 0) return clean;
+  const gstPctNum = Number(gstPercent ?? 0);
+  if (!Number.isFinite(gstPctNum) || gstPctNum < 0 || gstPctNum > 100) {
+    throw new RangeError(`Invalid gstPercent: ${gstPercent}`);
+  }
+  if (gstPctNum === 0) return clean;
+
+  const { scaled: gstScaled, scalePow } = parseDecimalToScaled(gstPctNum, 'gstPercent');
+  const hundredScaled = 100n * (SCALE_TEN ** BigInt(scalePow));
+  if (fromBasis === 'exclusive' && toBasis === 'inclusive') {
+    const gstPaise = divideBigIntHalfAway(BigInt(clean) * gstScaled, hundredScaled);
+    return clean + gstPaise;
+  }
+  return divideBigIntHalfAway(BigInt(clean) * hundredScaled, hundredScaled + gstScaled);
+}
+
+/** Calculate Purchase Discount % = ((MRP - GST-inclusive Purchase Rate) / MRP) * 100 using integer paise. */
+export function computePurchaseDiscountPercentPaise(
+  mrpPaise: number,
+  purchaseRateInclGstPaise: number
+): number | null {
+  assertNonNegativePaise(mrpPaise, 'mrpPaise');
+  assertNonNegativePaise(purchaseRateInclGstPaise, 'purchaseRateInclGstPaise');
+  if (mrpPaise <= 0) return null;
+  return Math.round(((mrpPaise - purchaseRateInclGstPaise) / mrpPaise) * 10000) / 100;
+}
+
+/** Calculate GST-inclusive Selling Rate = MRP * (1 - Discount % / 100) strictly in integer paise. */
+export function computeSellingRateFromMrpDiscountPaise(
+  mrpPaise: number,
+  discountPercent: number | string = 0
+): number {
+  return applyDiscountPercentPaise(mrpPaise, discountPercent).netPaise;
+}
+
 /** Calculates exact gross profit and clearly separates Profit Margin % from Markup %. */
 export function computeProfitMetricsPaise(params: {
   sellingPricePaise: number;
@@ -382,5 +435,42 @@ export function computeProfitMetricsPaise(params: {
     grossProfitPaise,
     profitMarginPercent,
     markupPercent,
+  };
+}
+
+/**
+ * Actual accounting gross profit comparing Net Revenue (excl. Output GST)
+ * against Landed Inventory Cost (excl. recoverable Input GST) using integer paise.
+ */
+export function computeAccountingGrossProfitPaise(params: {
+  sellingPricePaise: number;
+  landedCostNetPaise: number;
+  gstPercent?: number | string;
+  gstInclusive?: boolean;
+}): AccountingGrossProfitResult {
+  const rawSell = assertNonNegativePaise(params.sellingPricePaise, 'sellingPricePaise');
+  const landedCostNetPaise = assertNonNegativePaise(params.landedCostNetPaise, 'landedCostNetPaise');
+  const gstPctNum = Number(params.gstPercent ?? 0);
+  const inclusive = params.gstInclusive !== false;
+  const netRevenuePaise = inclusive
+    ? convertTaxBasisPaise(rawSell, gstPctNum, 'inclusive', 'exclusive')
+    : rawSell;
+  const grossSellingPaise = inclusive
+    ? rawSell
+    : convertTaxBasisPaise(rawSell, gstPctNum, 'exclusive', 'inclusive');
+  const outputGstPaise = Math.max(0, grossSellingPaise - netRevenuePaise);
+  const metrics = computeProfitMetricsPaise({
+    sellingPricePaise: netRevenuePaise,
+    landedCostPaise: landedCostNetPaise,
+  });
+
+  return {
+    grossSellingPaise,
+    outputGstPaise,
+    netRevenuePaise,
+    landedCostNetPaise,
+    grossProfitPaise: metrics.grossProfitPaise,
+    grossMarginPercent: metrics.profitMarginPercent,
+    markupPercent: metrics.markupPercent,
   };
 }

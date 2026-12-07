@@ -10,6 +10,7 @@ import {
   authenticate,
   requireAnyAdmin,
   requirePermission,
+  resolveRolePermissions,
 } from '../middleware/auth.js';
 import {
   serializeProduct,
@@ -20,14 +21,47 @@ import {
   isFinancialAuthorized,
 } from '../utils/serializer.js';
 import { logAudit } from '../utils/auditLog.js';
-import { fromPaise, toPaise, toPaiseOptional } from '../utils/money.js';
+import {
+  computePurchaseDiscountPercentPaise,
+  computeSellingRateFromMrpDiscountPaise,
+  convertTaxBasisPaise,
+  fromPaise,
+  toPaise,
+  toPaiseOptional,
+} from '../utils/money.js';
 import { normaliseQuantity } from '../utils/unitConversion.js';
 import { withTransaction } from '../utils/transaction.js';
 import { receiveStockIntoBatch } from '../services/inventoryService.js';
 import { CompanyMaster } from '../models/companyMaster.js';
 import { isValidPackageType, normalizePackageType } from '../utils/packageConversion.js';
-import { sendErpError } from '../services/erpErrors.js';
+import { ErpError, sendErpError } from '../services/erpErrors.js';
 import { evaluateProductBillingReadiness, computeNormalizedProductPricing } from '../utils/productReadiness.js';
+
+function validateDiscountPercentField(val: any, label: string): number {
+  const num = Number(val);
+  if (!Number.isFinite(num) || num < 0 || num > 100) {
+    throw new ErpError(400, 'INVALID_DISCOUNT_PERCENT', `${label} must be between 0 and 100.`);
+  }
+  return Math.round(num * 100) / 100;
+}
+
+function buildPricingWarnings(docLike: any): { belowCostWarning: boolean; warnings: string[] } {
+  const pricing = computeNormalizedProductPricing(docLike);
+  const warnings: string[] = [];
+  if (pricing.wholesaleExceedsMrp) {
+    warnings.push('WHOLESALE_EXCEEDS_MRP: GST-inclusive Purchase Rate exceeds MRP.');
+  }
+  if (pricing.belowCostCash) {
+    warnings.push('BELOW_COST_SELLING: Cash Selling net revenue (excl. GST) is below landed inventory cost.');
+  }
+  if (pricing.belowCostCredit) {
+    warnings.push('BELOW_COST_SELLING: Credit Selling net revenue (excl. GST) is below landed inventory cost.');
+  }
+  if (pricing.creditBelowCashWarning) {
+    warnings.push('Credit Selling Rate is lower than Cash Selling Rate.');
+  }
+  return { belowCostWarning: pricing.belowCostWarning, warnings };
+}
 
 const TAX_CLASSIFICATION_VALUES = ['unverified', 'taxable', 'exempt', 'nil_rated', 'zero_rated'] as const;
 
@@ -92,7 +126,7 @@ router.get('/admin-review', requireAnyAdmin, requirePermission('products:view'),
 router.get('/inventory/stock', requirePermission('products:view'), async (req, res) => {
   try {
     const products = await Product.find({ isActive: true })
-      .select('name code category unit baseStockUnit packSize stockQuantity minStockAlert mrp mrpPaise approvedSellingRate approvedSellingRatePaise purchaseRate purchaseRatePaise')
+      .select('name code category packageType unit baseStockUnit packSize pricingBasis stockQuantity minStockAlert mrp mrpPaise approvedSellingRate approvedSellingRatePaise cashSellingRate cashSellingRatePaise cashSellingDiscountPercent creditSellingRate creditSellingRatePaise creditSellingDiscountPercent gstRate gstInclusive rateTaxBasis purchaseRate purchaseRatePaise landedCostPerUnitPaise')
       .sort({ name: 1 });
 
     res.json(serializeProducts(products, req.user?.role));
@@ -493,6 +527,11 @@ router.post('/', requireAnyAdmin, requirePermission('products:create'), async (r
       usageInstructions,
       approvedSellingRate,
       sellingDiscountPercent,
+      cashSellingDiscountPercent,
+      creditSellingDiscountPercent,
+      cashSellingRate,
+      creditSellingRate,
+      submitForReview,
     } = req.body;
 
     let resolvedCompanyName = company ? String(company).trim() : '';
@@ -530,6 +569,7 @@ router.post('/', requireAnyAdmin, requirePermission('products:create'), async (r
     if (existing) return res.status(409).json({ error: 'Product code already exists' });
 
     const isFinancial = isFinancialAuthorized(req.user?.role);
+    const canManagePricing = (await resolveRolePermissions(req.user?.role)).has('products:pricing:manage');
 
     const mrpPaise = toPaiseOptional(mrp);
     const purchaseRatePaise = isFinancial ? toPaiseOptional(purchaseRate) : undefined;
@@ -537,13 +577,98 @@ router.post('/', requireAnyAdmin, requirePermission('products:create'), async (r
     const gstAmountPaise = isFinancial ? toPaiseOptional(gstAmount) ?? 0 : 0;
     const totalPurchaseCostPaise = isFinancial ? toPaiseOptional(totalPurchaseCost) : undefined;
     const landedCostPerUnitPaise = isFinancial ? toPaiseOptional(landedCostPerUnit) : undefined;
-    const approvedSellingRatePaise = toPaiseOptional(approvedSellingRate);
     const resolvedGstRate = gstRate != null ? Number(gstRate) : 0;
+    if (!Number.isFinite(resolvedGstRate) || resolvedGstRate < 0 || resolvedGstRate > 28) {
+      return res.status(400).json({ error: 'gstRate must be between 0 and 28', code: 'INVALID_GST_RATE' });
+    }
+    const resolvedRateTaxBasis: 'inclusive' | 'exclusive' =
+      isFinancial && rateTaxBasis === 'exclusive' ? 'exclusive' : 'inclusive';
+    const purchaseRateInclGstPaise =
+      purchaseRatePaise != null
+        ? convertTaxBasisPaise(purchaseRatePaise, resolvedGstRate, resolvedRateTaxBasis, 'inclusive')
+        : undefined;
+    const purchaseDiscountPercent =
+      mrpPaise != null && mrpPaise > 0 && purchaseRateInclGstPaise != null
+        ? computePurchaseDiscountPercentPaise(mrpPaise, purchaseRateInclGstPaise) ?? undefined
+        : undefined;
+
+    const hasCashCreditDiscountInput =
+      cashSellingDiscountPercent !== undefined || creditSellingDiscountPercent !== undefined;
+
+    let resolvedCashDisc: number | undefined;
+    let resolvedCreditDisc: number | undefined;
+    let resolvedCashRatePaise: number | undefined;
+    let resolvedCreditRatePaise: number | undefined;
+    let resolvedApprovedSellPaise = toPaiseOptional(approvedSellingRate);
+    let resolvedGstInclusive = gstInclusive ?? true;
+
+    if (hasCashCreditDiscountInput) {
+      resolvedCashDisc = validateDiscountPercentField(cashSellingDiscountPercent ?? 0, 'Cash Selling Disc %');
+      resolvedCreditDisc = validateDiscountPercentField(creditSellingDiscountPercent ?? 0, 'Credit Selling Disc %');
+      if (mrpPaise != null && mrpPaise > 0) {
+        resolvedCashRatePaise = computeSellingRateFromMrpDiscountPaise(mrpPaise, resolvedCashDisc);
+        resolvedCreditRatePaise = computeSellingRateFromMrpDiscountPaise(mrpPaise, resolvedCreditDisc);
+        resolvedApprovedSellPaise = resolvedCashRatePaise;
+        resolvedGstInclusive = true;
+      } else if (cashSellingDiscountPercent !== undefined || creditSellingDiscountPercent !== undefined) {
+        if (mrp != null || mrpPaise === 0) {
+          return res.status(400).json({ error: 'Positive MRP is required when setting selling discount %', code: 'MISSING_MRP' });
+        }
+      }
+    } else {
+      if (cashSellingRate !== undefined) resolvedCashRatePaise = toPaiseOptional(cashSellingRate);
+      if (creditSellingRate !== undefined) resolvedCreditRatePaise = toPaiseOptional(creditSellingRate);
+      if (resolvedApprovedSellPaise != null && mrpPaise != null && mrpPaise > 0) {
+        if (resolvedCashRatePaise == null && resolvedGstInclusive) {
+          resolvedCashRatePaise = resolvedApprovedSellPaise;
+          resolvedCashDisc = computePurchaseDiscountPercentPaise(mrpPaise, resolvedCashRatePaise) ?? 0;
+        }
+        if (resolvedCreditRatePaise == null && resolvedGstInclusive) {
+          resolvedCreditRatePaise = resolvedApprovedSellPaise;
+          resolvedCreditDisc = computePurchaseDiscountPercentPaise(mrpPaise, resolvedCreditRatePaise) ?? 0;
+        }
+      }
+    }
+
+    if (mrpPaise != null && mrpPaise > 0) {
+      if ((resolvedCashRatePaise != null && resolvedCashRatePaise > mrpPaise) ||
+          (resolvedCreditRatePaise != null && resolvedCreditRatePaise > mrpPaise)) {
+        return res.status(400).json({
+          error: 'Cash and Credit GST-inclusive selling rates cannot exceed MRP',
+          code: 'SELLING_RATE_EXCEEDS_MRP',
+        });
+      }
+    }
+
+    const queueInitialToReview = Boolean(
+      (resolvedCashRatePaise != null || resolvedCreditRatePaise != null || resolvedApprovedSellPaise != null) &&
+        (!canManagePricing || submitForReview === true)
+    );
+
     const resolvedTax = resolveProductTaxState({
       gstRate: resolvedGstRate,
       hsnCode,
       taxClassificationStatus,
       taxVerified,
+    });
+
+    const initialWarn = buildPricingWarnings({
+      packageType: resolvedPackageType,
+      packSize: packSize != null && Number(packSize) > 0 ? Number(packSize) : undefined,
+      unit: unit ? String(unit).trim() : resolvedBaseStockUnit,
+      baseStockUnit: resolvedBaseStockUnit,
+      pricingBasis: req.body.pricingBasis === 'per_base_unit' ? 'per_base_unit' : 'per_package',
+      gstRate: resolvedGstRate,
+      rateTaxBasis: resolvedRateTaxBasis,
+      gstInclusive: resolvedGstInclusive,
+      mrpPaise,
+      purchaseRatePaise,
+      landedCostPerUnitPaise,
+      cashSellingDiscountPercent: resolvedCashDisc,
+      cashSellingRatePaise: resolvedCashRatePaise,
+      creditSellingDiscountPercent: resolvedCreditDisc,
+      creditSellingRatePaise: resolvedCreditRatePaise,
+      approvedSellingRatePaise: resolvedApprovedSellPaise,
     });
 
     // Note: Opening stock must be initialized via explicit approved Batch/OpeningStock workflow, not arbitrary field overwrite.
@@ -579,16 +704,22 @@ router.post('/', requireAnyAdmin, requirePermission('products:create'), async (r
       mrpPaise,
       purchaseRate: purchaseRatePaise != null ? fromPaise(purchaseRatePaise) : undefined,
       purchaseRatePaise,
+      purchaseRateInclGst: purchaseRateInclGstPaise != null ? fromPaise(purchaseRateInclGstPaise) : undefined,
+      purchaseRateInclGstPaise,
+      purchaseDiscountPercent,
       pricingBasis: req.body.pricingBasis === 'per_base_unit' ? 'per_base_unit' : 'per_package',
-      rateTaxBasis: isFinancial && rateTaxBasis ? rateTaxBasis : 'inclusive',
+      rateTaxBasis: resolvedRateTaxBasis,
       gstRate: resolvedGstRate,
-      gstInclusive: gstInclusive ?? true,
+      gstInclusive: resolvedGstInclusive,
       allowLooseSale: Boolean(allowLooseSale),
       taxClassificationStatus: resolvedTax.taxClassificationStatus,
       taxVerified: resolvedTax.taxVerified,
       discountAmount: fromPaise(discountAmountPaise),
       discountAmountPaise,
-      discountPercentage: isFinancial && discountPercentage != null ? Number(discountPercentage) : 0,
+      discountPercentage:
+        isFinancial && purchaseDiscountPercent != null
+          ? purchaseDiscountPercent
+          : (isFinancial && discountPercentage != null ? Number(discountPercentage) : 0),
       gstAmount: fromPaise(gstAmountPaise),
       gstAmountPaise,
       totalPurchaseCost: totalPurchaseCostPaise != null ? fromPaise(totalPurchaseCostPaise) : undefined,
@@ -601,9 +732,35 @@ router.post('/', requireAnyAdmin, requirePermission('products:create'), async (r
       stockQuantity: 0,
       image,
       usageInstructions: usageInstructions || {},
-      approvedSellingRate: approvedSellingRatePaise != null ? fromPaise(approvedSellingRatePaise) : undefined,
-      approvedSellingRatePaise,
+      approvedSellingRate: !queueInitialToReview && resolvedApprovedSellPaise != null ? fromPaise(resolvedApprovedSellPaise) : undefined,
+      approvedSellingRatePaise: !queueInitialToReview ? resolvedApprovedSellPaise : undefined,
       sellingDiscountPercent: sellingDiscountPercent != null ? Number(sellingDiscountPercent) : 0,
+      cashSellingDiscountPercent: !queueInitialToReview ? (resolvedCashDisc ?? 0) : 0,
+      cashSellingRate: !queueInitialToReview && resolvedCashRatePaise != null ? fromPaise(resolvedCashRatePaise) : undefined,
+      cashSellingRatePaise: !queueInitialToReview ? resolvedCashRatePaise : undefined,
+      creditSellingDiscountPercent: !queueInitialToReview ? (resolvedCreditDisc ?? 0) : 0,
+      creditSellingRate: !queueInitialToReview && resolvedCreditRatePaise != null ? fromPaise(resolvedCreditRatePaise) : undefined,
+      creditSellingRatePaise: !queueInitialToReview ? resolvedCreditRatePaise : undefined,
+      ...(queueInitialToReview
+        ? {
+            pendingPriceReview: {
+              hasPending: true,
+              mrp: mrpPaise != null ? fromPaise(mrpPaise) : undefined,
+              mrpPaise,
+              gstRate: resolvedGstRate,
+              cashSellingDiscountPercent: resolvedCashDisc ?? 0,
+              cashSellingRate: resolvedCashRatePaise != null ? fromPaise(resolvedCashRatePaise) : undefined,
+              cashSellingRatePaise: resolvedCashRatePaise,
+              creditSellingDiscountPercent: resolvedCreditDisc ?? 0,
+              creditSellingRate: resolvedCreditRatePaise != null ? fromPaise(resolvedCreditRatePaise) : undefined,
+              creditSellingRatePaise: resolvedCreditRatePaise,
+              belowCostWarning: initialWarn.belowCostWarning,
+              warnings: initialWarn.warnings,
+              submittedBy: req.user.id,
+              submittedAt: new Date(),
+            },
+          }
+        : {}),
       isActive: true,
     });
 
@@ -623,18 +780,21 @@ router.post('/', requireAnyAdmin, requirePermission('products:create'), async (r
   }
 });
 
-// ── PUT /:id — update product (validated allowlist + integer paise sync) ───────
+// ── PUT /:id — update product (validated allowlist + integer paise sync + pending price review) ─
 router.put('/:id', requireAnyAdmin, requirePermission('products:edit'), async (req: any, res) => {
   try {
-    const before = await Product.findById(req.params.id);
+    const before: any = await Product.findById(req.params.id);
     if (!before) return res.status(404).json({ error: 'Product not found' });
+
+    const isFinancial = isFinancialAuthorized(req.user?.role);
+    const canManagePricing = (await resolveRolePermissions(req.user?.role)).has('products:pricing:manage');
 
     const allowedCatalogFields = [
       'company', 'companyId', 'brand', 'brandId', 'name', 'code', 'category', 'subcategory',
       'productType', 'hsnCode', 'packageType', 'packSize', 'unit', 'baseStockUnit', 'unitConversions',
-      'batchTracking', 'expiryTracking', 'minStockAlert', 'pricingBasis', 'gstRate', 'gstInclusive', 'allowLooseSale',
+      'batchTracking', 'expiryTracking', 'minStockAlert', 'pricingBasis', 'allowLooseSale',
       'defaultScheme', 'isReturnable', 'returnPolicyNotes', 'image', 'usageInstructions',
-      'sellingDiscountPercent', 'isActive',
+      'isActive',
     ] as const;
 
     if (req.body.packageType !== undefined && !isValidPackageType(String(req.body.packageType).trim())) {
@@ -646,17 +806,21 @@ router.put('/:id', requireAnyAdmin, requirePermission('products:edit'), async (r
       if (req.body[field] !== undefined) updates[field] = req.body[field];
     }
 
+    const nextGstRate = req.body.gstRate !== undefined ? Number(req.body.gstRate) : Number(before.gstRate ?? 0);
+    if (!Number.isFinite(nextGstRate) || nextGstRate < 0 || nextGstRate > 28) {
+      return res.status(400).json({ error: 'gstRate must be between 0 and 28', code: 'INVALID_GST_RATE' });
+    }
+
     if (req.body.gstRate !== undefined || req.body.taxClassificationStatus !== undefined || req.body.taxVerified !== undefined || req.body.hsnCode !== undefined) {
-      const nextGst = req.body.gstRate !== undefined ? Number(req.body.gstRate) : Number((before as any).gstRate ?? 0);
-      const nextHsn = req.body.hsnCode !== undefined ? req.body.hsnCode : (before as any).hsnCode;
+      const nextHsn = req.body.hsnCode !== undefined ? req.body.hsnCode : before.hsnCode;
       const nextStatus = req.body.taxClassificationStatus !== undefined
         ? req.body.taxClassificationStatus
-        : (req.body.gstRate !== undefined && nextGst === 0 ? 'unverified' : (before as any).taxClassificationStatus);
+        : (req.body.gstRate !== undefined && nextGstRate === 0 ? 'unverified' : before.taxClassificationStatus);
       const nextVerified = req.body.taxVerified !== undefined
         ? Boolean(req.body.taxVerified)
-        : (req.body.gstRate !== undefined ? undefined : (before as any).taxVerified);
+        : (req.body.gstRate !== undefined ? undefined : before.taxVerified);
       const resolvedTax = resolveProductTaxState({
-        gstRate: nextGst,
+        gstRate: nextGstRate,
         hsnCode: nextHsn,
         taxClassificationStatus: nextStatus,
         taxVerified: nextVerified,
@@ -665,18 +829,11 @@ router.put('/:id', requireAnyAdmin, requirePermission('products:edit'), async (r
       updates.taxVerified = resolvedTax.taxVerified;
     }
 
-    if (req.body.mrp !== undefined) {
-      const p = toPaiseOptional(req.body.mrp);
-      updates.mrpPaise = p;
-      updates.mrp = p != null ? fromPaise(p) : undefined;
-    }
-    if (req.body.approvedSellingRate !== undefined) {
-      const p = toPaiseOptional(req.body.approvedSellingRate);
-      updates.approvedSellingRatePaise = p;
-      updates.approvedSellingRate = p != null ? fromPaise(p) : undefined;
-    }
+    const reqMrpPaise = req.body.mrp !== undefined ? toPaiseOptional(req.body.mrp) : undefined;
+    const effectiveProposedMrpPaise =
+      reqMrpPaise !== undefined ? reqMrpPaise : (before.mrpPaise ?? toPaiseOptional(before.mrp));
 
-    if (isFinancialAuthorized(req.user?.role)) {
+    if (isFinancial) {
       if (req.body.preferredSupplierId !== undefined) {
         updates.preferredSupplierId =
           req.body.preferredSupplierId && mongoose.Types.ObjectId.isValid(req.body.preferredSupplierId)
@@ -704,6 +861,178 @@ router.put('/:id', requireAnyAdmin, requirePermission('products:edit'), async (r
           updates[rupeeField] = p != null ? fromPaise(p) : undefined;
         }
       }
+
+      const effPurchasePaise =
+        updates.purchaseRatePaise !== undefined ? updates.purchaseRatePaise : before.purchaseRatePaise;
+      const effTaxBasis: 'inclusive' | 'exclusive' =
+        (updates.rateTaxBasis ?? before.rateTaxBasis) === 'exclusive' ? 'exclusive' : 'inclusive';
+      if (effPurchasePaise != null) {
+        const pkgFactor = computeNormalizedProductPricing({ ...before.toObject(), ...updates }).baseUnitsPerPackage;
+        const rawPkgPurchase =
+          (updates.pricingBasis ?? before.pricingBasis) === 'per_base_unit'
+            ? Math.round(effPurchasePaise * pkgFactor)
+            : effPurchasePaise;
+        const inclPaise = convertTaxBasisPaise(rawPkgPurchase, nextGstRate, effTaxBasis, 'inclusive');
+        updates.purchaseRateInclGstPaise = inclPaise;
+        updates.purchaseRateInclGst = fromPaise(inclPaise);
+        if (effectiveProposedMrpPaise && effectiveProposedMrpPaise > 0) {
+          const pDisc = computePurchaseDiscountPercentPaise(effectiveProposedMrpPaise, inclPaise);
+          updates.purchaseDiscountPercent = pDisc;
+          if (pDisc != null) updates.discountPercentage = Math.max(0, Math.min(100, pDisc));
+        }
+      }
+    }
+
+    const beforeNorm = computeNormalizedProductPricing(before);
+    const hasExistingApproved = Boolean(
+      (before.approvedSellingRatePaise != null && before.approvedSellingRatePaise > 0) ||
+      (before.cashSellingRatePaise != null && before.cashSellingRatePaise > 0) ||
+      (before.creditSellingRatePaise != null && before.creditSellingRatePaise > 0)
+    );
+
+    const hasCashCreditDiscountEdit =
+      req.body.cashSellingDiscountPercent !== undefined ||
+      req.body.creditSellingDiscountPercent !== undefined;
+    const hasSellingFieldEdit =
+      hasCashCreditDiscountEdit ||
+      req.body.cashSellingRate !== undefined ||
+      req.body.creditSellingRate !== undefined ||
+      req.body.approvedSellingRate !== undefined ||
+      req.body.sellingDiscountPercent !== undefined ||
+      req.body.mrp !== undefined;
+
+    if (hasSellingFieldEdit) {
+      let propCashDisc =
+        req.body.cashSellingDiscountPercent !== undefined
+          ? validateDiscountPercentField(req.body.cashSellingDiscountPercent, 'Cash Selling Disc %')
+          : beforeNorm.cashSellingDiscountPercent;
+      let propCreditDisc =
+        req.body.creditSellingDiscountPercent !== undefined
+          ? validateDiscountPercentField(req.body.creditSellingDiscountPercent, 'Credit Selling Disc %')
+          : beforeNorm.creditSellingDiscountPercent;
+
+      let propCashPaise: number | undefined;
+      let propCreditPaise: number | undefined;
+      let propSellPaise: number | undefined;
+
+      if (hasCashCreditDiscountEdit) {
+        if (!effectiveProposedMrpPaise || effectiveProposedMrpPaise <= 0) {
+          return res.status(400).json({ error: 'Positive MRP is required when calculating Cash/Credit selling rates', code: 'MISSING_MRP' });
+        }
+        propCashPaise = computeSellingRateFromMrpDiscountPaise(effectiveProposedMrpPaise, propCashDisc);
+        propCreditPaise = computeSellingRateFromMrpDiscountPaise(effectiveProposedMrpPaise, propCreditDisc);
+        propSellPaise = propCashPaise;
+      } else {
+        propCashPaise =
+          req.body.cashSellingRate !== undefined
+            ? toPaiseOptional(req.body.cashSellingRate)
+            : beforeNorm.cashSellingRatePerPackagePaise ?? undefined;
+        propCreditPaise =
+          req.body.creditSellingRate !== undefined
+            ? toPaiseOptional(req.body.creditSellingRate)
+            : beforeNorm.creditSellingRatePerPackagePaise ?? undefined;
+        propSellPaise =
+          req.body.approvedSellingRate !== undefined
+            ? toPaiseOptional(req.body.approvedSellingRate)
+            : before.approvedSellingRatePaise;
+        if (effectiveProposedMrpPaise && effectiveProposedMrpPaise > 0 && reqMrpPaise !== undefined && !hasExistingApproved) {
+          // Only re-evaluate existing discounts cleanly if explicitly changed
+        }
+      }
+
+      if (effectiveProposedMrpPaise != null && effectiveProposedMrpPaise > 0) {
+        if ((propCashPaise != null && propCashPaise > effectiveProposedMrpPaise) ||
+            (propCreditPaise != null && propCreditPaise > effectiveProposedMrpPaise)) {
+          return res.status(400).json({
+            error: 'Cash and Credit GST-inclusive selling rates cannot exceed MRP',
+            code: 'SELLING_RATE_EXCEEDS_MRP',
+          });
+        }
+      }
+
+      const mrpChanged = reqMrpPaise !== undefined && reqMrpPaise !== before.mrpPaise;
+      const gstChanged = req.body.gstRate !== undefined && nextGstRate !== Number(before.gstRate ?? 0);
+      const cashChanged =
+        (propCashDisc !== beforeNorm.cashSellingDiscountPercent) ||
+        (propCashPaise !== undefined && propCashPaise !== beforeNorm.cashSellingRatePerPackagePaise);
+      const creditChanged =
+        (propCreditDisc !== beforeNorm.creditSellingDiscountPercent) ||
+        (propCreditPaise !== undefined && propCreditPaise !== beforeNorm.creditSellingRatePerPackagePaise);
+      const legacySellChanged =
+        req.body.approvedSellingRate !== undefined && propSellPaise !== before.approvedSellingRatePaise;
+
+      const priceChanged = mrpChanged || cashChanged || creditChanged || legacySellChanged || (gstChanged && hasExistingApproved);
+
+      // Requirement 10: Preserve existing approved prices until Admin reviews and approves new rates.
+      const mustQueuePending =
+        priceChanged &&
+        (hasExistingApproved || !canManagePricing || req.body.submitForReview === true);
+
+      if (mustQueuePending) {
+        if (isFinancial && updates.purchaseRatePaise !== undefined && before.mrpPaise && before.mrpPaise > 0) {
+          const liveIncl = updates.purchaseRateInclGstPaise ?? before.purchaseRateInclGstPaise;
+          if (liveIncl != null) {
+            const pDiscLive = computePurchaseDiscountPercentPaise(before.mrpPaise, liveIncl);
+            updates.purchaseDiscountPercent = pDiscLive;
+            if (pDiscLive != null) updates.discountPercentage = Math.max(0, Math.min(100, pDiscLive));
+          }
+        }
+        const warnInfo = buildPricingWarnings({
+          ...before.toObject(),
+          ...updates,
+          gstRate: nextGstRate,
+          mrpPaise: effectiveProposedMrpPaise,
+          gstInclusive: true,
+          cashSellingDiscountPercent: propCashDisc,
+          cashSellingRatePaise: propCashPaise,
+          creditSellingDiscountPercent: propCreditDisc,
+          creditSellingRatePaise: propCreditPaise,
+          approvedSellingRatePaise: propSellPaise,
+        });
+        updates.pendingPriceReview = {
+          hasPending: true,
+          mrp: effectiveProposedMrpPaise != null ? fromPaise(effectiveProposedMrpPaise) : undefined,
+          mrpPaise: effectiveProposedMrpPaise,
+          gstRate: nextGstRate,
+          cashSellingDiscountPercent: propCashDisc,
+          cashSellingRate: propCashPaise != null ? fromPaise(propCashPaise) : undefined,
+          cashSellingRatePaise: propCashPaise,
+          creditSellingDiscountPercent: propCreditDisc,
+          creditSellingRate: propCreditPaise != null ? fromPaise(propCreditPaise) : undefined,
+          creditSellingRatePaise: propCreditPaise,
+          belowCostWarning: warnInfo.belowCostWarning,
+          warnings: warnInfo.warnings,
+          submittedBy: req.user.id,
+          submittedAt: new Date(),
+        };
+      } else {
+        if (req.body.gstRate !== undefined) updates.gstRate = nextGstRate;
+        if (req.body.gstInclusive !== undefined) updates.gstInclusive = hasCashCreditDiscountEdit ? true : Boolean(req.body.gstInclusive);
+        else if (hasCashCreditDiscountEdit) updates.gstInclusive = true;
+
+        if (reqMrpPaise !== undefined) {
+          updates.mrpPaise = reqMrpPaise;
+          updates.mrp = reqMrpPaise != null ? fromPaise(reqMrpPaise) : undefined;
+        }
+        if (hasCashCreditDiscountEdit) {
+          updates.cashSellingDiscountPercent = propCashDisc;
+          updates.cashSellingRatePaise = propCashPaise;
+          updates.cashSellingRate = propCashPaise != null ? fromPaise(propCashPaise) : undefined;
+          updates.creditSellingDiscountPercent = propCreditDisc;
+          updates.creditSellingRatePaise = propCreditPaise;
+          updates.creditSellingRate = propCreditPaise != null ? fromPaise(propCreditPaise) : undefined;
+          updates.approvedSellingRatePaise = propCashPaise;
+          updates.approvedSellingRate = propCashPaise != null ? fromPaise(propCashPaise) : undefined;
+        } else if (req.body.approvedSellingRate !== undefined) {
+          updates.approvedSellingRatePaise = propSellPaise;
+          updates.approvedSellingRate = propSellPaise != null ? fromPaise(propSellPaise) : undefined;
+        }
+        if (req.body.sellingDiscountPercent !== undefined) {
+          updates.sellingDiscountPercent = Number(req.body.sellingDiscountPercent);
+        }
+      }
+    } else if (req.body.gstRate !== undefined) {
+      updates.gstRate = nextGstRate;
     }
 
     const product = await Product.findByIdAndUpdate(
@@ -728,12 +1057,18 @@ router.put('/:id', requireAnyAdmin, requirePermission('products:edit'), async (r
   }
 });
 
-// ── PUT /:id/selling-price — owner sets approved rate ─────────────────────────
+// ── PUT /:id/selling-price — Admin reviews & approves Cash/Credit selling rates ─
 router.put('/:id/selling-price', requireAnyAdmin, requirePermission('products:pricing:manage'), async (req: any, res) => {
   try {
+    const existing: any = await Product.findById(req.params.id);
+    if (!existing) return res.status(404).json({ error: 'Product not found' });
+
     const {
+      approvePending,
       approvedSellingRate,
       sellingDiscountPercent,
+      cashSellingDiscountPercent,
+      creditSellingDiscountPercent,
       mrp,
       hsnCode,
       gstRate,
@@ -742,70 +1077,146 @@ router.put('/:id/selling-price', requireAnyAdmin, requirePermission('products:pr
       taxClassificationStatus,
       taxVerified,
     } = req.body;
-    if (approvedSellingRate == null) {
-      return res.status(400).json({ error: 'approvedSellingRate is required' });
-    }
-    const sellingPaise = toPaise(approvedSellingRate);
-    if (sellingPaise <= 0) {
-      return res.status(400).json({ error: 'approvedSellingRate must be positive' });
-    }
 
-    const existing: any = await Product.findById(req.params.id);
-    if (!existing) return res.status(404).json({ error: 'Product not found' });
+    const pending = existing.pendingPriceReview?.hasPending ? existing.pendingPriceReview : null;
 
     const effectiveMrpPaise =
       mrp != null
         ? toPaise(mrp)
-        : (existing.mrpPaise ?? toPaiseOptional(existing.mrp) ?? 0);
+        : approvePending && pending?.mrpPaise
+          ? Number(pending.mrpPaise)
+          : (existing.mrpPaise ?? toPaiseOptional(existing.mrp) ?? 0);
 
     if (!effectiveMrpPaise || effectiveMrpPaise <= 0) {
-      return res.status(400).json({ error: 'A positive MRP is required before approving selling price' });
-    }
-    const candidateDoc = {
-      ...(typeof existing.toObject === 'function' ? existing.toObject() : existing),
-      mrpPaise: effectiveMrpPaise,
-      mrp: fromPaise(effectiveMrpPaise),
-      approvedSellingRatePaise: sellingPaise,
-      approvedSellingRate: fromPaise(sellingPaise),
-      ...(req.body.pricingBasis !== undefined ? { pricingBasis: req.body.pricingBasis } : {}),
-      ...(gstRate !== undefined ? { gstRate: Number(gstRate) } : {}),
-      ...(gstInclusive !== undefined ? { gstInclusive: Boolean(gstInclusive) } : {}),
-    };
-    const normCheck = computeNormalizedProductPricing(candidateDoc);
-    if (
-      normCheck.mrpPerPackagePaise != null &&
-      normCheck.sellingRateInclGstPerPackagePaise != null &&
-      normCheck.sellingRateInclGstPerPackagePaise > normCheck.mrpPerPackagePaise
-    ) {
-      return res.status(400).json({
-        error: 'Approved GST-inclusive selling rate per package cannot exceed MRP',
-        code: 'SELLING_RATE_EXCEEDS_MRP',
-      });
+      return res.status(400).json({ error: 'A positive MRP is required before approving selling price', code: 'MISSING_MRP' });
     }
 
+    const effectiveGstRate =
+      gstRate !== undefined
+        ? Number(gstRate)
+        : approvePending && pending?.gstRate != null
+          ? Number(pending.gstRate)
+          : Number(existing.gstRate ?? 0);
+    if (!Number.isFinite(effectiveGstRate) || effectiveGstRate < 0 || effectiveGstRate > 28) {
+      return res.status(400).json({ error: 'gstRate must be between 0 and 28', code: 'INVALID_GST_RATE' });
+    }
+
+    const useDualDiscountFlow =
+      approvePending === true ||
+      cashSellingDiscountPercent !== undefined ||
+      creditSellingDiscountPercent !== undefined;
+
     const updates: any = {
-      approvedSellingRate: fromPaise(sellingPaise),
-      approvedSellingRatePaise: sellingPaise,
       ...(req.body.pricingBasis === 'per_base_unit' || req.body.pricingBasis === 'per_package'
         ? { pricingBasis: req.body.pricingBasis }
         : {}),
+      mrp: fromPaise(effectiveMrpPaise),
+      mrpPaise: effectiveMrpPaise,
+      gstRate: effectiveGstRate,
+      pendingPriceReview: {
+        hasPending: false,
+        reviewedBy: req.user.id,
+        reviewedAt: new Date(),
+      },
     };
-    if (sellingDiscountPercent != null) updates.sellingDiscountPercent = Number(sellingDiscountPercent);
-    if (mrp != null) {
-      updates.mrp = fromPaise(effectiveMrpPaise);
-      updates.mrpPaise = effectiveMrpPaise;
+
+    if (useDualDiscountFlow) {
+      const cashDisc = validateDiscountPercentField(
+        cashSellingDiscountPercent ?? pending?.cashSellingDiscountPercent ?? existing.cashSellingDiscountPercent ?? 0,
+        'Cash Selling Disc %'
+      );
+      const creditDisc = validateDiscountPercentField(
+        creditSellingDiscountPercent ?? pending?.creditSellingDiscountPercent ?? existing.creditSellingDiscountPercent ?? 0,
+        'Credit Selling Disc %'
+      );
+
+      const cashRatePaise = computeSellingRateFromMrpDiscountPaise(effectiveMrpPaise, cashDisc);
+      const creditRatePaise = computeSellingRateFromMrpDiscountPaise(effectiveMrpPaise, creditDisc);
+      if (cashRatePaise <= 0 || creditRatePaise <= 0) {
+        return res.status(400).json({ error: 'Approved Cash and Credit selling rates must be positive' });
+      }
+      if (cashRatePaise > effectiveMrpPaise || creditRatePaise > effectiveMrpPaise) {
+        return res.status(400).json({
+          error: 'Approved Cash and Credit selling rates cannot exceed MRP',
+          code: 'SELLING_RATE_EXCEEDS_MRP',
+        });
+      }
+
+      updates.cashSellingDiscountPercent = cashDisc;
+      updates.cashSellingRatePaise = cashRatePaise;
+      updates.cashSellingRate = fromPaise(cashRatePaise);
+      updates.creditSellingDiscountPercent = creditDisc;
+      updates.creditSellingRatePaise = creditRatePaise;
+      updates.creditSellingRate = fromPaise(creditRatePaise);
+      updates.approvedSellingRatePaise = cashRatePaise;
+      updates.approvedSellingRate = fromPaise(cashRatePaise);
+      updates.gstInclusive = true;
+    } else {
+      if (approvedSellingRate == null) {
+        return res.status(400).json({ error: 'approvedSellingRate or cashSellingDiscountPercent/creditSellingDiscountPercent is required' });
+      }
+      const sellingPaise = toPaise(approvedSellingRate);
+      if (sellingPaise <= 0) {
+        return res.status(400).json({ error: 'approvedSellingRate must be positive' });
+      }
+
+      const effGstIncl = gstInclusive !== undefined ? Boolean(gstInclusive) : existing.gstInclusive;
+      const candidateDoc = {
+        ...(typeof existing.toObject === 'function' ? existing.toObject() : existing),
+        mrpPaise: effectiveMrpPaise,
+        mrp: fromPaise(effectiveMrpPaise),
+        approvedSellingRatePaise: sellingPaise,
+        approvedSellingRate: fromPaise(sellingPaise),
+        ...(req.body.pricingBasis !== undefined ? { pricingBasis: req.body.pricingBasis } : {}),
+        gstRate: effectiveGstRate,
+        gstInclusive: effGstIncl,
+        cashSellingRatePaise: undefined,
+        creditSellingRatePaise: undefined,
+      };
+      const normCheck = computeNormalizedProductPricing(candidateDoc);
+      if (
+        normCheck.mrpPerPackagePaise != null &&
+        normCheck.sellingRateInclGstPerPackagePaise != null &&
+        normCheck.sellingRateInclGstPerPackagePaise > normCheck.mrpPerPackagePaise
+      ) {
+        return res.status(400).json({
+          error: 'Approved GST-inclusive selling rate per package cannot exceed MRP',
+          code: 'SELLING_RATE_EXCEEDS_MRP',
+        });
+      }
+
+      updates.approvedSellingRate = fromPaise(sellingPaise);
+      updates.approvedSellingRatePaise = sellingPaise;
+      if (effGstIncl !== false) {
+        updates.cashSellingRatePaise = sellingPaise;
+        updates.cashSellingRate = fromPaise(sellingPaise);
+        updates.cashSellingDiscountPercent = computePurchaseDiscountPercentPaise(effectiveMrpPaise, sellingPaise) ?? 0;
+        updates.creditSellingRatePaise = sellingPaise;
+        updates.creditSellingRate = fromPaise(sellingPaise);
+        updates.creditSellingDiscountPercent = updates.cashSellingDiscountPercent;
+      }
+      if (gstInclusive !== undefined) updates.gstInclusive = Boolean(gstInclusive);
     }
+
+    if (existing.purchaseRateInclGstPaise != null || existing.purchaseRatePaise != null) {
+      const pNorm = computeNormalizedProductPricing({ ...existing.toObject(), ...updates });
+      if (pNorm.purchaseDiscountPercent != null) {
+        updates.purchaseDiscountPercent = pNorm.purchaseDiscountPercent;
+      }
+    }
+
+    if (sellingDiscountPercent != null) updates.sellingDiscountPercent = Number(sellingDiscountPercent);
+    if (allowLooseSale !== undefined) updates.allowLooseSale = Boolean(allowLooseSale);
     if (hsnCode !== undefined) updates.hsnCode = hsnCode ? String(hsnCode).trim() : undefined;
-    if (gstRate !== undefined) updates.gstRate = Number(gstRate);
-    if (gstInclusive !== undefined) updates.gstInclusive = Boolean(gstInclusive);
     if (
       hsnCode !== undefined ||
       gstRate !== undefined ||
+      approvePending ||
       taxClassificationStatus !== undefined ||
       taxVerified !== undefined
     ) {
       const resolvedTax = resolveProductTaxState({
-        gstRate: gstRate !== undefined ? Number(gstRate) : Number(existing.gstRate ?? 0),
+        gstRate: effectiveGstRate,
         hsnCode: hsnCode !== undefined ? hsnCode : existing.hsnCode,
         taxClassificationStatus: taxClassificationStatus ?? existing.taxClassificationStatus,
         taxVerified: taxVerified !== undefined ? Boolean(taxVerified) : existing.taxVerified,
@@ -830,6 +1241,43 @@ router.put('/:id/selling-price', requireAnyAdmin, requirePermission('products:pr
     res.json(serializeProduct(product, req.user?.role));
   } catch (err) {
     sendErpError(res, err, '[products selling-price]');
+  }
+});
+
+// ── POST /:id/reject-pending-pricing — Discard pending proposed rates while keeping approved ─
+router.post('/:id/reject-pending-pricing', requireAnyAdmin, requirePermission('products:pricing:manage'), async (req: any, res) => {
+  try {
+    const existing: any = await Product.findById(req.params.id);
+    if (!existing) return res.status(404).json({ error: 'Product not found' });
+
+    const before = existing.toObject();
+    const product = await Product.findByIdAndUpdate(
+      req.params.id,
+      {
+        $set: {
+          pendingPriceReview: {
+            hasPending: false,
+            reviewedBy: req.user.id,
+            reviewedAt: new Date(),
+          },
+        },
+      },
+      { new: true }
+    );
+
+    await logAudit({
+      tenantId: req.user.tenantId || 'shop',
+      action: 'PRODUCT_PRICE_REVIEW_REJECT',
+      userId: req.user.id,
+      collection: 'products',
+      documentId: product!._id,
+      before,
+      after: product!.toObject(),
+    });
+
+    res.json(serializeProduct(product, req.user?.role));
+  } catch (err) {
+    sendErpError(res, err, '[products reject-pending-pricing]');
   }
 });
 
