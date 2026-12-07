@@ -106,7 +106,7 @@ router.get('/purchases', requireAnyAdmin, requireFinancialAccess, requirePermiss
 
     const pos = await PurchaseOrder.find({
       createdAt: { $gte: from, $lte: to },
-      status: { $ne: 'cancelled' },
+      status: { $nin: ['CANCELLED', 'cancelled'] },
     }).populate('supplierId', 'name');
 
     const totalOrderedPaise = pos.reduce(

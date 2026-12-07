@@ -88,8 +88,14 @@ const PurchaseOrderSchema = new mongoose.Schema(
     closedBy:                 { type: String },
     closedAt:                 { type: Date },
     cancelledBy:              { type: String },
+    cancelledByName:          { type: String, trim: true },
     cancelledAt:              { type: Date },
     cancellationReason:       { type: String },
+    cancellationExplanation:  { type: String, trim: true },
+    sourcePoId:               { type: mongoose.Schema.Types.ObjectId, ref: 'PurchaseOrder' },
+    sourcePoNumber:           { type: String, trim: true },
+    sourceAction:             { type: String, enum: ['reorder', 'clone'] },
+    updatedBy:                { type: String },
     createdBy:                { type: String, required: true },
     status: {
       type: String,
@@ -134,7 +140,7 @@ const PurchaseOrderSchema = new mongoose.Schema(
     balancePaise:             { type: Number, default: 0, min: 0 },
     reconciliationStatus: {
       type: String,
-      enum: ['Pending', 'Partially Received', 'Matched', 'Discrepancy', 'Completed'],
+      enum: ['Pending', 'Partially Received', 'Matched', 'Discrepancy', 'Completed', 'Not Applicable'],
       default: 'Pending',
     },
     hasUnresolvedDiscrepancies: { type: Boolean, default: false },

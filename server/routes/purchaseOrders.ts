@@ -3,6 +3,7 @@
  * Mounted at /api/purchase-orders, /api/shop/purchases, and /api/v1/shop/purchases
  */
 import express from 'express';
+import mongoose from 'mongoose';
 import { PurchaseShipment } from '../models/purchaseShipment.js';
 import { serializePurchaseShipment } from '../utils/serializer.js';
 import { FINANCIAL_AUTHORIZED_ROLES } from '../constants/roles.js';
@@ -11,6 +12,9 @@ import { PurchaseOrder } from '../models/purchaseOrder.js';
 import { GoodsReceipt } from '../models/goodsReceipt.js';
 import { PurchaseExpense } from '../models/purchaseExpense.js';
 import { CompanyMaster } from '../models/companyMaster.js';
+import { AdminUser as CoreAdminUser } from '../db.js';
+import { AdminUser as StaffUser } from '../models/adminUser.js';
+import { AuditLog } from '../utils/auditLog.js';
 import {
   authenticate,
   requireAnyAdmin,
@@ -31,12 +35,32 @@ import { fromPaise, toPaise } from '../utils/money.js';
 import {
   addPurchaseOrderExpense,
   allocatePurchaseOrderExpenses,
+  buildPoCopyDraft,
   createPurchaseOrder,
+  normalizePoStatus,
+  PO_CANCELLATION_REASONS,
   receivePurchaseOrderGoods,
   transitionPurchaseOrderStatus,
+  updateDraftPurchaseOrder,
   upsertPurchaseShipmentLogistics,
 } from '../services/procurementService.js';
 import { sendErpError } from '../services/erpErrors.js';
+
+function expandPoStatusFilter(rawStatus: string): string[] {
+  const s = String(rawStatus || '').trim();
+  const canonical = normalizePoStatus(s);
+  const map: Record<string, string[]> = {
+    DRAFT: ['DRAFT', 'draft'],
+    APPROVED: ['APPROVED', 'approved'],
+    ORDERED: ['ORDERED', 'ordered', 'sent'],
+    DISPATCHED: ['DISPATCHED', 'dispatched'],
+    PARTIALLY_RECEIVED: ['PARTIALLY_RECEIVED', 'partially_received'],
+    RECEIVED: ['RECEIVED', 'received'],
+    CLOSED: ['CLOSED', 'closed'],
+    CANCELLED: ['CANCELLED', 'cancelled'],
+  };
+  return map[canonical] || [s];
+}
 
 const router = express.Router();
 router.use(authenticate);
@@ -105,12 +129,23 @@ router.get('/calendar', requireAnyAdmin, requirePermission('purchases:view'), as
       const dk = getIstDateKey(new Date(po.orderDate || po.createdAt));
       const day = dayMap.get(dk);
       if (!day) continue;
+      let canonicalStatus = 'DRAFT';
+      try {
+        canonicalStatus = normalizePoStatus(po.status);
+      } catch {
+        canonicalStatus = String(po.status || '').toUpperCase();
+      }
       monthPoCount += 1;
       day.poCount += 1;
-      if (po.status === 'ordered' || po.status === 'draft') day.orderedCount += 1;
-      else if (po.status === 'dispatched' || po.status === 'partially_received') day.dispatchedCount += 1;
-      else if (po.status === 'received' || po.status === 'closed') day.receivedCount += 1;
-      else if (po.status === 'cancelled') day.cancelledCount += 1;
+      if (canonicalStatus === 'DRAFT' || canonicalStatus === 'APPROVED' || canonicalStatus === 'ORDERED') {
+        day.orderedCount += 1;
+      } else if (canonicalStatus === 'DISPATCHED' || canonicalStatus === 'PARTIALLY_RECEIVED') {
+        day.dispatchedCount += 1;
+      } else if (canonicalStatus === 'RECEIVED' || canonicalStatus === 'CLOSED') {
+        day.receivedCount += 1;
+      } else if (canonicalStatus === 'CANCELLED') {
+        day.cancelledCount += 1;
+      }
 
       const ship = shipByPo.get(String(po._id));
       const totalP = Number(
@@ -121,7 +156,7 @@ router.get('/calendar', requireAnyAdmin, requirePermission('purchases:view'), as
       const paidP = Number(po.paidAmountPaise ?? toPaise(po.paidAmount || 0));
       const expP = expByPo.get(String(po._id)) || 0;
 
-      if (isFinancial && po.status !== 'cancelled') {
+      if (isFinancial && canonicalStatus !== 'CANCELLED') {
         day.totalAmountPaise += totalP;
         day.totalAmount = fromPaise(day.totalAmountPaise);
         day.paidAmountPaise += paidP;
@@ -136,6 +171,7 @@ router.get('/calendar', requireAnyAdmin, requirePermission('purchases:view'), as
         _id: po._id,
         poNumber: po.poNumber,
         status: po.status,
+        reconciliationStatus: canonicalStatus === 'CANCELLED' ? 'Not Applicable' : po.reconciliationStatus || 'Pending',
         logisticsStatus: ship?.logisticsStatus || po.logisticsStatus || 'awaiting_loading',
         vehicleOwnership:
           ship?.ownership ||
@@ -285,10 +321,17 @@ router.get('/pending-deliveries', requireAnyAdmin, requirePermission('purchases:
   }
 });
 
+router.get('/cancellation-reasons', requireAnyAdmin, requirePermission('purchases:view'), (_req, res) => {
+  res.json({ reasons: PO_CANCELLATION_REASONS });
+});
+
 router.get('/', requireAnyAdmin, requirePermission('purchases:view'), async (req: any, res) => {
   try {
     const filter: any = {};
-    if (req.query.status) filter.status = req.query.status;
+    if (req.query.status) {
+      const variants = expandPoStatusFilter(String(req.query.status));
+      filter.status = variants.length > 1 ? { $in: variants } : variants[0];
+    }
     if (req.query.supplierId) filter.supplierId = req.query.supplierId;
     if (req.query.companyId) filter.companyId = req.query.companyId;
     if (req.query.purchaseType) filter.purchaseType = req.query.purchaseType;
@@ -325,24 +368,87 @@ router.get('/:id/print', requireAnyAdmin, requirePermission('purchases:view'), a
   }
 });
 
+router.get('/:id/copy-draft', requireAnyAdmin, requirePermission('purchases:create'), async (req: any, res) => {
+  try {
+    const mode = req.query.mode === 'reorder' ? 'reorder' : 'clone';
+    const draft = await buildPoCopyDraft({
+      purchaseOrderId: req.params.id,
+      mode,
+      isFinancial: isFinancialAuthorized(req.user?.role),
+    });
+    res.json(draft);
+  } catch (err) {
+    sendErpError(res, err, '[purchaseOrders copy-draft GET]');
+  }
+});
+
 router.get('/:id', requireAnyAdmin, requirePermission('purchases:view'), async (req: any, res) => {
   try {
-    const po = await PurchaseOrder.findById(req.params.id)
+    const po: any = await PurchaseOrder.findById(req.params.id)
       .populate('supplierId', 'name phoneNumber email address gstin');
     if (!po) return res.status(404).json({ error: 'Purchase order not found' });
 
-    const [goodsReceipts, expenses] = await Promise.all([
+    const canQueryAudit =
+      mongoose.connection.readyState === 1 || Boolean((AuditLog.find as any)?.mock);
+    const canQueryUsers =
+      mongoose.connection.readyState === 1 || Boolean((CoreAdminUser.find as any)?.mock);
+
+    const [goodsReceipts, expenses, auditLogs] = await Promise.all([
       GoodsReceipt.find({ purchaseOrderId: req.params.id }).sort({ receiptDate: -1 }),
       PurchaseExpense.find({ purchaseOrderId: req.params.id }).sort({ expenseDate: -1 }),
+      canQueryAudit
+        ? AuditLog.find({ collection: 'purchaseorders', documentId: po._id })
+            .sort({ createdAt: -1 })
+            .limit(30)
+            .lean()
+        : Promise.resolve([]),
     ]);
 
     const serializedPo = serializePurchaseOrder(po, req.user?.role);
     const serializedGrs = goodsReceipts.map((gr) => serializeGoodsReceipt(gr, req.user?.role));
-    const safeExpenses = isFinancialAuthorized(req.user?.role)
+    const financialOk = isFinancialAuthorized(req.user?.role);
+    const safeExpenses = financialOk
       ? expenses.map((e) => serializePurchaseExpense(e, req.user?.role))
       : [];
 
-    res.json({ ...serializedPo, goodsReceipts: serializedGrs, expenses: safeExpenses });
+    const userIdsToResolve = [
+      ...new Set(
+        [po.cancelledBy, po.createdBy, po.approvedBy, ...(auditLogs as any[]).map((a) => a.userId)]
+          .filter((id) => id && mongoose.Types.ObjectId.isValid(String(id)))
+          .map(String)
+      ),
+    ];
+    const userNameMap = new Map<string, string>();
+    if (canQueryUsers && userIdsToResolve.length > 0) {
+      const [admins, staff] = await Promise.all([
+        CoreAdminUser.find({ _id: { $in: userIdsToResolve } }).select('name email').lean().catch(() => []),
+        StaffUser.find({ _id: { $in: userIdsToResolve } }).select('name email').lean().catch(() => []),
+      ]);
+      for (const u of [...(admins as any[]), ...(staff as any[])]) {
+        userNameMap.set(String(u._id), u.name || u.email || String(u._id));
+      }
+    }
+
+    if (serializedPo.cancelledBy && !serializedPo.cancelledByName) {
+      serializedPo.cancelledByName = userNameMap.get(String(serializedPo.cancelledBy)) || serializedPo.cancelledBy;
+    }
+
+    const safeAuditHistory = (auditLogs as any[]).map((a) => ({
+      _id: a._id,
+      action: a.action,
+      userId: a.userId,
+      userName: userNameMap.get(String(a.userId)) || a.metadata?.cancelledByName || a.userId,
+      reason: a.reason,
+      createdAt: a.createdAt,
+      ...(financialOk && a.metadata ? { metadata: a.metadata } : {}),
+    }));
+
+    res.json({
+      ...serializedPo,
+      goodsReceipts: serializedGrs,
+      expenses: safeExpenses,
+      auditHistory: safeAuditHistory,
+    });
   } catch (err) {
     sendErpError(res, err, '[purchaseOrders GET/:id]');
   }
@@ -350,6 +456,28 @@ router.get('/:id', requireAnyAdmin, requirePermission('purchases:view'), async (
 
 router.post('/', requireAnyAdmin, requirePermission('purchases:create'), async (req: any, res) => {
   try {
+    const financialOk = isFinancialAuthorized(req.user?.role);
+    if (!financialOk) {
+      const bodyHasRates =
+        Number(req.body?.orderDiscountPercent || 0) > 0 ||
+        Number(req.body?.orderDiscountAmount || 0) > 0 ||
+        (Array.isArray(req.body?.items) &&
+          req.body.items.some(
+            (it: any) =>
+              it.rate != null ||
+              it.ratePaise != null ||
+              it.ratePerPackage != null ||
+              it.ratePerPackagePaise != null ||
+              Number(it.discountPercent || 0) > 0
+          ));
+      if (bodyHasRates) {
+        return res.status(403).json({
+          error: 'Financial authorization is required to set wholesale purchase rates or discounts.',
+          code: 'FINANCIAL_ACCESS_REQUIRED',
+        });
+      }
+    }
+
     const {
       companyId,
       companyDealId,
@@ -366,6 +494,8 @@ router.post('/', requireAnyAdmin, requirePermission('purchases:create'), async (
       expectedDeliveryDate,
       orderDate,
       notes,
+      sourcePoId,
+      sourceAction,
       idempotencyKey,
     } = req.body;
     const { purchaseOrder, _idempotent } = await createPurchaseOrder({
@@ -378,13 +508,15 @@ router.post('/', requireAnyAdmin, requirePermission('purchases:create'), async (
       paymentTermsDays,
       supplierInvoiceNumber,
       supplierInvoiceDate,
-      orderDiscountPercent,
-      orderDiscountAmount,
-      orderDiscountPaise,
+      orderDiscountPercent: financialOk ? orderDiscountPercent : 0,
+      orderDiscountAmount: financialOk ? orderDiscountAmount : 0,
+      orderDiscountPaise: financialOk ? orderDiscountPaise : 0,
       items,
       expectedDeliveryDate,
       orderDate,
       notes,
+      sourcePoId,
+      sourceAction,
       idempotencyKey: idempotencyKey || req.headers['idempotency-key'],
       createdBy: req.user.id,
     });
@@ -466,40 +598,57 @@ router.post('/:id/close', requireAnyAdmin, requirePermission('purchases:create')
   }
 });
 
+router.post('/:id/cancel', requireAnyAdmin, requirePermission('purchases:create'), async (req: any, res) => {
+  try {
+    const po = await transitionPurchaseOrderStatus({
+      tenantId: req.user.tenantId || 'shop',
+      purchaseOrderId: req.params.id,
+      targetStatus: 'CANCELLED',
+      reason: req.body?.cancellationReason ?? req.body?.reason,
+      cancellationReason: req.body?.cancellationReason ?? req.body?.reason,
+      cancellationExplanation: req.body?.cancellationExplanation,
+      updatedBy: req.user.id,
+      updatedByName: req.user.name || req.user.email,
+    });
+    res.json({ message: 'Purchase order cancelled', po: serializePurchaseOrder(po, req.user?.role) });
+  } catch (err) {
+    sendErpError(res, err, '[purchaseOrders cancel POST]');
+  }
+});
+
 router.put('/:id', requireAnyAdmin, requirePermission('purchases:create'), async (req: any, res) => {
   try {
-    const po: any = await PurchaseOrder.findById(req.params.id);
-    if (!po) return res.status(404).json({ error: 'Purchase order not found' });
-    if (['cancelled', 'CANCELLED', 'CLOSED'].includes(po.status)) {
-      return res.status(400).json({ error: `Cannot update a PO in status ${po.status}` });
-    }
+    const financialOk = isFinancialAuthorized(req.user?.role);
 
     if (req.body.status !== undefined) {
-      await transitionPurchaseOrderStatus({
+      const transitioned = await transitionPurchaseOrderStatus({
         tenantId: req.user.tenantId || 'shop',
         purchaseOrderId: req.params.id,
         targetStatus: req.body.status,
+        reason: req.body?.cancellationReason ?? req.body?.reason,
+        cancellationReason: req.body?.cancellationReason ?? req.body?.reason,
+        cancellationExplanation: req.body?.cancellationExplanation,
         supplierInvoiceNumber: req.body.supplierInvoiceNumber,
         supplierInvoiceDate: req.body.supplierInvoiceDate,
         updatedBy: req.user.id,
+        updatedByName: req.user.name || req.user.email,
       });
+      const normAfter = normalizePoStatus(transitioned.status);
+      if (normAfter === 'CANCELLED' || normAfter === 'CLOSED') {
+        return res.json(serializePurchaseOrder(transitioned, req.user?.role));
+      }
     }
 
-    const allowedFields = ['expectedDeliveryDate', 'notes', 'supplierInvoiceNumber', 'supplierInvoiceDate', 'paymentTermsDays'];
-    const update: any = {};
-    for (const field of allowedFields) {
-      if (req.body[field] !== undefined) update[field] = req.body[field];
-    }
+    const updated = await updateDraftPurchaseOrder({
+      tenantId: req.user.tenantId || 'shop',
+      purchaseOrderId: req.params.id,
+      isFinancial: financialOk,
+      updatedBy: req.user.id,
+      body: req.body || {},
+    });
 
-    const updated = Object.keys(update).length
-      ? await PurchaseOrder.findByIdAndUpdate(
-          req.params.id,
-          { $set: update },
-          { new: true, runValidators: true }
-        ).populate('supplierId', 'name phoneNumber email')
-      : await PurchaseOrder.findById(req.params.id).populate('supplierId', 'name phoneNumber email');
-
-    res.json(serializePurchaseOrder(updated, req.user?.role));
+    const populated = await PurchaseOrder.findById(updated._id).populate('supplierId', 'name phoneNumber email');
+    res.json(serializePurchaseOrder(populated || updated, req.user?.role));
   } catch (err) {
     sendErpError(res, err, '[purchaseOrders PUT]');
   }
@@ -511,8 +660,11 @@ router.delete('/:id', requireAnyAdmin, requirePermission('purchases:create'), as
       tenantId: req.user.tenantId || 'shop',
       purchaseOrderId: req.params.id,
       targetStatus: 'CANCELLED',
-      reason: req.body?.reason,
+      reason: req.body?.cancellationReason ?? req.body?.reason,
+      cancellationReason: req.body?.cancellationReason ?? req.body?.reason,
+      cancellationExplanation: req.body?.cancellationExplanation,
       updatedBy: req.user.id,
+      updatedByName: req.user.name || req.user.email,
     });
     res.json({ message: 'Purchase order cancelled', po: serializePurchaseOrder(po, req.user?.role) });
   } catch (err) {
