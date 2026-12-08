@@ -541,8 +541,28 @@ export async function createSaleInvoice(params: CreateSaleInvoiceParams) {
                   village: walkInCustomer.village?.trim(),
                   whatsappOptIn: Boolean(walkInCustomer.whatsappOptIn ?? whatsappOptIn),
                 },
+                farmerSnapshot: {
+                  name: walkInCustomer.name?.trim() || 'Walk-in Customer',
+                  phoneNumber: walkInCustomer.phoneNumber?.trim(),
+                  village: walkInCustomer.village?.trim(),
+                  address: walkInCustomer.address?.trim(),
+                },
               }
-            : {}),
+            : {
+                ...(registeredFarmer
+                  ? {
+                      farmerSnapshot: {
+                        name: registeredFarmer.name,
+                        farmerCode: registeredFarmer.farmerCode,
+                        phoneNumber: registeredFarmer.phoneNumber,
+                        alternatePhone: registeredFarmer.alternatePhone,
+                        whatsappNumber: registeredFarmer.whatsappNumber || registeredFarmer.phoneNumber,
+                        village: registeredFarmer.village,
+                        address: registeredFarmer.address,
+                      },
+                    }
+                  : {}),
+              }),
           whatsappOptIn: Boolean(whatsappOptIn ?? walkInCustomer?.whatsappOptIn ?? registeredFarmer?.whatsappOptIn),
           cultureId: linkedCulture?._id,
           pondId: pondId || linkedCulture?.pondId,
@@ -1317,7 +1337,7 @@ export async function buildInvoicePrintContract(invoiceId: string, userRole?: st
   const [company, farmer, culture, payments] = await Promise.all([
     CompanyMaster.findOne({ recordType: 'shop_entity', isActive: true }).lean(),
     !isWalkInInv && mongoose.Types.ObjectId.isValid(String(invoice.farmerId))
-      ? ShopFarmer.findById(invoice.farmerId).select('name farmerCode phoneNumber village address').lean()
+      ? ShopFarmer.findById(invoice.farmerId).select('name farmerCode phoneNumber alternatePhone whatsappNumber village address').lean()
       : Promise.resolve(null),
     invoice.cultureId
       ? ShopCulture.findById(invoice.cultureId).select('cultureId cropType startDate').lean()
@@ -1327,6 +1347,21 @@ export async function buildInvoicePrintContract(invoiceId: string, userRole?: st
 
   const safeInvoice = serializeInvoice(invoice, userRole);
   const safeCompany = serializeCompanyMaster(company, userRole);
+  const fDoc: any = Array.isArray(farmer) ? farmer[0] : farmer;
+  const snap = invoice.farmerSnapshot && typeof invoice.farmerSnapshot === 'object' ? invoice.farmerSnapshot : null;
+  const resolvedFarmerCustomer = snap
+    ? {
+        customerType: 'shop_farmer',
+        _id: invoice.farmerId,
+        name: snap.name || fDoc?.name,
+        farmerCode: snap.farmerCode || fDoc?.farmerCode,
+        phoneNumber: snap.phoneNumber || fDoc?.phoneNumber,
+        alternatePhone: snap.alternatePhone ?? fDoc?.alternatePhone,
+        whatsappNumber: snap.whatsappNumber ?? fDoc?.whatsappNumber,
+        village: snap.village ?? fDoc?.village,
+        address: snap.address ?? fDoc?.address,
+      }
+    : { customerType: 'shop_farmer', ...(fDoc || { _id: invoice.farmerId }) };
 
   // HSN + GST slab summary
   const hsnGroups = new Map<string, { hsnCode: string; gstPercent: number; taxablePaise: number; gstPaise: number; cgstPaise: number; sgstPaise: number; totalPaise: number }>();
@@ -1351,8 +1386,8 @@ export async function buildInvoicePrintContract(invoiceId: string, userRole?: st
     generatedAt: new Date().toISOString(),
     company: safeCompany,
     customer: isWalkInInv
-      ? { customerType: 'walk_in', ...(safeInvoice.walkInCustomer || { name: 'Walk-in Customer' }) }
-      : { customerType: 'shop_farmer', ...(farmer || { _id: invoice.farmerId }) },
+      ? { customerType: 'walk_in', ...(safeInvoice.walkInCustomer || snap || { name: 'Walk-in Customer' }) }
+      : resolvedFarmerCustomer,
     culture,
     invoice: safeInvoice,
     hsnTaxSummary: [...hsnGroups.values()],

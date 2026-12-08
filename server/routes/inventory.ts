@@ -7,6 +7,9 @@ import mongoose from 'mongoose';
 import { Batch, Product } from '../db.js';
 import { StockMovement } from '../models/stockMovement.js';
 import { CompanyMaster } from '../models/companyMaster.js';
+import { PurchaseOrder } from '../models/purchaseOrder.js';
+import { PhysicalStockVerification } from '../models/physicalStockVerification.js';
+import { AuditLog } from '../utils/auditLog.js';
 import {
   authenticate,
   requireAnyAdmin,
@@ -23,14 +26,29 @@ import {
 } from '../utils/serializer.js';
 import { fromPaise, multiplyRatePaiseByQty, toPaise, toPaiseOptional } from '../utils/money.js';
 import { normaliseQuantity } from '../utils/unitConversion.js';
-import { computeBaseUnitsPerPackage, isPackageContainerUnit } from '../utils/packageConversion.js';
+import {
+  computeBaseUnitsPerPackage,
+  isPackageContainerUnit,
+  baseQtyToPackages,
+  formatPackageAndBaseDisplay,
+  roundQtyPrecision,
+} from '../utils/packageConversion.js';
 import { withTransaction } from '../utils/transaction.js';
 import { logAudit } from '../utils/auditLog.js';
 import {
   adjustBatchAndProductStock,
   buildInventoryReconciliationSummary,
+  computeInventoryValuationSummary,
+  correctBatchFinancials,
+  editBatchDetails,
   receiveStockIntoBatch,
 } from '../services/inventoryService.js';
+import {
+  buildDailyStockReport,
+  buildEnhancedStockMovementsLedger,
+  reviewPhysicalStockVerification,
+  submitPhysicalStockCount,
+} from '../services/stockLedgerService.js';
 import { sendErpError } from '../services/erpErrors.js';
 
 const router = express.Router();
@@ -55,13 +73,165 @@ router.get('/batches', requirePermission('products:view'), async (req: any, res)
     }
 
     const batches = await Batch.find(filter)
-      .populate('productId', 'name code company baseStockUnit category packageType packSize unit pricingBasis allowLooseSale unitConversions')
+      .populate('productId', 'name code company baseStockUnit category packageType packSize unit pricingBasis allowLooseSale unitConversions gstRate rateTaxBasis mrp mrpPaise')
+      .populate('supplierId', 'name')
+      .populate('goodsReceiptId', 'receiptNumber receiptDate supplierInvoiceNumber purchaseOrderId')
       .sort({ expiryDate: 1, createdAt: 1 })
       .limit(Math.min(500, Number(req.query.limit) || 200));
 
     res.json(serializeBatches(batches, req.user?.role));
   } catch (err) {
     sendErpError(res, err, '[inventory batches GET]');
+  }
+});
+
+// ── GET /batches/:id — full batch details (PO/GRN/supplier/audit refs) ──────
+
+router.get('/batches/:id', requirePermission('products:view'), async (req: any, res) => {
+  try {
+    if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
+      return res.status(400).json({ error: 'Invalid batchId' });
+    }
+    const batch: any = await Batch.findById(req.params.id)
+      .populate('productId', 'name code company baseStockUnit category packageType packSize unit pricingBasis allowLooseSale unitConversions gstRate rateTaxBasis mrp mrpPaise')
+      .populate('supplierId', 'name')
+      .populate('goodsReceiptId', 'receiptNumber receiptDate supplierInvoiceNumber purchaseOrderId');
+
+    if (!batch) return res.status(404).json({ error: 'Batch not found' });
+
+    const serialized = serializeBatch(batch, req.user?.role);
+    let poMeta: { poId: string; poNumber: string; orderDate?: any } | null = null;
+    if (batch.goodsReceiptId?.purchaseOrderId) {
+      const po: any = await PurchaseOrder.findById(batch.goodsReceiptId.purchaseOrderId).select('poNumber orderDate').lean();
+      if (po) {
+        poMeta = { poId: String(po._id), poNumber: po.poNumber, orderDate: po.orderDate };
+      }
+    }
+    serialized.purchaseOrder = poMeta;
+
+    res.json(serialized);
+  } catch (err) {
+    sendErpError(res, err, '[inventory batches/:id GET]');
+  }
+});
+
+// ── PUT /batches/:id — edit batch non-financial details with mandatory audit ──
+
+router.put('/batches/:id', requireAnyAdmin, requirePermission('products:edit'), async (req: any, res) => {
+  try {
+    const blockedFields: string[] = [];
+    for (const f of ['availableQuantity', 'quantity', 'receivedQuantity', 'soldQuantity', 'purchasedQuantity', 'purchaseRate', 'purchaseRatePaise', 'landedCost', 'landedCostPaise', 'unitCost', 'unitCostPaise', 'productId']) {
+      if (req.body[f] !== undefined) blockedFields.push(f);
+    }
+
+    const result = await editBatchDetails({
+      tenantId: req.user.tenantId || 'shop',
+      batchId: req.params.id,
+      batchNumber: req.body.batchNumber,
+      manufactureDate: req.body.manufactureDate,
+      expiryDate: req.body.expiryDate,
+      mrp: req.body.mrp,
+      mrpPaise: req.body.mrpPaise,
+      notes: req.body.notes,
+      reason: req.body.reason,
+      editedBy: req.user.id,
+      editedByName: req.user.name || req.user.email || req.user.id,
+      blockedAttemptedFields: blockedFields,
+    });
+
+    res.json({
+      batch: serializeBatch(result.batch, req.user?.role),
+      changedFields: result.changedFields,
+    });
+  } catch (err) {
+    sendErpError(res, err, '[inventory batches/:id PUT]');
+  }
+});
+
+// ── POST /batches/:id/financial-correction — authorized batch cost correction ──
+
+router.post(
+  '/batches/:id/financial-correction',
+  requireAnyAdmin,
+  requireFinancialAccess,
+  requirePermission('products:pricing:manage'),
+  async (req: any, res) => {
+    try {
+      const result = await correctBatchFinancials({
+        tenantId: req.user.tenantId || 'shop',
+        batchId: req.params.id,
+        purchaseRatePerPackage: req.body.purchaseRatePerPackage,
+        purchaseRatePerPackagePaise: req.body.purchaseRatePerPackagePaise,
+        gstPercent: req.body.gstPercent,
+        taxBasis: req.body.taxBasis,
+        allocatedExpensePerPackage: req.body.allocatedExpensePerPackage,
+        landedCostPerPackage: req.body.landedCostPerPackage,
+        landedCostPerPackagePaise: req.body.landedCostPerPackagePaise,
+        purchaseDiscountPercent: req.body.purchaseDiscountPercent,
+        reason: req.body.reason,
+        editedBy: req.user.id,
+        editedByName: req.user.name || req.user.email || req.user.id,
+      });
+
+      res.json({
+        batch: serializeBatch(result.batch, req.user?.role),
+        changedFields: result.changedFields,
+      });
+    } catch (err) {
+      sendErpError(res, err, '[inventory batches/:id financial-correction POST]');
+    }
+  }
+);
+
+// ── GET /batches/:id/history — batch edit & stock adjustment audit timeline ──
+
+router.get('/batches/:id/history', requirePermission('products:view'), async (req: any, res) => {
+  try {
+    if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
+      return res.status(400).json({ error: 'Invalid batchId' });
+    }
+    const batchId = String(req.params.id);
+    const logs = await AuditLog.find({
+      $or: [{ documentId: new mongoose.Types.ObjectId(batchId) }, { 'metadata.batchId': batchId }],
+    })
+      .sort({ createdAt: -1 })
+      .limit(100)
+      .lean();
+
+    const isFinancial = isFinancialAuthorized(req.user?.role);
+    const safeLogs = logs.map((l: any) => {
+      if (isFinancial) return l;
+      if (l.action === 'BATCH_FINANCIAL_CORRECTION') {
+        return {
+          _id: l._id,
+          action: l.action,
+          createdAt: l.createdAt,
+          reason: l.reason,
+          restricted: true,
+          metadata: {
+            editedByName: l.metadata?.editedByName,
+            editedAt: l.metadata?.editedAt,
+          },
+        };
+      }
+      const stripCostKeys = (obj: any) => {
+        if (!obj || typeof obj !== 'object') return obj;
+        const c = { ...obj };
+        for (const k of ['purchaseRate', 'purchaseRatePaise', 'landedCost', 'landedCostPaise', 'unitCost', 'unitCostPaise', 'gstPaise', 'allocatedExpensePaise', 'supplierId']) {
+          delete c[k];
+        }
+        return c;
+      };
+      return {
+        ...l,
+        before: stripCostKeys(l.before),
+        after: stripCostKeys(l.after),
+      };
+    });
+
+    res.json({ batchId, total: safeLogs.length, logs: safeLogs });
+  } catch (err) {
+    sendErpError(res, err, '[inventory batches/:id/history GET]');
   }
 });
 
@@ -166,21 +336,24 @@ router.post(
   requireAnyPermission('products:edit', 'dayclose:approve'),
   async (req: any, res) => {
     try {
-      const { productId, batchId, deltaQuantity, unit, reason, notes, idempotencyKey } = req.body;
-      if (!productId || deltaQuantity == null || !reason || !notes) {
-        return res.status(400).json({ error: 'productId, deltaQuantity, reason, and notes are required' });
+      const { productId, batchId, deltaQuantity, quantityPackages, action, unit, reason, notes, idempotencyKey } = req.body;
+      if (!productId || (quantityPackages == null && deltaQuantity == null) || !reason || !notes) {
+        return res.status(400).json({ error: 'productId, quantityPackages (or deltaQuantity), reason, and notes are required' });
       }
 
       const result = await adjustBatchAndProductStock({
         tenantId: req.user.tenantId || 'shop',
         productId,
         batchId,
-        deltaQuantity: Number(deltaQuantity),
+        deltaQuantity: deltaQuantity != null ? Number(deltaQuantity) : undefined,
+        quantityPackages: quantityPackages != null ? Number(quantityPackages) : undefined,
+        action: action === 'remove' ? 'remove' : action === 'add' ? 'add' : undefined,
         unit,
         reason,
         notes,
         idempotencyKey: idempotencyKey || req.headers['idempotency-key'],
         createdBy: req.user.id,
+        editedByName: req.user.name || req.user.email || req.user.id,
       });
 
       const payload: any = {
@@ -199,41 +372,22 @@ router.post(
   }
 );
 
-// ── GET /movements — paginated stock ledger (cost stripped for staff) ─────────
+// ── GET /movements — paginated package-context stock ledger (cost stripped for staff) ─
 
 router.get('/movements', requirePermission('products:view'), async (req: any, res) => {
   try {
-    const filter: any = {};
-    if (req.query.productId) filter.productId = req.query.productId;
-    if (req.query.batchId) filter.batchId = req.query.batchId;
-    if (req.query.type) filter.type = req.query.type;
-    if (req.query.reason) filter.reason = req.query.reason;
-    if (req.query.from || req.query.to) {
-      filter.createdAt = {};
-      if (req.query.from) filter.createdAt.$gte = new Date(String(req.query.from));
-      if (req.query.to) filter.createdAt.$lte = new Date(String(req.query.to));
+    const result = await buildEnhancedStockMovementsLedger(req.query, req.user?.role);
+    res.setHeader('X-Total-Count', String(result.total));
+    if (result.paginate) {
+      return res.json({
+        items: result.items,
+        total: result.total,
+        page: result.page,
+        limit: result.limit,
+        totalPages: result.totalPages,
+      });
     }
-
-    const limit = Math.min(500, Math.max(1, Number(req.query.limit) || 100));
-    const page = Math.max(1, Number(req.query.page) || 1);
-    const paginate = req.query.paginate === 'true' || req.query.page !== undefined;
-
-    const [movements, total] = await Promise.all([
-      StockMovement.find(filter)
-        .populate('productId', 'name code baseStockUnit')
-        .populate('batchId', 'batchNumber expiryDate ownershipType')
-        .sort({ createdAt: -1 })
-        .skip(paginate ? (page - 1) * limit : 0)
-        .limit(limit),
-      StockMovement.countDocuments(filter),
-    ]);
-
-    const items = serializeStockMovements(movements, req.user?.role);
-    res.setHeader('X-Total-Count', String(total));
-    if (paginate) {
-      return res.json({ items, total, page, limit, totalPages: Math.max(1, Math.ceil(total / limit)) });
-    }
-    res.json(items);
+    res.json(result.items);
   } catch (err) {
     sendErpError(res, err, '[inventory movements GET]');
   }
@@ -278,52 +432,81 @@ router.get('/alerts', requirePermission('products:view'), async (req: any, res) 
   }
 });
 
-// ── GET /daily-report — daily movement & closing snapshot per product ────────
+// ── GET /daily-report — package-based daily reconciliation report (IST) ──────
 
 router.get('/daily-report', requirePermission('products:view'), async (req: any, res) => {
   try {
-    const dateStr = String(req.query.date || new Date().toISOString().slice(0, 10));
-    const start = new Date(`${dateStr}T00:00:00.000Z`);
-    const end = new Date(`${dateStr}T23:59:59.999Z`);
-
-    const [products, dayMovements] = await Promise.all([
-      Product.find({ isActive: true }).select('name code company category baseStockUnit stockQuantity minStockAlert').sort({ name: 1 }),
-      StockMovement.find({ createdAt: { $gte: start, $lte: end } }),
-    ]);
-
-    const byProd = new Map<string, { inward: number; sales: number; returnsIn: number; adjustments: number; supplierReturnsOut: number }>();
-    for (const m of dayMovements as any[]) {
-      const pid = String(m.productId);
-      const b = byProd.get(pid) || { inward: 0, sales: 0, returnsIn: 0, adjustments: 0, supplierReturnsOut: 0 };
-      const q = Number(m.quantity || 0);
-      if (['opening_stock', 'purchase_receipt', 'goods_receipt'].includes(m.reason)) b.inward += Math.abs(q);
-      else if (['sale_invoice', 'order_delivery'].includes(m.reason)) b.sales += Math.abs(q);
-      else if (['sale_return', 'sale_cancel'].includes(m.reason)) b.returnsIn += Math.abs(q);
-      else if (m.reason === 'supplier_return') b.supplierReturnsOut += Math.abs(q);
-      else b.adjustments += q;
-      byProd.set(pid, b);
-    }
-
-    const rows = products.map((p: any) => {
-      const stats = byProd.get(String(p._id)) || { inward: 0, sales: 0, returnsIn: 0, adjustments: 0, supplierReturnsOut: 0 };
-      return {
-        productId: p._id,
-        code: p.code,
-        name: p.name,
-        company: p.company,
-        category: p.category,
-        unit: p.baseStockUnit,
-        closingStock: p.stockQuantity || 0,
-        minStockAlert: p.minStockAlert || 0,
-        ...stats,
-      };
-    });
-
-    res.json({ date: dateStr, totalProducts: rows.length, rows });
+    const report = await buildDailyStockReport(req.query, req.user?.role);
+    res.json(report);
   } catch (err) {
     sendErpError(res, err, '[inventory daily-report GET]');
   }
 });
+
+// ── GET /daily-report/physical-count — list physical stock count verifications ─
+
+router.get('/daily-report/physical-count', requirePermission('products:view'), async (req: any, res) => {
+  try {
+    const filter: any = {};
+    if (req.query.date) filter.dateKey = String(req.query.date);
+    if (req.query.status) filter.status = String(req.query.status);
+    if (req.query.productId) filter.productId = String(req.query.productId);
+    const items = await PhysicalStockVerification.find(filter)
+      .populate('productId', 'name code company packageType packSize unit baseStockUnit')
+      .sort({ createdAt: -1 })
+      .limit(300)
+      .lean();
+    res.json({ items });
+  } catch (err) {
+    sendErpError(res, err, '[inventory physical-count GET]');
+  }
+});
+
+// ── POST /daily-report/physical-count — submit physical counts (no direct stock mutation) ─
+
+router.post(
+  '/daily-report/physical-count',
+  requireAnyPermission('dayclose:create', 'dayclose:approve', 'products:edit', 'sales:create', 'products:view'),
+  async (req: any, res) => {
+    try {
+      const result = await submitPhysicalStockCount({
+        tenantId: req.user.tenantId || 'shop',
+        dateKey: req.body.dateKey || req.body.date,
+        entries: Array.isArray(req.body.entries) ? req.body.entries : [req.body],
+        submittedBy: req.user.id,
+        submittedByName: req.user.name || req.user.email || req.user.id,
+      });
+      res.status(201).json(result);
+    } catch (err) {
+      sendErpError(res, err, '[inventory physical-count POST]');
+    }
+  }
+);
+
+// ── POST /daily-report/physical-count/:id/review — Admin approves explicit adjustment or rejects ─
+
+router.post(
+  '/daily-report/physical-count/:id/review',
+  requireAnyAdmin,
+  requireAnyPermission('products:edit', 'dayclose:approve'),
+  async (req: any, res) => {
+    try {
+      const action = req.body.action === 'reject' ? 'reject' : 'approve_adjustment';
+      const result = await reviewPhysicalStockVerification({
+        tenantId: req.user.tenantId || 'shop',
+        verificationId: req.params.id,
+        action,
+        batchId: req.body.batchId,
+        reviewNotes: req.body.reviewNotes || req.body.remarks,
+        reviewedBy: req.user.id,
+        reviewedByName: req.user.name || req.user.email || req.user.id,
+      });
+      res.json(result);
+    } catch (err) {
+      sendErpError(res, err, '[inventory physical-count review POST]');
+    }
+  }
+);
 
 // ── GET /by-company — company-wise stock breakdown (valuation restricted) ────
 
@@ -332,7 +515,7 @@ router.get('/by-company', requirePermission('products:view'), async (req: any, r
     const isFinancial = isFinancialAuthorized(req.user?.role);
     const [products, batches, companies] = await Promise.all([
       Product.find({ isActive: true }),
-      Batch.find({ availableQuantity: { $gt: 0 } }),
+      Batch.find({}),
       CompanyMaster.find({ isActive: true, recordType: { $in: ['manufacturer', 'brand'] } }),
     ]);
 
@@ -341,15 +524,7 @@ router.get('/by-company', requirePermission('products:view'), async (req: any, r
       companyMap.set(String(c._id), c.name);
     }
 
-    const batchesByProduct = new Map<string, { owned: number; consignment: number }>();
-    for (const b of batches as any[]) {
-      const pid = String(b.productId);
-      const entry = batchesByProduct.get(pid) || { owned: 0, consignment: 0 };
-      const qty = Number(b.availableQuantity ?? b.quantity ?? 0);
-      if (b.ownershipType === 'consignment') entry.consignment += qty;
-      else entry.owned += qty;
-      batchesByProduct.set(pid, entry);
-    }
+    const summary = computeInventoryValuationSummary(products as any[], batches as any[]);
 
     const grouped = new Map<string, any>();
     for (const p of products as any[]) {
@@ -361,19 +536,37 @@ router.get('/by-company', requirePermission('products:view'), async (req: any, r
         totalStockQty: 0,
         ownedStockQty: 0,
         consignmentStockQty: 0,
-        ...(isFinancial ? { purchaseValuationPaise: 0, retailValuationPaise: 0 } : {}),
+        totalPackages: 0,
+        ownedPackages: 0,
+        consignmentPackages: 0,
+        ...(isFinancial
+          ? {
+              purchaseValuationPaise: 0,
+              retailValuationPaise: 0,
+              creditRetailValuationPaise: 0,
+              consignmentValuationPaise: 0,
+            }
+          : {}),
       };
       const stock = Number(p.stockQuantity || 0);
-      const bStats = batchesByProduct.get(String(p._id)) || { owned: stock, consignment: 0 };
+      const factor = computeBaseUnitsPerPackage(p);
+      const pStats = summary.byProductMap.get(String(p._id));
+      const ownedBase = pStats ? pStats.ownedAvailBase : stock;
+      const consignmentBase = pStats ? pStats.consignmentAvailBase : 0;
+
       existing.skuCount += 1;
-      existing.totalStockQty += stock;
-      existing.ownedStockQty += bStats.owned;
-      existing.consignmentStockQty += bStats.consignment;
-      if (isFinancial) {
-        const unitCost = p.landedCostPerUnitPaise ?? p.purchaseRatePaise ?? toPaise(p.purchaseRate || 0);
-        const sellRate = p.approvedSellingRatePaise ?? toPaise(p.approvedSellingRate || 0);
-        existing.purchaseValuationPaise += multiplyRatePaiseByQty(unitCost, stock);
-        existing.retailValuationPaise += multiplyRatePaiseByQty(sellRate, stock);
+      existing.totalStockQty = roundQtyPrecision(existing.totalStockQty + stock);
+      existing.ownedStockQty = roundQtyPrecision(existing.ownedStockQty + ownedBase);
+      existing.consignmentStockQty = roundQtyPrecision(existing.consignmentStockQty + consignmentBase);
+      existing.totalPackages = roundQtyPrecision(existing.totalPackages + baseQtyToPackages(stock, factor));
+      existing.ownedPackages = roundQtyPrecision(existing.ownedPackages + baseQtyToPackages(ownedBase, factor));
+      existing.consignmentPackages = roundQtyPrecision(existing.consignmentPackages + baseQtyToPackages(consignmentBase, factor));
+
+      if (isFinancial && pStats) {
+        existing.purchaseValuationPaise += pStats.ownedCostPaise + pStats.consignmentCostPaise;
+        existing.retailValuationPaise += pStats.cashRetailPaise;
+        existing.creditRetailValuationPaise += pStats.creditRetailPaise;
+        existing.consignmentValuationPaise += pStats.consignmentCostPaise;
       }
       grouped.set(key, existing);
     }
@@ -393,47 +586,17 @@ router.get(
   requirePermission('finance:profit:view'),
   async (_req, res) => {
     try {
-      const [products, activeBatches] = await Promise.all([
+      const [products, allBatches] = await Promise.all([
         Product.find({ isActive: true }),
-        Batch.find({ availableQuantity: { $gt: 0 } }),
+        Batch.find({}),
       ]);
 
-      const prodMap = new Map<string, any>(products.map((p: any) => [String(p._id), p]));
+      const { byProductMap: _omit, ...valuation } = computeInventoryValuationSummary(
+        products as any[],
+        allBatches as any[]
+      );
 
-      let ownedCostPaise = 0;
-      let ownedRetailPaise = 0;
-      let consignmentCostPaise = 0;
-      let consignmentRetailPaise = 0;
-
-      for (const b of activeBatches as any[]) {
-        const prod = prodMap.get(String(b.productId));
-        const avail = Number(b.availableQuantity ?? b.quantity ?? 0);
-        const unitCost = b.landedCostPaise ?? b.unitCostPaise ?? b.purchaseRatePaise ?? prod?.purchaseRatePaise ?? 0;
-        const sellRate = prod?.approvedSellingRatePaise ?? toPaiseOptional(prod?.approvedSellingRate) ?? 0;
-
-        const costVal = multiplyRatePaiseByQty(unitCost, avail);
-        const retailVal = multiplyRatePaiseByQty(sellRate, avail);
-        if (b.ownershipType === 'consignment') {
-          consignmentCostPaise += costVal;
-          consignmentRetailPaise += retailVal;
-        } else {
-          ownedCostPaise += costVal;
-          ownedRetailPaise += retailVal;
-        }
-      }
-
-      res.json({
-        ownedCostPaise,
-        ownedCost: fromPaise(ownedCostPaise),
-        ownedRetailPaise,
-        ownedRetail: fromPaise(ownedRetailPaise),
-        consignmentCostPaise,
-        consignmentCost: fromPaise(consignmentCostPaise),
-        consignmentRetailPaise,
-        consignmentRetail: fromPaise(consignmentRetailPaise),
-        totalCostPaise: ownedCostPaise + consignmentCostPaise,
-        totalRetailPaise: ownedRetailPaise + consignmentRetailPaise,
-      });
+      res.json(valuation);
     } catch (err) {
       sendErpError(res, err, '[inventory valuation GET]');
     }

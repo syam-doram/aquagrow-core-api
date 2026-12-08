@@ -212,11 +212,11 @@ export class WhatsAppService {
 
     if (invoice.farmerId && invoice.farmerId !== 'WALK_IN') {
       const farmer: any = await ShopFarmer.findById(invoice.farmerId)
-        .select('name phoneNumber totalCreditPaise totalCredit')
+        .select('name phoneNumber whatsappNumber totalCreditPaise totalCredit')
         .lean();
       if (farmer) {
         customerName = farmer.name;
-        phoneNumber = phoneNumber || farmer.phoneNumber || '';
+        phoneNumber = phoneNumber || farmer.whatsappNumber || farmer.phoneNumber || '';
         creditBalance = fromPaise(farmer.totalCreditPaise ?? Math.round((farmer.totalCredit || 0) * 100));
       }
     }

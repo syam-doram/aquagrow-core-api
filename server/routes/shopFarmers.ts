@@ -4,6 +4,7 @@
  */
 import express from 'express';
 import { ShopFarmer } from '../models/shopFarmer.js';
+import { SequenceCounter } from '../models/sequenceCounter.js';
 import { ShopCulture } from '../models/culture.js';
 import { CompanyMaster } from '../models/companyMaster.js';
 import { SaleReturn } from '../models/saleReturn.js';
@@ -15,8 +16,9 @@ import {
   requireAnyPermission,
   requireFinancialAccess,
   requirePermission,
+  resolveRolePermissions,
 } from '../middleware/auth.js';
-import { serializeInvoices, serializeShopFarmer, serializeShopFarmers } from '../utils/serializer.js';
+import { isFinancialAuthorized, serializeInvoices, serializeShopFarmer, serializeShopFarmers } from '../utils/serializer.js';
 import { logAudit } from '../utils/auditLog.js';
 import { fromPaise, toPaise, toPaiseOptional } from '../utils/money.js';
 import {
@@ -168,6 +170,39 @@ router.get('/:id', requirePermission('farmers:view'), async (req: any, res) => {
   }
 });
 
+function validateOptionalIndianMobile(raw: any, label: string): string | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  const trimmed = String(raw).trim();
+  if (!trimmed) return undefined;
+  const digits = trimmed.replace(/\D+/g, '');
+  if (digits.length < 10 || digits.length > 13 || !/^[6-9]\d{9}$/.test(digits.slice(-10))) {
+    throw new Error(`${label} must be a valid 10-digit Indian mobile number.`);
+  }
+  return trimmed;
+}
+
+/** Allocates a globally unique farmerCode even if sequence counters are split across tenantIds. */
+async function allocateUniqueFarmerCode(tenantId: string): Promise<string> {
+  const yyyy = getIstDateKey().slice(0, 4);
+  const candidate = await nextSequenceNumber('FRM', { tenantId, dateScope: 'year', padDigits: 4 });
+  if (!(await ShopFarmer.findOne({ $or: [{ farmerCode: candidate }] }).select('_id').lean())) {
+    return candidate;
+  }
+  const existing = await ShopFarmer.find({ farmerCode: { $regex: `^FRM-${yyyy}-\\d+$` } })
+    .select('farmerCode')
+    .lean();
+  let maxSeq = 0;
+  for (const row of existing as any[]) {
+    const n = Number(String(row.farmerCode || '').split('-').pop());
+    if (Number.isFinite(n) && n > maxSeq) maxSeq = n;
+  }
+  await SequenceCounter.updateOne(
+    { tenantId, sequenceKey: `FRM:${yyyy}`, seq: { $lt: maxSeq } },
+    { $set: { seq: maxSeq } }
+  );
+  return nextSequenceNumber('FRM', { tenantId, dateScope: 'year', padDigits: 4 });
+}
+
 // ── POST / — register shop farmer (separate from mobile User) ─────────────────
 router.post('/', requirePermission('farmers:create'), async (req: any, res) => {
   try {
@@ -175,6 +210,7 @@ router.post('/', requirePermission('farmers:create'), async (req: any, res) => {
       name,
       phoneNumber,
       alternatePhone,
+      whatsappNumber,
       email,
       address,
       village,
@@ -187,7 +223,16 @@ router.post('/', requirePermission('farmers:create'), async (req: any, res) => {
     if (!name?.trim()) return res.status(400).json({ error: 'Name is required' });
     if (!phoneNumber?.trim()) return res.status(400).json({ error: 'Phone number is required' });
 
-    const cleanPhone = String(phoneNumber).trim();
+    let cleanPhone: string;
+    let cleanAlt: string | undefined;
+    let cleanWa: string | undefined;
+    try {
+      cleanPhone = validateOptionalIndianMobile(phoneNumber, 'Primary mobile number')!;
+      cleanAlt = validateOptionalIndianMobile(alternatePhone, 'Alternate mobile number');
+      cleanWa = validateOptionalIndianMobile(whatsappNumber, 'WhatsApp mobile number');
+    } catch (ve: any) {
+      return res.status(400).json({ error: ve.message, code: 'INVALID_MOBILE_NUMBER' });
+    }
     const normPhone = normalizePhoneNumber(cleanPhone);
 
     const exists = await ShopFarmer.findOne({
@@ -199,12 +244,13 @@ router.post('/', requirePermission('farmers:create'), async (req: any, res) => {
     if (exists) {
       return res.status(409).json({
         error: 'Farmer with this phone number already exists',
+        code: 'DUPLICATE_MOBILE_NUMBER',
         existingFarmer: serializeShopFarmer(exists, req.user?.role, true),
       });
     }
 
     const tenantId = req.user.tenantId || 'shop';
-    const farmerCode = await nextSequenceNumber('FRM', { tenantId, dateScope: 'year', padDigits: 4 });
+    const farmerCode = await allocateUniqueFarmerCode(tenantId);
 
     const farmer = await ShopFarmer.create({
       tenantId,
@@ -212,7 +258,8 @@ router.post('/', requirePermission('farmers:create'), async (req: any, res) => {
       name: String(name).trim(),
       phoneNumber: cleanPhone,
       normalizedPhone: normPhone || undefined,
-      alternatePhone: alternatePhone ? String(alternatePhone).trim() : undefined,
+      alternatePhone: cleanAlt,
+      whatsappNumber: cleanWa || cleanPhone,
       email: email?.trim(),
       address: address?.trim(),
       village: village?.trim(),
@@ -243,33 +290,120 @@ router.post('/', requirePermission('farmers:create'), async (req: any, res) => {
   }
 });
 
-// ── PUT /:id — update shop farmer (validated allowlist — no mass assignment) ──
+// ── PUT /:id — update shop farmer (duplicate check, immutable code/ID, diff audit, RBAC) ──
 router.put('/:id', requireAnyAdmin, requirePermission('farmers:edit'), async (req: any, res) => {
   try {
-    const before = await ShopFarmer.findById(req.params.id);
+    const before: any = await ShopFarmer.findById(req.params.id);
     if (!before) return res.status(404).json({ error: 'Farmer not found' });
 
-    const { name, phoneNumber, alternatePhone, email, address, village, district, notes, creditDueDays, isActive } = req.body;
+    const {
+      name,
+      phoneNumber,
+      alternatePhone,
+      whatsappNumber,
+      email,
+      address,
+      village,
+      district,
+      notes,
+      whatsappOptIn,
+      creditDueDays,
+      isActive,
+      creditLimit,
+      creditLimitPaise,
+      creditStatus,
+    } = req.body;
+
+    // Sensitive financial/credit configuration fields require financial & credit management authorization
+    const touchedSensitiveFinancial =
+      creditDueDays !== undefined ||
+      creditLimit !== undefined ||
+      creditLimitPaise !== undefined ||
+      creditStatus !== undefined;
+    const perms = await resolveRolePermissions(req.user?.role);
+    const canManageCredit = isFinancialAuthorized(req.user?.role) && perms.has('farmers:credit:manage');
+    if (
+      (creditLimit !== undefined || creditLimitPaise !== undefined || creditStatus !== undefined) &&
+      !canManageCredit
+    ) {
+      return res.status(403).json({
+        error: 'Sensitive credit limit and credit status configurations can only be updated by authorized Finance/Owner Admin.',
+        code: 'CREDIT_CONFIG_RESTRICTED',
+      });
+    }
+    if (creditDueDays !== undefined && !canManageCredit) {
+      return res.status(403).json({
+        error: 'Credit due days can only be modified by authorized Finance/Owner Admin.',
+        code: 'CREDIT_CONFIG_RESTRICTED',
+      });
+    }
+
     const updates: Record<string, any> = {};
 
     if (name !== undefined) {
-      if (!String(name).trim()) return res.status(400).json({ error: 'Name cannot be empty' });
+      if (!String(name).trim()) return res.status(400).json({ error: 'Farmer/customer name cannot be empty' });
       updates.name = String(name).trim();
     }
-    if (phoneNumber !== undefined) {
-      const cleanPhone = String(phoneNumber).trim();
-      if (!cleanPhone) return res.status(400).json({ error: 'Phone number cannot be empty' });
-      updates.phoneNumber = cleanPhone;
-      updates.normalizedPhone = normalizePhoneNumber(cleanPhone) || undefined;
+
+    try {
+      if (phoneNumber !== undefined) {
+        if (!String(phoneNumber).trim()) {
+          return res.status(400).json({ error: 'Primary mobile number cannot be empty', code: 'INVALID_MOBILE_NUMBER' });
+        }
+        const cleanPhone = validateOptionalIndianMobile(phoneNumber, 'Primary mobile number')!;
+        const normPhone = normalizePhoneNumber(cleanPhone);
+        const dup = await ShopFarmer.findOne({
+          _id: { $ne: before._id },
+          $or: [
+            { phoneNumber: cleanPhone },
+            ...(normPhone ? [{ normalizedPhone: normPhone }] : []),
+          ],
+        });
+        if (dup) {
+          return res.status(409).json({
+            error: `Mobile number "${cleanPhone}" is already registered to "${dup.name}" (${dup.farmerCode || dup._id}). Duplicate customer registration prevented.`,
+            code: 'DUPLICATE_MOBILE_NUMBER',
+          });
+        }
+        updates.phoneNumber = cleanPhone;
+        updates.normalizedPhone = normPhone || undefined;
+      }
+
+      if (alternatePhone !== undefined) {
+        updates.alternatePhone = validateOptionalIndianMobile(alternatePhone, 'Alternate mobile number') ?? '';
+      }
+      if (whatsappNumber !== undefined) {
+        updates.whatsappNumber = validateOptionalIndianMobile(whatsappNumber, 'WhatsApp mobile number') ?? '';
+      }
+    } catch (ve: any) {
+      return res.status(400).json({ error: ve.message, code: 'INVALID_MOBILE_NUMBER' });
     }
-    if (alternatePhone !== undefined) updates.alternatePhone = alternatePhone ? String(alternatePhone).trim() : undefined;
-    if (creditDueDays !== undefined) updates.creditDueDays = Math.max(0, Number(creditDueDays));
-    if (email !== undefined)          updates.email = email ? String(email).trim() : undefined;
-    if (address !== undefined)  updates.address = address ? String(address).trim() : undefined;
-    if (village !== undefined)  updates.village = village ? String(village).trim() : undefined;
-    if (district !== undefined) updates.district = district ? String(district).trim() : undefined;
-    if (notes !== undefined)    updates.notes = notes ? String(notes).trim() : undefined;
-    if (isActive !== undefined) updates.isActive = Boolean(isActive);
+
+    if (creditDueDays !== undefined && canManageCredit) {
+      const due = Number(creditDueDays);
+      if (!Number.isFinite(due) || due < 0 || due > 3650) {
+        return res.status(400).json({ error: 'creditDueDays must be between 0 and 3650' });
+      }
+      updates.creditDueDays = Math.round(due);
+    }
+    if (email !== undefined)         updates.email = email ? String(email).trim() : '';
+    if (address !== undefined)       updates.address = address ? String(address).trim() : '';
+    if (village !== undefined)       updates.village = village ? String(village).trim() : '';
+    if (district !== undefined)      updates.district = district ? String(district).trim() : '';
+    if (notes !== undefined)         updates.notes = notes ? String(notes).trim() : '';
+    if (whatsappOptIn !== undefined) updates.whatsappOptIn = Boolean(whatsappOptIn);
+    if (isActive !== undefined)      updates.isActive = Boolean(isActive);
+
+    const changedFields: Array<{ field: string; oldValue: any; newValue: any }> = [];
+    for (const [k, nextVal] of Object.entries(updates)) {
+      if (k === 'normalizedPhone') continue;
+      const prevVal = before[k] ?? '';
+      const normPrev = prevVal === null || prevVal === undefined ? '' : prevVal;
+      const normNext = nextVal === null || nextVal === undefined ? '' : nextVal;
+      if (String(normPrev) !== String(normNext)) {
+        changedFields.push({ field: k, oldValue: before[k] ?? null, newValue: nextVal === '' ? null : nextVal });
+      }
+    }
 
     const farmer = await ShopFarmer.findByIdAndUpdate(
       req.params.id,
@@ -277,17 +411,25 @@ router.put('/:id', requireAnyAdmin, requirePermission('farmers:edit'), async (re
       { new: true, runValidators: true }
     );
 
-    await logAudit({
-      tenantId: req.user.tenantId || 'shop',
-      action: 'FARMER_UPDATE',
-      userId: req.user.id,
-      collection: 'shopfarmers',
-      documentId: farmer!._id,
-      before: before.toObject(),
-      after: farmer!.toObject(),
-    });
+    if (changedFields.length > 0 || touchedSensitiveFinancial) {
+      await logAudit({
+        tenantId: req.user.tenantId || 'shop',
+        action: 'FARMER_UPDATE',
+        userId: req.user.id,
+        collection: 'shopfarmers',
+        documentId: farmer!._id,
+        before: before.toObject(),
+        after: farmer!.toObject(),
+        reason: req.body.reason || 'Farmer master profile updated',
+        metadata: {
+          updatedByName: req.user?.name || req.user?.email || req.user?.id,
+          updatedAt: new Date().toISOString(),
+          changedFields,
+        },
+      });
+    }
 
-    res.json(serializeShopFarmer(farmer, req.user?.role, true));
+    res.json(serializeShopFarmer(farmer, req.user?.role, canManageCredit));
   } catch (err) {
     sendErpError(res, err, '[shopFarmers PUT]');
   }
@@ -489,13 +631,31 @@ router.post(
 router.get(
   '/:id/audit-history',
   requireAnyAdmin,
-  requireAnyPermission('farmers:credit:manage', 'audit:view'),
+  requireAnyPermission('farmers:credit:manage', 'audit:view', 'farmers:edit'),
   async (req: any, res) => {
     try {
       const logs = await AuditLog.find({ documentId: req.params.id })
         .sort({ createdAt: -1 })
-        .limit(Math.min(200, Number(req.query.limit) || 100));
-      res.json({ farmerId: req.params.id, total: logs.length, logs });
+        .limit(Math.min(200, Number(req.query.limit) || 100))
+        .lean();
+      const canSeeFinancial = isFinancialAuthorized(req.user?.role);
+      const safeLogs = canSeeFinancial
+        ? logs
+        : logs.map((l: any) => {
+            const cleanBefore = l.before ? { ...l.before } : null;
+            const cleanAfter = l.after ? { ...l.after } : null;
+            for (const obj of [cleanBefore, cleanAfter]) {
+              if (!obj) continue;
+              delete obj.creditLimit;
+              delete obj.creditLimitPaise;
+              delete obj.totalCredit;
+              delete obj.totalCreditPaise;
+              delete obj.creditApproval;
+              delete obj.chequeReferences;
+            }
+            return { ...l, before: cleanBefore, after: cleanAfter };
+          });
+      res.json({ farmerId: req.params.id, total: safeLogs.length, logs: safeLogs });
     } catch (err) {
       sendErpError(res, err, '[shopFarmers audit-history]');
     }
@@ -504,7 +664,9 @@ router.get(
 
 // ── GET /:id/purchases — filtered date-wise & culture-wise purchase history ─────
 async function buildFarmerPurchaseHistory(farmerId: string, query: any, userRole?: string) {
-  const farmer = await ShopFarmer.findById(farmerId).select('name farmerCode phoneNumber village');
+  const farmer = await ShopFarmer.findById(farmerId).select(
+    'name farmerCode phoneNumber alternatePhone whatsappNumber whatsappOptIn village address district'
+  );
   if (!farmer) return null;
 
   const cultures: any[] = await ShopCulture.find({ farmerId: farmer._id })
