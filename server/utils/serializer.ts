@@ -13,7 +13,7 @@
 import { ADMIN_ROLES, FINANCIAL_AUTHORIZED_ROLES } from '../constants/roles.js';
 import { computeProfitMetricsPaise, fromPaise } from './money.js';
 import { evaluateProductBillingReadiness } from './productReadiness.js';
-import { computeBaseUnitsPerPackage, normalizePackageType } from './packageConversion.js';
+import { computeBaseUnitsPerPackage, normalizePackageType, validateProductUnitConfig } from './packageConversion.js';
 import { evaluateAgreementStatus } from '../services/farmerCreditService.js';
 
 export const FINANCIAL_ROLES = FINANCIAL_AUTHORIZED_ROLES;
@@ -173,9 +173,17 @@ export function serializeProduct(product: any, userRole?: string): any {
     doc.creditBelowCashWarning = pNorm.creditBelowCashWarning;
   }
 
+  const unitValidation = validateProductUnitConfig(doc);
+  doc.unitConfigValid = unitValidation.valid;
+  doc.unitConfigReason = unitValidation.reason;
+  doc.effectiveBaseStockUnit = unitValidation.effectiveBaseUnit;
+  doc.suggestedBaseStockUnit = unitValidation.suggestedBaseStockUnit;
   doc.allowLooseSale = Boolean(doc.allowLooseSale);
   doc.billingEligible = readiness.billingEligible;
   doc.sellableNow = readiness.sellableNow;
+  doc.billingErrors = readiness.billingErrors;
+  doc.primaryErrorCode = readiness.primaryErrorCode;
+  doc.primaryErrorMessage = readiness.primaryErrorMessage;
   doc.adminReviewFlags = financialAuthorized
     ? readiness.adminReviewFlags
     : readiness.adminReviewFlags.filter(
@@ -195,20 +203,48 @@ export function serializeBatch(batch: any, userRole?: string): any {
   if (!batch) return null;
   const doc = toPlainObject(batch);
 
+  const prod = doc.productId && typeof doc.productId === 'object' ? doc.productId : null;
+  if (prod) {
+    const factor = computeBaseUnitsPerPackage(prod);
+    const availBase = Number(doc.availableQuantity ?? doc.quantity ?? 0);
+    const recBase = Number(doc.receivedQuantity ?? doc.purchasedQuantity ?? doc.quantity ?? 0);
+    const soldBase = Number(doc.soldQuantity ?? 0);
+    const uInfo = validateProductUnitConfig(prod);
+    doc.baseUnitsPerPackage = factor;
+    doc.effectiveBaseStockUnit = uInfo.effectiveBaseUnit || prod.baseStockUnit || prod.unit || '';
+    doc.packagesAvailable = factor > 0 ? Math.round((availBase / factor) * 1_000_000) / 1_000_000 : availBase;
+    doc.packagesReceived = factor > 0 ? Math.round((recBase / factor) * 1_000_000) / 1_000_000 : recBase;
+    doc.packagesSold = factor > 0 ? Math.round((soldBase / factor) * 1_000_000) / 1_000_000 : soldBase;
+    doc.mrpPerPackagePaise = doc.mrpPaise ?? prod.mrpPaise ?? null;
+    if (isFinancialAuthorized(userRole)) {
+      const unitPurchase = doc.purchaseRatePaise ?? doc.unitCostPaise ?? null;
+      const unitLanded = doc.landedCostPaise ?? unitPurchase ?? null;
+      doc.purchaseRatePerPackagePaise = unitPurchase != null ? Math.round(Number(unitPurchase) * factor) : null;
+      doc.landedCostPerPackagePaise = unitLanded != null ? Math.round(Number(unitLanded) * factor) : null;
+      doc.batchMissingCost = (Number(doc.landedCostPaise ?? doc.unitCostPaise ?? doc.purchaseRatePaise ?? 0) <= 0);
+    }
+  }
+
   if (!isFinancialAuthorized(userRole)) {
     delete doc.unitCost;
     delete doc.unitCostPaise;
     delete doc.purchaseRate;
     delete doc.purchaseRatePaise;
+    delete doc.purchaseRatePerPackagePaise;
     delete doc.landedCost;
     delete doc.landedCostPaise;
+    delete doc.landedCostPerPackagePaise;
     delete doc.gst;
     delete doc.gstPaise;
+    delete doc.gstPercent;
+    delete doc.taxBasis;
+    delete doc.purchaseDiscountPercent;
     delete doc.supplierId;
     delete doc.allocatedExpensePaise;
     delete doc.allocationMethod;
     delete doc.companyDealId;
     delete doc.settledQuantity;
+    delete doc.batchMissingCost;
   }
 
   return doc;
@@ -470,12 +506,16 @@ export function serializeCompanyMaster(company: any, userRole?: string): any {
   return doc;
 }
 
-/** Serialize StockMovement cleanly, stripping unitCostPaise for non-financial staff. */
+/** Serialize StockMovement cleanly, stripping cost fields for non-financial staff. */
 export function serializeStockMovement(movement: any, userRole?: string): any {
   if (!movement) return null;
   const doc = toPlainObject(movement);
   if (!isFinancialAuthorized(userRole)) {
     delete doc.unitCostPaise;
+    delete doc.unitCostPerPackagePaise;
+    delete doc.lineCostPaise;
+    delete doc.supplierId;
+    delete doc.supplierName;
   }
   return doc;
 }

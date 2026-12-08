@@ -59,6 +59,7 @@ const ShopFarmerSchema = new mongoose.Schema(
     phoneNumber:           { type: String, required: true, trim: true, unique: true },
     normalizedPhone:       { type: String, trim: true, sparse: true, index: true },
     alternatePhone:        { type: String, trim: true },
+    whatsappNumber:        { type: String, trim: true },
     email:                 { type: String, trim: true },
     address:               { type: String },
     village:               { type: String },

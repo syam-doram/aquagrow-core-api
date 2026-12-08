@@ -33,7 +33,7 @@ import { normaliseQuantity } from '../utils/unitConversion.js';
 import { withTransaction } from '../utils/transaction.js';
 import { receiveStockIntoBatch } from '../services/inventoryService.js';
 import { CompanyMaster } from '../models/companyMaster.js';
-import { isValidPackageType, normalizePackageType } from '../utils/packageConversion.js';
+import { canonicalizeStockUnit, isValidPackageType, normalizePackageType } from '../utils/packageConversion.js';
 import { ErpError, sendErpError } from '../services/erpErrors.js';
 import { evaluateProductBillingReadiness, computeNormalizedProductPricing } from '../utils/productReadiness.js';
 
@@ -547,10 +547,27 @@ router.post('/', requireAnyAdmin, requirePermission('products:create'), async (r
       return res.status(400).json({ error: 'packageType must be one of: Bag, Bottle, Packet, Box, Can, Piece' });
     }
 
-    const resolvedBaseStockUnit =
+    const rawUnit = unit != null && String(unit).trim() !== '' ? String(unit).trim() : '';
+    const canonicalPackUnit = rawUnit ? canonicalizeStockUnit(rawUnit) : null;
+    if (rawUnit && !canonicalPackUnit) {
+      return res.status(400).json({
+        error: `Invalid measurement unit "${rawUnit}". Expected one of: kg, g, L, ml, pcs, Bag, Bottle, Packet, Box, Can, Piece.`,
+        code: 'INVALID_UNIT_CONFIGURATION',
+      });
+    }
+
+    const rawBaseStockUnit =
       (baseStockUnit && String(baseStockUnit).trim()) ||
-      (unit && String(unit).trim()) ||
+      canonicalPackUnit ||
       resolvedPackageType.toLowerCase();
+    const canonicalBaseStockUnit = canonicalizeStockUnit(rawBaseStockUnit);
+    if (!canonicalBaseStockUnit) {
+      return res.status(400).json({
+        error: `Invalid Base Stock Unit "${rawBaseStockUnit}". Expected one of: kg, g, L, ml, pcs, Bag, Bottle, Packet, Box, Can, Piece.`,
+        code: 'INVALID_UNIT_CONFIGURATION',
+      });
+    }
+    const resolvedBaseStockUnit = canonicalBaseStockUnit;
 
     const resolvedName = name ? String(name).trim() : '';
     if (!resolvedCompanyName || !resolvedName || !category) {
@@ -655,7 +672,7 @@ router.post('/', requireAnyAdmin, requirePermission('products:create'), async (r
     const initialWarn = buildPricingWarnings({
       packageType: resolvedPackageType,
       packSize: packSize != null && Number(packSize) > 0 ? Number(packSize) : undefined,
-      unit: unit ? String(unit).trim() : resolvedBaseStockUnit,
+      unit: canonicalPackUnit || resolvedBaseStockUnit,
       baseStockUnit: resolvedBaseStockUnit,
       pricingBasis: req.body.pricingBasis === 'per_base_unit' ? 'per_base_unit' : 'per_package',
       gstRate: resolvedGstRate,
@@ -694,7 +711,7 @@ router.post('/', requireAnyAdmin, requirePermission('products:create'), async (r
       hsnCode: hsnCode ? String(hsnCode).trim() : undefined,
       packageType: resolvedPackageType,
       packSize: packSize != null && Number(packSize) > 0 ? Number(packSize) : undefined,
-      unit: unit ? String(unit).trim() : resolvedBaseStockUnit,
+      unit: canonicalPackUnit || resolvedBaseStockUnit,
       baseStockUnit: resolvedBaseStockUnit,
       unitConversions: Array.isArray(unitConversions) ? unitConversions : [],
       batchTracking: batchTracking ?? false,
@@ -799,6 +816,26 @@ router.put('/:id', requireAnyAdmin, requirePermission('products:edit'), async (r
 
     if (req.body.packageType !== undefined && !isValidPackageType(String(req.body.packageType).trim())) {
       return res.status(400).json({ error: 'packageType must be one of: Bag, Bottle, Packet, Box, Can, Piece' });
+    }
+    if (req.body.unit !== undefined && String(req.body.unit).trim() !== '') {
+      const cUnit = canonicalizeStockUnit(String(req.body.unit).trim());
+      if (!cUnit) {
+        return res.status(400).json({
+          error: `Invalid measurement unit "${req.body.unit}". Expected one of: kg, g, L, ml, pcs, Bag, Bottle, Packet, Box, Can, Piece.`,
+          code: 'INVALID_UNIT_CONFIGURATION',
+        });
+      }
+      req.body.unit = cUnit;
+    }
+    if (req.body.baseStockUnit !== undefined) {
+      const cBase = canonicalizeStockUnit(String(req.body.baseStockUnit || '').trim());
+      if (!cBase) {
+        return res.status(400).json({
+          error: `Invalid Base Stock Unit "${req.body.baseStockUnit}". Numeric codes like "1" or "2" are not allowed; choose kg, g, L, ml, pcs, or a valid container unit.`,
+          code: 'INVALID_UNIT_CONFIGURATION',
+        });
+      }
+      req.body.baseStockUnit = cBase;
     }
 
     const updates: Record<string, any> = {};

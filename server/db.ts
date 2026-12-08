@@ -670,6 +670,9 @@ const BatchSchema = new mongoose.Schema({
   purchaseRatePaise: { type: Number, min: 0 },
   gst: { type: Number },                     // GST % or amount
   gstPaise: { type: Number, min: 0 },
+  taxBasis: { type: String, enum: ['inclusive', 'exclusive'] },
+  gstPercent: { type: Number, min: 0, max: 28 },
+  purchaseDiscountPercent: { type: Number, min: 0, max: 100 },
   allocatedExpensePaise: { type: Number, default: 0, min: 0 },
   allocationMethod: { type: String },
   landedCost: { type: Number },              // unit landed cost (₹)
@@ -677,6 +680,9 @@ const BatchSchema = new mongoose.Schema({
   unitCost: { type: Number },                // purchase cost per base unit (₹)
   unitCostPaise: { type: Number, min: 0 },
   sellingRatePaise: { type: Number, min: 0 },
+  notes: { type: String, trim: true },
+  lastModifiedBy: { type: String },
+  lastModifiedAt: { type: Date },
   status: { type: String, enum: ['active', 'depleted', 'expired', 'quarantined'], default: 'active' },
 }, { timestamps: true });
 BatchSchema.index({ productId: 1, batchNumber: 1 }, { unique: true });
@@ -734,6 +740,15 @@ const InvoiceSchema = new mongoose.Schema({
     address: { type: String, trim: true },
     village: { type: String, trim: true },
     whatsappOptIn: { type: Boolean, default: false },
+  },
+  farmerSnapshot: {
+    name: { type: String, trim: true },
+    farmerCode: { type: String, trim: true },
+    phoneNumber: { type: String, trim: true },
+    alternatePhone: { type: String, trim: true },
+    whatsappNumber: { type: String, trim: true },
+    village: { type: String, trim: true },
+    address: { type: String, trim: true },
   },
   whatsappOptIn: { type: Boolean, default: false },
   cultureId: { type: mongoose.Schema.Types.ObjectId, ref: 'ShopCulture' },

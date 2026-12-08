@@ -22,6 +22,8 @@ import {
 import { isFinancialAuthorized, serializePurchaseOrders } from '../utils/serializer.js';
 import { fromPaise, multiplyRatePaiseByQty, toPaise } from '../utils/money.js';
 import { getFarmerApprovedLimitPaise, getFarmerOutstandingPaise } from '../services/farmerCreditService.js';
+import { computeInventoryValuationSummary } from '../services/inventoryService.js';
+import { baseQtyToPackages, computeBaseUnitsPerPackage, validateProductUnitConfig } from '../utils/packageConversion.js';
 import { sendErpError } from '../services/erpErrors.js';
 
 function parseDateWindow(query: any, defaultDays = 30) {
@@ -136,53 +138,41 @@ router.get('/purchases', requireAnyAdmin, requireFinancialAccess, requirePermiss
 router.get('/stock', requirePermission('finance:reports:view'), async (req, res) => {
   try {
     const products = await Product.find({ isActive: true })
-      .select('name code category unit baseStockUnit packSize stockQuantity mrp approvedSellingRate approvedSellingRatePaise purchaseRate purchaseRatePaise');
+      .select(
+        'name code company category packageType unit baseStockUnit packSize pricingBasis gstRate rateTaxBasis gstInclusive unitConversions allowLooseSale stockQuantity mrp mrpPaise approvedSellingRate approvedSellingRatePaise cashSellingRate cashSellingRatePaise creditSellingRate creditSellingRatePaise cashSellingDiscountPercent creditSellingDiscountPercent purchaseRate purchaseRatePaise landedCostPerUnitPaise'
+      );
 
-    const activeBatches: any[] = await Batch.find({ status: 'active', availableQuantity: { $gt: 0 } })
-      .select('productId ownershipType availableQuantity landedCostPaise unitCostPaise');
-
-    const batchMap = new Map<string, { ownedQty: number; consignmentQty: number; ownedValPaise: number; consignmentValPaise: number }>();
-    for (const b of activeBatches) {
-      const pid = String(b.productId);
-      const entry = batchMap.get(pid) || { ownedQty: 0, consignmentQty: 0, ownedValPaise: 0, consignmentValPaise: 0 };
-      const avail = Number(b.availableQuantity || 0);
-      const unitCost = Number(b.landedCostPaise ?? b.unitCostPaise ?? 0);
-      const val = multiplyRatePaiseByQty(unitCost, avail);
-      if (b.ownershipType === 'consignment') {
-        entry.consignmentQty += avail;
-        entry.consignmentValPaise += val;
-      } else {
-        entry.ownedQty += avail;
-        entry.ownedValPaise += val;
-      }
-      batchMap.set(pid, entry);
-    }
+    const allBatches: any[] = await Batch.find({})
+      .select('productId batchNumber status expiryDate ownershipType availableQuantity receivedQuantity quantity landedCostPaise unitCostPaise purchaseRatePaise');
 
     const isFinancial = isFinancialAuthorized(req.user?.role);
+    const valuationSummary = computeInventoryValuationSummary(products as any[], allBatches as any[]);
 
     let totalValuationSellingPaise = 0;
+    let totalValuationCreditPaise = 0;
     let totalValuationPurchasePaise = 0;
     let totalOwnedValuationPaise = 0;
     let totalConsignmentValuePaise = 0;
 
     const inventory = products.map((p: any) => {
       const stock = p.stockQuantity || 0;
-      const sellingRatePaise = p.approvedSellingRatePaise ?? toPaise(p.approvedSellingRate || 0);
-      const sellingValPaise = multiplyRatePaiseByQty(sellingRatePaise, stock);
-      totalValuationSellingPaise += sellingValPaise;
+      const factor = computeBaseUnitsPerPackage(p);
+      const pkgs = baseQtyToPackages(stock, factor);
+      const pStat = valuationSummary.byProductMap.get(String(p._id));
+      const unitInfo = validateProductUnitConfig(p);
 
-      const bStat = batchMap.get(String(p._id));
+      const sellingValPaise = pStat ? pStat.cashRetailPaise : 0;
+      const creditSellingValPaise = pStat ? pStat.creditRetailPaise : 0;
+      totalValuationSellingPaise += sellingValPaise;
+      totalValuationCreditPaise += creditSellingValPaise;
+
       let purchaseValPaise = 0;
-      const purchaseRatePaise = p.purchaseRatePaise ?? (p.purchaseRate ? toPaise(p.purchaseRate) : 0);
-      if (isFinancial) {
-        if (bStat) {
-          purchaseValPaise = bStat.ownedValPaise;
-          totalOwnedValuationPaise += bStat.ownedValPaise;
-          totalConsignmentValuePaise += bStat.consignmentValPaise;
-        } else if (purchaseRatePaise > 0) {
-          purchaseValPaise = multiplyRatePaiseByQty(purchaseRatePaise, stock);
-          totalOwnedValuationPaise += purchaseValPaise;
-        }
+      let consignmentValPaise = 0;
+      if (isFinancial && pStat) {
+        purchaseValPaise = pStat.ownedCostPaise;
+        consignmentValPaise = pStat.consignmentCostPaise;
+        totalOwnedValuationPaise += purchaseValPaise;
+        totalConsignmentValuePaise += consignmentValPaise;
         totalValuationPurchasePaise += purchaseValPaise;
       }
 
@@ -191,20 +181,25 @@ router.get('/stock', requirePermission('finance:reports:view'), async (req, res)
         name: p.name,
         code: p.code,
         category: p.category,
-        unit: p.baseStockUnit || p.unit,
+        packageType: p.packageType,
+        packSize: p.packSize,
+        unit: unitInfo.effectiveBaseUnit || p.unit,
         stockQuantity: stock,
-        ownedQuantity: bStat ? bStat.ownedQty : stock,
-        consignmentQuantity: bStat ? bStat.consignmentQty : 0,
+        packagesAvailable: pkgs,
+        ownedQuantity: pStat ? pStat.ownedAvailBase : stock,
+        consignmentQuantity: pStat ? pStat.consignmentAvailBase : 0,
         approvedSellingRate: p.approvedSellingRate,
         sellingValuation: fromPaise(sellingValPaise),
         sellingValuationPaise: sellingValPaise,
+        creditSellingValuation: fromPaise(creditSellingValPaise),
+        creditSellingValuationPaise: creditSellingValPaise,
         ...(isFinancial
           ? {
               purchaseRate: p.purchaseRate,
               purchaseValuation: fromPaise(purchaseValPaise),
               purchaseValuationPaise: purchaseValPaise,
-              consignmentValue: fromPaise(bStat?.consignmentValPaise ?? 0),
-              consignmentValuePaise: bStat?.consignmentValPaise ?? 0,
+              consignmentValue: fromPaise(consignmentValPaise),
+              consignmentValuePaise: consignmentValPaise,
             }
           : {}),
       };
@@ -214,6 +209,8 @@ router.get('/stock', requirePermission('finance:reports:view'), async (req, res)
       totalProducts: products.length,
       totalValuationSelling: fromPaise(totalValuationSellingPaise),
       totalValuationSellingPaise,
+      totalValuationCredit: fromPaise(totalValuationCreditPaise),
+      totalValuationCreditPaise,
       ...(isFinancial
         ? {
             totalValuationPurchase: fromPaise(totalValuationPurchasePaise),
@@ -222,6 +219,9 @@ router.get('/stock', requirePermission('finance:reports:view'), async (req, res)
             totalOwnedValuationPaise,
             totalConsignmentValue: fromPaise(totalConsignmentValuePaise),
             totalConsignmentValuePaise,
+            expectedCashGrossProfitPaise: valuationSummary.expectedCashGrossProfitPaise,
+            expectedCreditGrossProfitPaise: valuationSummary.expectedCreditGrossProfitPaise,
+            missingCostBatchCount: valuationSummary.missingCostBatchCount,
           }
         : {}),
       inventory,

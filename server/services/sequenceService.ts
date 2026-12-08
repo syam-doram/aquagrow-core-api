@@ -103,11 +103,30 @@ export async function nextSequenceNumber(
   const scopePart = dateScope === 'day' ? yyyymmdd : dateScope === 'year' ? yyyy : 'GLOBAL';
   const sequenceKey = `${prefix}:${scopePart}`;
 
-  const counter = await SequenceCounter.findOneAndUpdate(
-    { tenantId, sequenceKey },
+  const canonicalScope = '__global__';
+  let counter = await SequenceCounter.findOneAndUpdate(
+    { tenantId: canonicalScope, sequenceKey },
     { $inc: { seq: 1 } },
-    { new: true, upsert: true, session }
+    { new: true, session }
   );
+
+  if (!counter) {
+    const legacyRows = await SequenceCounter.find({ sequenceKey })
+      .session(session || null)
+      .select('seq')
+      .lean();
+    const maxLegacySeq = legacyRows.reduce((m: number, r: any) => Math.max(m, Number(r.seq || 0)), 0);
+    await SequenceCounter.updateOne(
+      { tenantId: canonicalScope, sequenceKey },
+      { $setOnInsert: { tenantId: canonicalScope, sequenceKey, seq: maxLegacySeq } },
+      { upsert: true, session }
+    );
+    counter = await SequenceCounter.findOneAndUpdate(
+      { tenantId: canonicalScope, sequenceKey },
+      { $inc: { seq: 1 } },
+      { new: true, upsert: true, session }
+    );
+  }
 
   const seq = counter?.seq ?? 1;
   if (dateScope === 'global') {

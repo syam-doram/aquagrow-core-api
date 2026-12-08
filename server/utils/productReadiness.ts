@@ -5,7 +5,7 @@ import {
   toPaiseOptional,
   type AccountingGrossProfitResult,
 } from './money.js';
-import { computeBaseUnitsPerPackage } from './packageConversion.js';
+import { computeBaseUnitsPerPackage, validateProductUnitConfig } from './packageConversion.js';
 
 export type PricingBasis = 'per_package' | 'per_base_unit';
 
@@ -314,6 +314,7 @@ export function computeNormalizedProductPricing(product: any): NormalizedProduct
 
 export interface ProductBillingError {
   code:
+    | 'INVALID_UNIT_CONFIGURATION'
     | 'SELLING_RATE_NOT_APPROVED'
     | 'MISSING_MRP'
     | 'SELLING_RATE_EXCEEDS_MRP'
@@ -373,6 +374,15 @@ export function evaluateProductBillingReadiness(
 
   const billingErrors: ProductBillingError[] = [];
   const adminReviewFlags: string[] = [];
+
+  const unitValidation = validateProductUnitConfig(product);
+  if (!unitValidation.valid) {
+    billingErrors.push({
+      code: 'INVALID_UNIT_CONFIGURATION',
+      message: `Product "${name}" configuration invalid: ${unitValidation.reason}.`,
+    });
+    adminReviewFlags.push('INVALID_UNIT_CONFIGURATION');
+  }
 
   if (approvedSellingRatePaise == null || approvedSellingRatePaise <= 0) {
     billingErrors.push({

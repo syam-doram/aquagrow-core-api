@@ -2,8 +2,18 @@ import mongoose from 'mongoose';
 import { Product, Batch } from '../db.js';
 import { StockMovement } from '../models/stockMovement.js';
 import { normaliseQuantity } from '../utils/unitConversion.js';
-import { computeBaseUnitsPerPackage, isPackageContainerUnit } from '../utils/packageConversion.js';
-import { fromPaise, multiplyRatePaiseByQty, toPaiseOptional } from '../utils/money.js';
+import {
+  computeBaseUnitsPerPackage,
+  isPackageContainerUnit,
+  baseQtyToPackages,
+  packagesToBaseQty,
+  isWholePackageQty,
+  validateProductUnitConfig,
+  roundQtyPrecision,
+} from '../utils/packageConversion.js';
+import { AuditLog } from '../utils/auditLog.js';
+import { convertTaxBasisPaise, fromPaise, multiplyRatePaiseByQty, toPaiseOptional } from '../utils/money.js';
+import { computeNormalizedProductPricing } from '../utils/productReadiness.js';
 import { withTransaction } from '../utils/transaction.js';
 import { logAudit } from '../utils/auditLog.js';
 import { ErpError } from './erpErrors.js';
@@ -297,7 +307,7 @@ export async function deductStockFEFO(params: DeductStockFefoParams) {
             reason,
             referenceType,
             referenceId,
-            unit: product.baseStockUnit,
+            unit: validateProductUnitConfig(product).effectiveBaseUnit || product.baseStockUnit,
             balanceBefore: prevBal,
             balanceAfter: runningProductBalance,
             batchBalanceAfter: updatedBatch.availableQuantity,
@@ -555,7 +565,7 @@ export async function receiveStockIntoBatch(params: ReceiveStockBatchParams) {
         reason,
         referenceType,
         referenceId,
-        unit: product.baseStockUnit,
+        unit: validateProductUnitConfig(product).effectiveBaseUnit || product.baseStockUnit,
         balanceBefore: prevBalance,
         balanceAfter: updatedProduct.stockQuantity,
         batchBalanceAfter: batch.availableQuantity,
@@ -671,7 +681,7 @@ export async function restoreStockToBatches(params: RestoreStockParams) {
           reason,
           referenceType,
           referenceId,
-          unit: product.baseStockUnit,
+          unit: validateProductUnitConfig(product).effectiveBaseUnit || product.baseStockUnit,
           balanceBefore: prevBal,
           balanceAfter: runningStock,
           batchBalanceAfter: updatedBatch?.availableQuantity,
@@ -697,7 +707,7 @@ export async function restoreStockToBatches(params: RestoreStockParams) {
           reason,
           referenceType,
           referenceId,
-          unit: product.baseStockUnit,
+          unit: validateProductUnitConfig(product).effectiveBaseUnit || product.baseStockUnit,
           balanceBefore: prevBal,
           balanceAfter: runningStock,
           notes,
@@ -725,23 +735,29 @@ export async function adjustBatchAndProductStock(params: {
   tenantId?: string;
   productId: string;
   batchId?: string;
-  deltaQuantity: number;
+  deltaQuantity?: number;
+  quantityPackages?: number;
+  action?: 'add' | 'remove';
   unit?: string;
   reason: 'manual_adjustment' | 'expiry_writeoff' | 'damage_writeoff' | 'audit_correction';
   notes: string;
   idempotencyKey?: string;
   createdBy: string;
+  editedByName?: string;
 }) {
   const {
     tenantId = 'shop',
     productId,
     batchId,
     deltaQuantity,
+    quantityPackages,
+    action,
     unit,
     reason,
     notes,
     idempotencyKey,
     createdBy,
+    editedByName,
   } = params;
 
   if (!notes?.trim()) {
@@ -762,17 +778,72 @@ export async function adjustBatchAndProductStock(params: {
     const prod: any = await Product.findById(productId).session(session);
     if (!prod) throw new ErpError(404, 'PRODUCT_NOT_FOUND', 'Product not found.');
 
-    const absBase = normaliseQuantity(
-      Math.abs(deltaQuantity),
-      unit || prod.baseStockUnit,
-      prod.packSize ?? undefined,
-      prod.baseStockUnit,
-      prod.unitConversions
-    );
+    const factor = computeBaseUnitsPerPackage(prod);
+    const unitInfo = validateProductUnitConfig(prod);
+    const effectiveBaseUnit = unitInfo.effectiveBaseUnit || prod.baseStockUnit || prod.unit || 'kg';
+
+    let absBase = 0;
+    let isNegativeAdjustment = false;
+
+    if (quantityPackages != null) {
+      const pkgs = Number(quantityPackages);
+      if (!Number.isFinite(pkgs) || pkgs <= 0) {
+        throw new ErpError(400, 'INVALID_ADJUSTMENT_QTY', 'Adjustment package quantity must be greater than zero.');
+      }
+      if (!prod.allowLooseSale && !isWholePackageQty(pkgs)) {
+        throw new ErpError(
+          400,
+          'FRACTIONAL_PACKAGE_NOT_ALLOWED',
+          `Fractional package adjustment (${pkgs}) is not allowed for sealed-pack product "${prod.name}". Enable loose sale or enter a whole package count.`
+        );
+      }
+      absBase = packagesToBaseQty(pkgs, factor);
+      isNegativeAdjustment = action === 'remove';
+    } else {
+      const rawDelta = Number(deltaQuantity ?? 0);
+      if (!Number.isFinite(rawDelta) || rawDelta === 0) {
+        throw new ErpError(400, 'INVALID_ADJUSTMENT_QTY', 'Non-zero adjustment quantity is required.');
+      }
+      const effUnit = unit || effectiveBaseUnit;
+      const isPkgUnit = isPackageContainerUnit(effUnit, prod.packageType);
+      if (isPkgUnit) {
+        if (!prod.allowLooseSale && !isWholePackageQty(Math.abs(rawDelta))) {
+          throw new ErpError(
+            400,
+            'FRACTIONAL_PACKAGE_NOT_ALLOWED',
+            `Fractional package adjustment (${Math.abs(rawDelta)}) is not allowed for sealed-pack product "${prod.name}".`
+          );
+        }
+        absBase = packagesToBaseQty(Math.abs(rawDelta), factor);
+      } else {
+        if (!prod.allowLooseSale) {
+          const equivPkgs = baseQtyToPackages(
+            normaliseQuantity(Math.abs(rawDelta), effUnit, prod.packSize ?? undefined, effectiveBaseUnit, prod.unitConversions),
+            factor
+          );
+          if (!isWholePackageQty(equivPkgs)) {
+            throw new ErpError(
+              400,
+              'FRACTIONAL_PACKAGE_NOT_ALLOWED',
+              `Stock adjustment for sealed-pack product "${prod.name}" must be a whole multiple of ${factor} ${effectiveBaseUnit}.`
+            );
+          }
+        }
+        absBase = normaliseQuantity(
+          Math.abs(rawDelta),
+          effUnit,
+          prod.packSize ?? undefined,
+          effectiveBaseUnit,
+          prod.unitConversions
+        );
+      }
+      isNegativeAdjustment = rawDelta < 0 || action === 'remove';
+    }
+
     if (absBase <= 0) {
       throw new ErpError(400, 'INVALID_ADJUSTMENT_QTY', 'Non-zero adjustment quantity is required.');
     }
-    const signedBase = deltaQuantity >= 0 ? absBase : -absBase;
+    const signedBase = isNegativeAdjustment ? -absBase : absBase;
 
     const prevProdQty = Number(prod.stockQuantity || 0);
     if (prevProdQty + signedBase < 0) {
@@ -835,7 +906,7 @@ export async function adjustBatchAndProductStock(params: {
           reason,
           referenceType: 'Manual',
           referenceId: updatedBatch?._id || prod._id,
-          unit: prod.baseStockUnit,
+          unit: effectiveBaseUnit,
           balanceBefore: prevProdQty,
           balanceAfter: updatedProd.stockQuantity,
           batchBalanceAfter: updatedBatch?.availableQuantity,
@@ -854,13 +925,360 @@ export async function adjustBatchAndProductStock(params: {
       userId: createdBy,
       collection: 'products',
       documentId: prod._id,
-      before: { stockQuantity: prevProdQty, batchAvailable: updatedBatch ? updatedBatch.availableQuantity - signedBase : undefined },
+      before: { stockQuantity: prevProdQty, batchAvailable: updatedBatch ? roundQtyPrecision((updatedBatch.availableQuantity || 0) - signedBase) : undefined },
       after: { stockQuantity: updatedProd.stockQuantity, batchAvailable: updatedBatch?.availableQuantity },
       reason: notes.trim(),
+      metadata: {
+        batchId: updatedBatch ? String(updatedBatch._id) : undefined,
+        batchNumber: updatedBatch?.batchNumber,
+        packagesDelta: factor > 0 ? baseQtyToPackages(signedBase, factor) : signedBase,
+        baseDelta: signedBase,
+        unit: effectiveBaseUnit,
+        editedByName: editedByName || createdBy,
+      },
       session,
     });
 
     return { movement, product: updatedProd, batch: updatedBatch, _idempotent: false };
+  });
+}
+
+/**
+ * Edit Batch non-financial metadata (Manufacturer Batch #, Manufacturing Date, Expiry Date, MRP, Notes)
+ * with mandatory reason, duplicate batch prevention, FEFO expiry status recalculation, and audit log.
+ * Explicitly blocks direct quantity or wholesale cost mutations.
+ */
+export async function editBatchDetails(params: {
+  tenantId?: string;
+  batchId: string;
+  batchNumber?: string;
+  manufactureDate?: string | Date | null;
+  expiryDate?: string | Date | null;
+  mrp?: number | string | null;
+  mrpPaise?: number | null;
+  notes?: string | null;
+  reason: string;
+  editedBy: string;
+  editedByName?: string;
+  blockedAttemptedFields?: string[];
+}) {
+  const {
+    tenantId = 'shop',
+    batchId,
+    batchNumber,
+    manufactureDate,
+    expiryDate,
+    mrp,
+    mrpPaise,
+    notes,
+    reason,
+    editedBy,
+    editedByName,
+    blockedAttemptedFields = [],
+  } = params;
+
+  if (!reason || !String(reason).trim()) {
+    throw new ErpError(400, 'EDIT_REASON_REQUIRED', 'Mandatory reason is required when editing batch details.');
+  }
+  if (blockedAttemptedFields.length > 0) {
+    throw new ErpError(
+      400,
+      'RESTRICTED_BATCH_FIELD',
+      `Direct modification of [${blockedAttemptedFields.join(', ')}] is blocked in Edit Batch. Use Stock Adjustment for quantities or Authorized Financial Correction for costs.`
+    );
+  }
+
+  return withTransaction(async (session) => {
+    const batch: any = await Batch.findById(batchId).session(session);
+    if (!batch) throw new ErpError(404, 'BATCH_NOT_FOUND', 'Batch not found.');
+
+    const before = batch.toObject();
+    const updates: Record<string, any> = {};
+
+    if (batchNumber !== undefined) {
+      const cleanBatchNo = String(batchNumber).trim();
+      if (!cleanBatchNo) {
+        throw new ErpError(400, 'BATCH_NUMBER_REQUIRED', 'Manufacturer Batch Number cannot be empty.');
+      }
+      if (cleanBatchNo !== batch.batchNumber) {
+        const dup = await Batch.findOne({
+          _id: { $ne: batch._id },
+          productId: batch.productId,
+          batchNumber: cleanBatchNo,
+        }).session(session);
+        if (dup) {
+          throw new ErpError(
+            409,
+            'DUPLICATE_BATCH_NUMBER',
+            `Batch Number "${cleanBatchNo}" already exists for this product.`
+          );
+        }
+      }
+      updates.batchNumber = cleanBatchNo;
+    }
+
+    let nextMfg: Date | null | undefined = undefined;
+    if (manufactureDate !== undefined) {
+      if (manufactureDate === null || String(manufactureDate).trim() === '') {
+        nextMfg = null;
+      } else {
+        const d = new Date(manufactureDate);
+        if (Number.isNaN(d.getTime())) {
+          throw new ErpError(400, 'INVALID_MANUFACTURE_DATE', 'Invalid manufacturing date provided.');
+        }
+        nextMfg = d;
+      }
+      updates.manufactureDate = nextMfg;
+    }
+
+    let nextExp: Date | null | undefined = undefined;
+    if (expiryDate !== undefined) {
+      if (expiryDate === null || String(expiryDate).trim() === '') {
+        nextExp = null;
+      } else {
+        const d = new Date(expiryDate);
+        if (Number.isNaN(d.getTime())) {
+          throw new ErpError(400, 'INVALID_EXPIRY_DATE', 'Invalid expiry date provided.');
+        }
+        nextExp = d;
+      }
+      updates.expiryDate = nextExp;
+    }
+
+    const effMfg = nextMfg !== undefined ? nextMfg : batch.manufactureDate ? new Date(batch.manufactureDate) : null;
+    const effExp = nextExp !== undefined ? nextExp : batch.expiryDate ? new Date(batch.expiryDate) : null;
+    if (effMfg && effExp && effExp.getTime() <= effMfg.getTime()) {
+      throw new ErpError(400, 'INVALID_BATCH_DATES', 'Expiry date must be later than manufacturing date.');
+    }
+
+    if (mrpPaise !== undefined || mrp !== undefined) {
+      const nextMrpP = mrpPaise != null ? Math.round(Number(mrpPaise)) : toPaiseOptional(mrp);
+      if (nextMrpP == null || nextMrpP <= 0) {
+        throw new ErpError(400, 'INVALID_MRP', 'MRP per package must be greater than zero.');
+      }
+      updates.mrpPaise = nextMrpP;
+      updates.mrp = fromPaise(nextMrpP);
+    }
+
+    if (notes !== undefined) {
+      updates.notes = notes ? String(notes).trim() : '';
+    }
+
+    // Recalculate expiry status cleanly for FEFO without letting expired batches become sellable
+    const avail = Number(batch.availableQuantity ?? batch.quantity ?? 0);
+    const now = new Date();
+    const isNowExpired = Boolean(effExp && effExp.getTime() <= now.getTime());
+    if (avail <= 0) {
+      updates.status = isNowExpired && batch.status === 'expired' ? 'expired' : 'depleted';
+    } else if (isNowExpired) {
+      updates.status = 'expired';
+    } else if (batch.status === 'expired' && !isNowExpired) {
+      updates.status = 'active';
+    }
+
+    updates.lastModifiedBy = editedBy;
+    updates.lastModifiedAt = now;
+
+    Object.assign(batch, updates);
+    await batch.save({ session });
+
+    const after = batch.toObject();
+    const trackFields = ['batchNumber', 'manufactureDate', 'expiryDate', 'mrpPaise', 'notes', 'status'];
+    const changedFields = trackFields
+      .filter((f) => String(before[f] ?? '') !== String(after[f] ?? ''))
+      .map((f) => ({ field: f, oldValue: before[f] ?? null, newValue: after[f] ?? null }));
+
+    await logAudit({
+      tenantId,
+      action: 'BATCH_EDIT',
+      userId: editedBy,
+      collection: 'batches',
+      documentId: batch._id,
+      before,
+      after,
+      reason: String(reason).trim(),
+      metadata: {
+        batchId: String(batch._id),
+        batchNumber: batch.batchNumber,
+        changedFields,
+        editedByName: editedByName || editedBy,
+        editedAt: now.toISOString(),
+      },
+      session,
+    });
+
+    const populated = await Batch.findById(batch._id)
+      .populate('productId', 'name code company baseStockUnit category packageType packSize unit pricingBasis allowLooseSale unitConversions gstRate mrp mrpPaise')
+      .populate('supplierId', 'name')
+      .populate('goodsReceiptId', 'receiptNumber receiptDate supplierInvoiceNumber purchaseOrderId')
+      .session(session);
+
+    return { batch: populated || batch, changedFields };
+  });
+}
+
+/**
+ * Authorized financial correction for a Batch's wholesale purchase rate, tax basis, GST %,
+ * allocated expenses, or landed cost per package. Preserves posted invoice & GRN snapshots.
+ */
+export async function correctBatchFinancials(params: {
+  tenantId?: string;
+  batchId: string;
+  purchaseRatePerPackage?: number | string | null;
+  purchaseRatePerPackagePaise?: number | null;
+  gstPercent?: number | string | null;
+  taxBasis?: 'inclusive' | 'exclusive';
+  allocatedExpensePerPackage?: number | string | null;
+  landedCostPerPackage?: number | string | null;
+  landedCostPerPackagePaise?: number | null;
+  purchaseDiscountPercent?: number | string | null;
+  reason: string;
+  editedBy: string;
+  editedByName?: string;
+}) {
+  const {
+    tenantId = 'shop',
+    batchId,
+    purchaseRatePerPackage,
+    purchaseRatePerPackagePaise,
+    gstPercent,
+    taxBasis = 'inclusive',
+    allocatedExpensePerPackage,
+    landedCostPerPackage,
+    landedCostPerPackagePaise,
+    purchaseDiscountPercent,
+    reason,
+    editedBy,
+    editedByName,
+  } = params;
+
+  if (!reason || !String(reason).trim()) {
+    throw new ErpError(400, 'CORRECTION_REASON_REQUIRED', 'Mandatory audit explanation is required for financial cost corrections.');
+  }
+
+  return withTransaction(async (session) => {
+    const batch: any = await Batch.findById(batchId).session(session);
+    if (!batch) throw new ErpError(404, 'BATCH_NOT_FOUND', 'Batch not found.');
+    const prod: any = await Product.findById(batch.productId).session(session);
+    if (!prod) throw new ErpError(404, 'PRODUCT_NOT_FOUND', 'Product not found for batch.');
+
+    const before = batch.toObject();
+    const factor = computeBaseUnitsPerPackage(prod);
+    const gstPct = gstPercent != null && gstPercent !== '' ? Number(gstPercent) : Number(batch.gstPercent ?? prod.gstRate ?? 0);
+    if (!Number.isFinite(gstPct) || gstPct < 0 || gstPct > 28) {
+      throw new ErpError(400, 'INVALID_GST_RATE', 'GST % must be between 0 and 28.');
+    }
+
+    const effTaxBasis: 'inclusive' | 'exclusive' = taxBasis === 'exclusive' ? 'exclusive' : 'inclusive';
+    const rawPurchPkgPaise =
+      purchaseRatePerPackagePaise != null
+        ? Math.round(Number(purchaseRatePerPackagePaise))
+        : purchaseRatePerPackage !== undefined && purchaseRatePerPackage !== ''
+          ? toPaiseOptional(purchaseRatePerPackage)
+          : null;
+
+    if (rawPurchPkgPaise != null && rawPurchPkgPaise < 0) {
+      throw new ErpError(400, 'INVALID_PURCHASE_RATE', 'Purchase rate cannot be negative.');
+    }
+
+    const allocPerPkgPaise =
+      allocatedExpensePerPackage !== undefined && allocatedExpensePerPackage !== ''
+        ? Math.max(0, toPaiseOptional(allocatedExpensePerPackage) ?? 0)
+        : 0;
+
+    const purchInclPkgPaise =
+      rawPurchPkgPaise != null
+        ? convertTaxBasisPaise(rawPurchPkgPaise, gstPct, effTaxBasis, 'inclusive')
+        : batch.purchaseRatePaise != null
+          ? Math.round(Number(batch.purchaseRatePaise) * factor)
+          : 0;
+
+    const explicitLandedPkgPaise =
+      landedCostPerPackagePaise != null
+        ? Math.round(Number(landedCostPerPackagePaise))
+        : landedCostPerPackage !== undefined && landedCostPerPackage !== ''
+          ? toPaiseOptional(landedCostPerPackage)
+          : null;
+
+    const finalLandedPkgPaise =
+      explicitLandedPkgPaise != null
+        ? Math.max(0, explicitLandedPkgPaise)
+        : purchInclPkgPaise + allocPerPkgPaise;
+
+    if (purchInclPkgPaise <= 0 && finalLandedPkgPaise <= 0) {
+      throw new ErpError(400, 'COST_REQUIRED', 'Enter a positive purchase rate per package or landed cost per package.');
+    }
+
+    const unitPurchaseBasePaise = factor > 0 ? Math.round((purchInclPkgPaise || finalLandedPkgPaise) / factor) : purchInclPkgPaise;
+    const unitLandedBasePaise = factor > 0 ? Math.round(finalLandedPkgPaise / factor) : finalLandedPkgPaise;
+    const recBase = Number(batch.receivedQuantity ?? batch.purchasedQuantity ?? batch.quantity ?? 0);
+    const recPkgs = factor > 0 ? baseQtyToPackages(recBase, factor) : recBase;
+    const batchGstTotalPaise =
+      gstPct > 0 && recPkgs > 0
+        ? Math.round((purchInclPkgPaise - convertTaxBasisPaise(purchInclPkgPaise, gstPct, 'inclusive', 'exclusive')) * recPkgs)
+        : 0;
+
+    batch.purchaseRatePaise = unitPurchaseBasePaise;
+    batch.purchaseRate = fromPaise(unitPurchaseBasePaise);
+    batch.unitCostPaise = unitPurchaseBasePaise;
+    batch.unitCost = fromPaise(unitPurchaseBasePaise);
+    batch.landedCostPaise = unitLandedBasePaise;
+    batch.landedCost = fromPaise(unitLandedBasePaise);
+    batch.gstPercent = gstPct;
+    batch.taxBasis = effTaxBasis;
+    batch.gstPaise = batchGstTotalPaise;
+    batch.gst = fromPaise(batchGstTotalPaise);
+    if (allocPerPkgPaise > 0 && recPkgs > 0) {
+      batch.allocatedExpensePaise = Math.round(allocPerPkgPaise * recPkgs);
+    }
+    if (purchaseDiscountPercent !== undefined && purchaseDiscountPercent !== '') {
+      batch.purchaseDiscountPercent = Number(purchaseDiscountPercent);
+    } else if ((batch.mrpPaise || prod.mrpPaise) && purchInclPkgPaise > 0) {
+      const refMrp = Number(batch.mrpPaise || prod.mrpPaise);
+      if (refMrp > 0) {
+        batch.purchaseDiscountPercent = Math.round(((refMrp - purchInclPkgPaise) / refMrp) * 10000) / 100;
+      }
+    }
+    const now = new Date();
+    batch.lastModifiedBy = editedBy;
+    batch.lastModifiedAt = now;
+    await batch.save({ session });
+
+    const after = batch.toObject();
+    const changedFields = ['purchaseRatePaise', 'landedCostPaise', 'gstPercent', 'taxBasis', 'allocatedExpensePaise', 'purchaseDiscountPercent']
+      .filter((f) => String(before[f] ?? '') !== String(after[f] ?? ''))
+      .map((f) => ({ field: f, oldValue: before[f] ?? null, newValue: after[f] ?? null }));
+
+    await logAudit({
+      tenantId,
+      action: 'BATCH_FINANCIAL_CORRECTION',
+      userId: editedBy,
+      collection: 'batches',
+      documentId: batch._id,
+      before,
+      after,
+      reason: String(reason).trim(),
+      metadata: {
+        batchId: String(batch._id),
+        batchNumber: batch.batchNumber,
+        factor,
+        purchaseRatePerPackagePaise: purchInclPkgPaise,
+        landedCostPerPackagePaise: finalLandedPkgPaise,
+        historicalInvoicesPreserved: true,
+        changedFields,
+        editedByName: editedByName || editedBy,
+        editedAt: now.toISOString(),
+      },
+      session,
+    });
+
+    const populated = await Batch.findById(batch._id)
+      .populate('productId', 'name code company baseStockUnit category packageType packSize unit pricingBasis allowLooseSale unitConversions gstRate mrp mrpPaise')
+      .populate('supplierId', 'name')
+      .populate('goodsReceiptId', 'receiptNumber receiptDate supplierInvoiceNumber purchaseOrderId')
+      .session(session);
+
+    return { batch: populated || batch, changedFields };
   });
 }
 
@@ -926,5 +1344,252 @@ export function buildInventoryReconciliationSummary(
     totalProducts: rows.length,
     discrepancyCount: rows.filter((r) => !r.isReconciled).length,
     rows,
+  };
+}
+
+export interface MissingCostBatchNotice {
+  batchId: string;
+  batchNumber: string;
+  productId: string;
+  productCode: string;
+  productName: string;
+  status: string;
+  availableQuantity: number;
+  receivedQuantity: number;
+  packagesAvailable: number;
+}
+
+export function computeInventoryValuationSummary(
+  products: any[],
+  batches: any[],
+  now = new Date()
+) {
+  const prodMap = new Map<string, any>();
+  const pricingByProduct = new Map<string, ReturnType<typeof computeNormalizedProductPricing>>();
+  for (const p of products) {
+    const pid = String(p._id);
+    prodMap.set(pid, p);
+    pricingByProduct.set(pid, computeNormalizedProductPricing(p));
+  }
+
+  let ownedCostPaise = 0;
+  let consignmentCostPaise = 0;
+  let ownedCashRetailPaise = 0;
+  let ownedCreditRetailPaise = 0;
+  let consignmentCashRetailPaise = 0;
+  let consignmentCreditRetailPaise = 0;
+
+  let physicalCostPaise = 0;
+  let physicalCashRetailPaise = 0;
+  let physicalCreditRetailPaise = 0;
+  let sellableCostPaise = 0;
+  let sellableCashRetailPaise = 0;
+  let sellableCreditRetailPaise = 0;
+  let expiredQuarantinedCostPaise = 0;
+  let expiredQuarantinedRetailPaise = 0;
+
+  // Accounting Gross Profit (Net Revenue Excl GST minus Net Landed Cost Excl GST)
+  // Computed STRICTLY over sellable batches that have both valid positive cost and valid selling rate
+  let costedNetCashRevenuePaise = 0;
+  let costedNetCreditRevenuePaise = 0;
+  let costedNetLandedCostPaise = 0;
+
+  const activeMissingCostBatches: MissingCostBatchNotice[] = [];
+  const allMissingCostBatches: MissingCostBatchNotice[] = [];
+
+  const byProductMap = new Map<
+    string,
+    {
+      ownedAvailBase: number;
+      consignmentAvailBase: number;
+      sellableAvailBase: number;
+      physicalCostPaise: number;
+      sellableCostPaise: number;
+      ownedCostPaise: number;
+      consignmentCostPaise: number;
+      cashRetailPaise: number;
+      creditRetailPaise: number;
+    }
+  >();
+
+  for (const b of batches) {
+    const pid = String(b.productId?._id || b.productId);
+    const prod = prodMap.get(pid);
+    if (!prod) continue;
+
+    const avail = Number(b.availableQuantity ?? b.quantity ?? 0);
+    const received = Number(b.receivedQuantity ?? b.quantity ?? 0);
+    const pricing = pricingByProduct.get(pid)!;
+    const factor = pricing.baseUnitsPerPackage > 0 ? pricing.baseUnitsPerPackage : 1;
+    const pkgsAvail = baseQtyToPackages(avail, factor);
+
+    const rawUnitCost =
+      b.landedCostPaise != null && Number(b.landedCostPaise) > 0
+        ? Number(b.landedCostPaise)
+        : b.unitCostPaise != null && Number(b.unitCostPaise) > 0
+          ? Number(b.unitCostPaise)
+          : b.purchaseRatePaise != null && Number(b.purchaseRatePaise) > 0
+            ? Number(b.purchaseRatePaise)
+            : 0;
+    const hasMissingCost = rawUnitCost <= 0;
+
+    if (hasMissingCost && (avail > 0 || received > 0)) {
+      const notice: MissingCostBatchNotice = {
+        batchId: String(b._id),
+        batchNumber: String(b.batchNumber || ''),
+        productId: pid,
+        productCode: String(prod.code || ''),
+        productName: String(prod.name || ''),
+        status: String(b.status || 'active'),
+        availableQuantity: roundQtyPrecision(avail),
+        receivedQuantity: roundQtyPrecision(received),
+        packagesAvailable: pkgsAvail,
+      };
+      allMissingCostBatches.push(notice);
+      if (avail > 0) activeMissingCostBatches.push(notice);
+    }
+
+    if (avail <= 0) continue;
+
+    const isExpiredDate = Boolean(b.expiryDate && new Date(b.expiryDate).getTime() <= now.getTime());
+    const isSellableBatch = b.status === 'active' && !isExpiredDate;
+
+    const batchCostPaise = rawUnitCost > 0 ? multiplyRatePaiseByQty(rawUnitCost, avail) : 0;
+    const cashPkgRatePaise = pricing.cashSellingRateInclGstPerPackagePaise ?? pricing.sellingRateInclGstPerPackagePaise ?? 0;
+    const creditPkgRatePaise = pricing.creditSellingRateInclGstPerPackagePaise ?? cashPkgRatePaise;
+    const batchCashRetailPaise = cashPkgRatePaise > 0 ? Math.round(pkgsAvail * cashPkgRatePaise) : 0;
+    const batchCreditRetailPaise = creditPkgRatePaise > 0 ? Math.round(pkgsAvail * creditPkgRatePaise) : 0;
+
+    physicalCostPaise += batchCostPaise;
+    physicalCashRetailPaise += batchCashRetailPaise;
+    physicalCreditRetailPaise += batchCreditRetailPaise;
+
+    if (isSellableBatch) {
+      sellableCostPaise += batchCostPaise;
+      sellableCashRetailPaise += batchCashRetailPaise;
+      sellableCreditRetailPaise += batchCreditRetailPaise;
+
+      if (b.ownershipType === 'consignment') {
+        consignmentCostPaise += batchCostPaise;
+        consignmentCashRetailPaise += batchCashRetailPaise;
+        consignmentCreditRetailPaise += batchCreditRetailPaise;
+      } else {
+        ownedCostPaise += batchCostPaise;
+        ownedCashRetailPaise += batchCashRetailPaise;
+        ownedCreditRetailPaise += batchCreditRetailPaise;
+      }
+
+      if (!hasMissingCost && cashPkgRatePaise > 0) {
+        const gstPct = Number(prod.gstRate || 0);
+        const netCashRev = convertTaxBasisPaise(batchCashRetailPaise, gstPct, pricing.sellingTaxBasis || 'inclusive', 'exclusive');
+        const netCreditRev = convertTaxBasisPaise(batchCreditRetailPaise, gstPct, pricing.sellingTaxBasis || 'inclusive', 'exclusive');
+        const basePurchasePortion =
+          b.purchaseRatePaise != null && Number(b.purchaseRatePaise) > 0
+            ? multiplyRatePaiseByQty(Number(b.purchaseRatePaise), avail)
+            : batchCostPaise;
+        const allocatedExtra = Math.max(0, batchCostPaise - basePurchasePortion);
+        const netCost =
+          gstPct > 0
+            ? convertTaxBasisPaise(basePurchasePortion, gstPct, 'inclusive', 'exclusive') + allocatedExtra
+            : batchCostPaise;
+        costedNetCashRevenuePaise += netCashRev;
+        costedNetCreditRevenuePaise += netCreditRev;
+        costedNetLandedCostPaise += netCost;
+      }
+    } else {
+      expiredQuarantinedCostPaise += batchCostPaise;
+      expiredQuarantinedRetailPaise += batchCashRetailPaise;
+    }
+
+    const pEntry = byProductMap.get(pid) || {
+      ownedAvailBase: 0,
+      consignmentAvailBase: 0,
+      sellableAvailBase: 0,
+      physicalCostPaise: 0,
+      sellableCostPaise: 0,
+      ownedCostPaise: 0,
+      consignmentCostPaise: 0,
+      cashRetailPaise: 0,
+      creditRetailPaise: 0,
+    };
+    pEntry.physicalCostPaise += batchCostPaise;
+    if (isSellableBatch) {
+      pEntry.sellableAvailBase += avail;
+      pEntry.sellableCostPaise += batchCostPaise;
+      pEntry.cashRetailPaise += batchCashRetailPaise;
+      pEntry.creditRetailPaise += batchCreditRetailPaise;
+      if (b.ownershipType === 'consignment') {
+        pEntry.consignmentAvailBase += avail;
+        pEntry.consignmentCostPaise += batchCostPaise;
+      } else {
+        pEntry.ownedAvailBase += avail;
+        pEntry.ownedCostPaise += batchCostPaise;
+      }
+    }
+    byProductMap.set(pid, pEntry);
+  }
+
+  const expectedCashGrossProfitPaise = costedNetCashRevenuePaise - costedNetLandedCostPaise;
+  const expectedCreditGrossProfitPaise = costedNetCreditRevenuePaise - costedNetLandedCostPaise;
+  const expectedCashGrossMarginPercent =
+    costedNetCashRevenuePaise > 0
+      ? Math.round((expectedCashGrossProfitPaise / costedNetCashRevenuePaise) * 10000) / 100
+      : 0;
+  const expectedCreditGrossMarginPercent =
+    costedNetCreditRevenuePaise > 0
+      ? Math.round((expectedCreditGrossProfitPaise / costedNetCreditRevenuePaise) * 10000) / 100
+      : 0;
+
+  return {
+    ownedCostPaise,
+    ownedCost: fromPaise(ownedCostPaise),
+    consignmentCostPaise,
+    consignmentCost: fromPaise(consignmentCostPaise),
+    totalCostPaise: ownedCostPaise + consignmentCostPaise,
+    totalCost: fromPaise(ownedCostPaise + consignmentCostPaise),
+
+    ownedRetailPaise: ownedCashRetailPaise,
+    ownedRetail: fromPaise(ownedCashRetailPaise),
+    consignmentRetailPaise: consignmentCashRetailPaise,
+    consignmentRetail: fromPaise(consignmentCashRetailPaise),
+    totalRetailPaise: ownedCashRetailPaise + consignmentCashRetailPaise,
+    totalRetail: fromPaise(ownedCashRetailPaise + consignmentCashRetailPaise),
+
+    expectedCashSellingValuePaise: sellableCashRetailPaise,
+    expectedCashSellingValue: fromPaise(sellableCashRetailPaise),
+    expectedCreditSellingValuePaise: sellableCreditRetailPaise,
+    expectedCreditSellingValue: fromPaise(sellableCreditRetailPaise),
+
+    expectedCashGrossProfitPaise,
+    expectedCashGrossProfit: fromPaise(expectedCashGrossProfitPaise),
+    expectedCashGrossMarginPercent,
+    expectedCreditGrossProfitPaise,
+    expectedCreditGrossProfit: fromPaise(expectedCreditGrossProfitPaise),
+    expectedCreditGrossMarginPercent,
+    costedNetCashRevenuePaise,
+    costedNetCreditRevenuePaise,
+    costedNetLandedCostPaise,
+
+    physicalCostPaise,
+    physicalCost: fromPaise(physicalCostPaise),
+    physicalCashRetailPaise,
+    physicalCashRetail: fromPaise(physicalCashRetailPaise),
+    physicalCreditRetailPaise,
+    physicalCreditRetail: fromPaise(physicalCreditRetailPaise),
+    sellableCostPaise,
+    sellableCost: fromPaise(sellableCostPaise),
+    sellableCashRetailPaise,
+    sellableCashRetail: fromPaise(sellableCashRetailPaise),
+    sellableCreditRetailPaise,
+    sellableCreditRetail: fromPaise(sellableCreditRetailPaise),
+    expiredQuarantinedCostPaise,
+    expiredQuarantinedRetailPaise,
+
+    activeMissingCostBatches,
+    missingCostBatches: allMissingCostBatches,
+    missingCostBatchCount: allMissingCostBatches.length,
+    activeMissingCostBatchCount: activeMissingCostBatches.length,
+
+    byProductMap,
   };
 }
