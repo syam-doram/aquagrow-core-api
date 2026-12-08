@@ -16,10 +16,14 @@ export interface SendInvoiceMessageParams {
   farmerName: string;
   invoiceId: string;
   invoiceNumber?: string;
+  originalSubtotal?: number;
+  discountTotal?: number;
+  taxableTotal?: number;
+  gstTotal?: number;
   totalAmount: number;
   paidAmount?: number;
   creditAmount?: number;
-  items: Array<{ name: string; quantity: number; unit?: string; total: number }>;
+  items: Array<{ name: string; quantity: number; unit?: string; total: number; discount?: number }>;
   usageInstructions?: Array<{ productName: string; dosage?: string; timing?: string; applicationMethod?: string; precautions?: string }>;
   pdfUrl?: string;
   creditBalance?: number;
@@ -38,16 +42,23 @@ export function buildInvoiceShareText(params: {
   invoiceId: string;
   customerName: string;
   dateLabel?: string;
+  originalSubtotal?: number;
+  discountTotal?: number;
+  taxableTotal?: number;
+  gstTotal?: number;
   totalAmount: number;
   paidAmount?: number;
   creditAmount?: number;
   creditBalance?: number;
-  items: Array<{ name: string; quantity: number; unit?: string; total: number }>;
+  items: Array<{ name: string; quantity: number; unit?: string; total: number; discount?: number }>;
   usageInstructions?: Array<{ productName: string; dosage?: string; timing?: string; applicationMethod?: string; precautions?: string }>;
   pdfUrl?: string;
 }) {
   const itemsSummary = (params.items || [])
-    .map((i) => `• ${i.name}: ${i.quantity} ${i.unit || 'units'} = ₹${Number(i.total || 0).toFixed(2)}`)
+    .map(
+      (i) =>
+        `• ${i.name}: ${i.quantity} ${i.unit || 'units'} = ₹${Number(i.total || 0).toFixed(2)}${i.discount && i.discount > 0 ? ` (Disc ₹${Number(i.discount).toFixed(2)})` : ''}`
+    )
     .join('\n');
 
   const realDosage = (params.usageInstructions || []).filter(
@@ -68,10 +79,19 @@ export function buildInvoiceShareText(params: {
         .join('\n')
     : '';
 
+  const discountLine =
+    params.discountTotal && params.discountTotal > 0
+      ? `\nOriginal Subtotal: ₹${Number(params.originalSubtotal ?? (params.totalAmount + params.discountTotal)).toFixed(2)}\nDiscount Applied: -₹${Number(params.discountTotal).toFixed(2)}`
+      : '';
+  const gstLine =
+    params.gstTotal && params.gstTotal > 0 && params.taxableTotal != null
+      ? `\nTaxable Value: ₹${Number(params.taxableTotal).toFixed(2)} | GST: ₹${Number(params.gstTotal).toFixed(2)}`
+      : '';
+
   return `*KAKATIYA AQUA NEEDS*
 Invoice: ${params.invoiceNumber || params.invoiceId}${params.dateLabel ? `\nDate: ${params.dateLabel}` : ''}
-Customer: ${params.customerName}
-Total Amount: ₹${Number(params.totalAmount || 0).toFixed(2)}${params.paidAmount != null ? `\nPaid: ₹${Number(params.paidAmount).toFixed(2)}` : ''}${params.creditAmount != null && params.creditAmount > 0 ? `\nBill Credit: ₹${Number(params.creditAmount).toFixed(2)}` : ''}${params.creditBalance != null ? `\nTotal Outstanding: ₹${Number(params.creditBalance).toFixed(2)}` : ''}
+Customer: ${params.customerName}${discountLine}${gstLine}
+Net Payable: ₹${Number(params.totalAmount || 0).toFixed(2)}${params.paidAmount != null ? `\nPaid: ₹${Number(params.paidAmount).toFixed(2)}` : ''}${params.creditAmount != null && params.creditAmount > 0 ? `\nBill Credit: ₹${Number(params.creditAmount).toFixed(2)}` : ''}${params.creditBalance != null ? `\nTotal Outstanding: ₹${Number(params.creditBalance).toFixed(2)}` : ''}
 
 *Items:*
 ${itemsSummary}${usageBlock}${params.pdfUrl ? `\n\nInvoice PDF / Print Link: ${params.pdfUrl}` : ''}
@@ -132,6 +152,10 @@ export class WhatsAppService {
       farmerName,
       invoiceId,
       invoiceNumber,
+      originalSubtotal,
+      discountTotal,
+      taxableTotal,
+      gstTotal,
       totalAmount,
       paidAmount,
       creditAmount,
@@ -146,6 +170,10 @@ export class WhatsAppService {
       invoiceNumber,
       invoiceId,
       customerName: farmerName,
+      originalSubtotal,
+      discountTotal,
+      taxableTotal,
+      gstTotal,
       totalAmount,
       paidAmount,
       creditAmount,
@@ -226,6 +254,7 @@ export class WhatsAppService {
       quantity: it.quantity,
       unit: it.unit || it.productId?.baseStockUnit || 'unit',
       total: it.totalPaise != null ? fromPaise(it.totalPaise) : Number(it.total || 0),
+      discount: it.discountAmountPaise != null ? fromPaise(it.discountAmountPaise) : 0,
     }));
 
     const usageInstructions = (invoice.items || [])
@@ -248,6 +277,14 @@ export class WhatsAppService {
       farmerName: customerName,
       invoiceId: String(invoice._id),
       invoiceNumber: invoice.invoiceNumber,
+      originalSubtotal:
+        invoice.originalSubtotalPaise != null
+          ? fromPaise(invoice.originalSubtotalPaise)
+          : undefined,
+      discountTotal:
+        invoice.discountTotalPaise != null ? fromPaise(invoice.discountTotalPaise) : undefined,
+      taxableTotal: invoice.subtotalPaise != null ? fromPaise(invoice.subtotalPaise) : undefined,
+      gstTotal: invoice.gstTotalPaise != null ? fromPaise(invoice.gstTotalPaise) : undefined,
       totalAmount: invoice.totalAmountPaise != null ? fromPaise(invoice.totalAmountPaise) : Number(invoice.totalAmount || 0),
       paidAmount: invoice.paidAmountPaise != null ? fromPaise(invoice.paidAmountPaise) : Number(invoice.paidAmount || 0),
       creditAmount: invoice.creditAmountPaise != null ? fromPaise(invoice.creditAmountPaise) : Number(invoice.creditAmount || 0),

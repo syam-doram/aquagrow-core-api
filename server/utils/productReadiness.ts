@@ -27,12 +27,12 @@ export interface NormalizedProductPricing {
   sellingRateInclGstPerPackagePaise: number | null;
   sellingRateExclGstPerPackagePaise: number | null;
   sellingRatePerBaseUnitPaise: number | null;
-  cashSellingDiscountPercent: number;
+  cashSellingDiscountPercent: number | null;
   cashSellingRatePerPackagePaise: number | null;
   cashSellingRateInclGstPerPackagePaise: number | null;
   cashSellingRateExclGstPerPackagePaise: number | null;
   cashSellingRatePerBaseUnitPaise: number | null;
-  creditSellingDiscountPercent: number;
+  creditSellingDiscountPercent: number | null;
   creditSellingRatePerPackagePaise: number | null;
   creditSellingRateInclGstPerPackagePaise: number | null;
   creditSellingRateExclGstPerPackagePaise: number | null;
@@ -185,22 +185,35 @@ export function computeNormalizedProductPricing(product: any): NormalizedProduct
         ? Math.round(creditSellingRatePerPackagePaise / baseUnitsPerPackage)
         : creditSellingRatePerPackagePaise;
 
-  const deriveDiscountOnMrp = (explicitDisc: any, rateInclPaise: number | null): number => {
-    if (explicitDisc != null && Number.isFinite(Number(explicitDisc))) {
+  const effectiveSellingTaxBasis: 'inclusive' | 'exclusive' =
+    cashRateExplicit || creditRateExplicit ? 'inclusive' : sellingTaxBasis;
+
+  const deriveDiscountOnMrp = (
+    explicitDisc: any,
+    rateInclPaise: number | null,
+    explicitRatePresent: boolean
+  ): number | null => {
+    const hasConfiguredRate = explicitRatePresent || sellingRatePerPackagePaise != null;
+    if (!hasConfiguredRate && (explicitDisc == null || Number(explicitDisc) === 0)) {
+      return null;
+    }
+    if (explicitDisc != null && explicitDisc !== '' && Number.isFinite(Number(explicitDisc))) {
       return Number(explicitDisc);
     }
     if (mrpPerPackagePaise != null && mrpPerPackagePaise > 0 && rateInclPaise != null) {
       return Math.round(((mrpPerPackagePaise - rateInclPaise) / mrpPerPackagePaise) * 10000) / 100;
     }
-    return 0;
+    return null;
   };
   const cashSellingDiscountPercent = deriveDiscountOnMrp(
     product?.cashSellingDiscountPercent,
-    cashSellingRateInclGstPerPackagePaise
+    cashSellingRateInclGstPerPackagePaise,
+    cashRateExplicit
   );
   const creditSellingDiscountPercent = deriveDiscountOnMrp(
     product?.creditSellingDiscountPercent,
-    creditSellingRateInclGstPerPackagePaise
+    creditSellingRateInclGstPerPackagePaise,
+    creditRateExplicit
   );
 
   const purchaseRateInclGstPerPackagePaise =
@@ -279,7 +292,7 @@ export function computeNormalizedProductPricing(product: any): NormalizedProduct
     baseUnitsPerPackage,
     gstRate: gstNum,
     purchaseTaxBasis,
-    sellingTaxBasis,
+    sellingTaxBasis: effectiveSellingTaxBasis,
     mrpPerPackagePaise,
     mrpPerBaseUnitPaise,
     purchaseRatePerPackagePaise,

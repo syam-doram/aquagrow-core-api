@@ -5,20 +5,33 @@ import { CompanyMaster } from '../models/companyMaster.js';
 import { ShopFarmer } from '../models/shopFarmer.js';
 import { ShopCulture } from '../models/culture.js';
 import { SaleReturn } from '../models/saleReturn.js';
+import { DiscountApprovalRequest } from '../models/discountApprovalRequest.js';
 import {
   computeLinePricingPaise,
+  divideBigIntHalfAway,
   fromPaise,
-  multiplyRatePaiseByQty,
   toPaise,
   toPaiseOptional,
 } from '../utils/money.js';
 import { evaluateProductBillingReadiness } from '../utils/productReadiness.js';
 import { computeBaseUnitsPerPackage, isPackageContainerUnit } from '../utils/packageConversion.js';
-import { normaliseQuantity } from '../utils/unitConversion.js';
-import { serializeCompanyMaster, serializeInvoice } from '../utils/serializer.js';
+import { isFinancialAuthorized, serializeCompanyMaster, serializeInvoice } from '../utils/serializer.js';
 import { withTransaction } from '../utils/transaction.js';
 import { logAudit } from '../utils/auditLog.js';
 import { deductStockFEFO, restoreStockToBatches } from './inventoryService.js';
+import {
+  BillingLineDiscountInput,
+  OverallBillDiscountInput,
+  calculateBillingTotalsAndDiscounts,
+  computeAccountingInvoiceProfit,
+  computeAllocationsCostExclGst,
+  computeDraftFingerprint,
+} from './billingPricingEngine.js';
+import {
+  evaluateDiscountGovernance,
+  getEffectiveDiscountSettings,
+  resolveCallerDiscountLimits,
+} from './discountService.js';
 import {
   getFarmerOutstandingPaise,
   requireShopFarmer,
@@ -146,16 +159,35 @@ export function normalizeSalePaymentInput(paymentInput: any, totalAmountPaise: n
   return { paidAmountPaise, creditAmountPaise, paymentMode, allocations };
 }
 
-function hashSalePayload(input: { farmerId?: string; customerType?: string; cultureId?: string; items: any[]; payment?: any }): string {
+function hashSalePayload(input: {
+  farmerId?: string;
+  customerType?: string;
+  billingMode?: string;
+  cultureId?: string;
+  items: any[];
+  overallDiscount?: OverallBillDiscountInput;
+  discountReason?: string;
+  discountApprovalId?: string;
+  payment?: any;
+}): string {
   const canonical = JSON.stringify({
     farmerId: input.farmerId ? String(input.farmerId) : 'WALK_IN',
     customerType: input.customerType || 'shop_farmer',
+    billingMode: input.billingMode || null,
     cultureId: input.cultureId ? String(input.cultureId) : null,
     items: (input.items || []).map((it) => ({
       productId: String(it.productId),
+      batchId: it.batchId ? String(it.batchId) : null,
+      unit: it.unit || null,
       quantity: Number(it.quantity),
+      discountMode: it.discountMode || null,
       discountPercent: Number(it.discountPercent || 0),
+      discountAmount: Number(it.discountAmount || 0),
+      discountAmountPaise: Number(it.discountAmountPaise || 0),
     })),
+    overallDiscount: input.overallDiscount || null,
+    discountReason: input.discountReason || null,
+    discountApprovalId: input.discountApprovalId || null,
     paymentAmount: input.payment?.amountPaise ?? input.payment?.amount ?? 0,
   });
   return crypto.createHash('sha256').update(canonical).digest('hex');
@@ -173,16 +205,14 @@ export interface CreateSaleInvoiceParams {
   customerAcknowledgement?: { acknowledged?: boolean; reference?: string; acknowledgedBy?: string; notes?: string };
   cultureId?: string;
   pondId?: string;
-  items: Array<{
-    productId: string;
-    batchId?: string;
-    quantity: number;
-    unit?: string;
-    discountPercent?: number;
-  }>;
+  items: BillingLineDiscountInput[];
+  overallDiscount?: OverallBillDiscountInput;
+  discountReason?: string;
+  discountApprovalId?: string;
   payment?: any;
   idempotencyKey?: string;
   canOverrideDiscount?: boolean;
+  userRole?: string;
   createdBy: string;
 }
 
@@ -200,12 +230,17 @@ export async function createSaleInvoice(params: CreateSaleInvoiceParams) {
     cultureId,
     pondId,
     items,
+    overallDiscount,
+    discountReason,
+    discountApprovalId,
     payment,
     idempotencyKey,
     canOverrideDiscount = false,
+    userRole,
     createdBy,
   } = params;
 
+  const isFinancialAdmin = isFinancialAuthorized(userRole);
   const isWalkIn = customerType === 'walk_in' || (!farmerId && Boolean(walkInCustomer));
   const enforceStrictCredit = Boolean(strictCreditValidation || billingMode === 'credit');
   if ((!farmerId && !isWalkIn) || !Array.isArray(items) || items.length === 0) {
@@ -215,12 +250,25 @@ export async function createSaleInvoice(params: CreateSaleInvoiceParams) {
     throw new ErpError(400, 'WALKIN_CULTURE_INVALID', 'Walk-in cash invoices cannot be linked to a culture cycle.');
   }
 
+  const resolvedBillingMode: 'cash' | 'credit' =
+    billingMode === 'credit'
+      ? 'credit'
+      : billingMode === 'cash'
+        ? 'cash'
+        : enforceStrictCredit || payment?.method === 'Credit' || payment?.method === 'Mixed'
+          ? 'credit'
+          : 'cash';
+
   const cleanIdempotencyKey = idempotencyKey ? String(idempotencyKey).trim() : undefined;
   const payloadHash = hashSalePayload({
     farmerId: isWalkIn ? 'WALK_IN' : farmerId,
     customerType: isWalkIn ? 'walk_in' : 'shop_farmer',
+    billingMode: resolvedBillingMode,
     cultureId,
     items,
+    overallDiscount,
+    discountReason,
+    discountApprovalId,
     payment,
   });
 
@@ -277,12 +325,13 @@ export async function createSaleInvoice(params: CreateSaleInvoiceParams) {
     const invoiceId = new mongoose.Types.ObjectId();
     const invoiceNumber = await nextSequenceNumber('INV', { tenantId, dateScope: 'day', session });
 
-    const resolvedItems: any[] = [];
-    let subtotalPaise = 0;
-    let discountTotalPaise = 0;
-    let gstTotalPaise = 0;
-    let totalAmountPaise = 0;
-    let costOfGoodsPaise = 0;
+    const deductedEntries: Array<{
+      prod: any;
+      clientItem: BillingLineDiscountInput;
+      qty: number;
+      effBilledUnit: string;
+      deduction: Awaited<ReturnType<typeof deductStockFEFO>>;
+    }> = [];
 
     for (const clientItem of items) {
       const qty = Number(clientItem.quantity);
@@ -333,15 +382,17 @@ export async function createSaleInvoice(params: CreateSaleInvoiceParams) {
         );
       }
 
+      const effBilledUnit =
+        reqUnit ||
+        (preCheckProd.pricingBasis === 'per_package' || preCheckProd.packageType
+          ? preCheckProd.packageType || preCheckProd.baseStockUnit
+          : preCheckProd.baseStockUnit);
+
       const deduction = await deductStockFEFO({
         tenantId,
         productId: clientItem.productId,
         requestedQuantity: qty,
-        requestedUnit:
-          reqUnit ||
-          (preCheckProd.pricingBasis === 'per_package' || preCheckProd.packageType
-            ? preCheckProd.packageType || preCheckProd.baseStockUnit
-            : preCheckProd.baseStockUnit),
+        requestedUnit: effBilledUnit,
         preferredBatchId: clientItem.batchId,
         referenceType: 'Invoice',
         referenceId: invoiceId,
@@ -351,123 +402,202 @@ export async function createSaleInvoice(params: CreateSaleInvoiceParams) {
         session,
       });
 
-      const prod: any = deduction.product;
-      const readiness = evaluateProductBillingReadiness(prod);
-      if (!readiness.billingEligible || !readiness.approvedSellingRatePaise) {
-        throw new ErpError(
-          422,
-          readiness.primaryErrorCode || 'SELLING_RATE_NOT_APPROVED',
-          readiness.primaryErrorMessage || `Product "${prod.name}" has no approved selling rate. Owner approval required.`
-        );
-      }
-      const approvedRatePaise = readiness.approvedSellingRatePaise;
-      const normPricing = readiness.pricing;
-      const resolvedBillingMode: 'cash' | 'credit' =
-        billingMode === 'credit'
-          ? 'credit'
-          : billingMode === 'cash'
-            ? 'cash'
-            : (enforceStrictCredit || payment?.method === 'Credit' || payment?.method === 'Mixed' ? 'credit' : 'cash');
-      const effBilledUnit =
-        reqUnit ||
-        (prod.pricingBasis === 'per_package' || prod.packageType
-          ? prod.packageType || prod.baseStockUnit
-          : prod.baseStockUnit);
-
-      const requestedDiscount = Math.max(0, Number(clientItem.discountPercent) || 0);
-      const maxDiscount = Number(prod.sellingDiscountPercent || 0);
-      const effectiveDiscount = canOverrideDiscount
-        ? Math.min(100, requestedDiscount)
-        : Math.min(requestedDiscount, maxDiscount);
-
-      const isExplicitBaseRate = prod.pricingBasis === 'per_base_unit';
-      const isLegacyUnpackedFixture =
-        prod.pricingBasis == null &&
-        prod.packageType == null &&
-        !isPackageContainerUnit(effBilledUnit, prod.packageType);
-
-      let pricingRatePaise: number;
-      let pricingQty: number;
-      if (isExplicitBaseRate) {
-        pricingRatePaise =
-          resolvedBillingMode === 'credit'
-            ? (normPricing.creditSellingRatePerBaseUnitPaise ?? normPricing.sellingRatePerBaseUnitPaise ?? approvedRatePaise)
-            : (normPricing.cashSellingRatePerBaseUnitPaise ?? normPricing.sellingRatePerBaseUnitPaise ?? approvedRatePaise);
-        pricingQty = deduction.baseQuantity;
-      } else if (isLegacyUnpackedFixture) {
-        pricingRatePaise =
-          resolvedBillingMode === 'credit'
-            ? (prod.creditSellingRatePaise ?? approvedRatePaise)
-            : (prod.cashSellingRatePaise ?? approvedRatePaise);
-        pricingQty = qty;
-      } else {
-        pricingRatePaise =
-          resolvedBillingMode === 'credit'
-            ? (normPricing.creditSellingRatePerPackagePaise ?? normPricing.sellingRatePerPackagePaise ?? approvedRatePaise)
-            : (normPricing.cashSellingRatePerPackagePaise ?? normPricing.sellingRatePerPackagePaise ?? approvedRatePaise);
-        pricingQty =
-          normPricing.baseUnitsPerPackage > 0
-            ? Math.round((deduction.baseQuantity / normPricing.baseUnitsPerPackage) * 1_000_000) / 1_000_000
-            : qty;
-      }
-
-      const usesDualInclRate =
-        resolvedBillingMode === 'credit'
-          ? prod.creditSellingRatePaise != null || prod.creditSellingRate != null
-          : prod.cashSellingRatePaise != null || prod.cashSellingRate != null;
-      const lineGstInclusive = usesDualInclRate ? true : prod.gstInclusive !== false;
-
-      const linePricing = computeLinePricingPaise({
-        ratePaise: pricingRatePaise,
-        quantity: pricingQty,
-        discountPercent: effectiveDiscount,
-        gstPercent: prod.gstRate ?? 0,
-        gstInclusive: lineGstInclusive,
-      });
-      const displayUnitPricePaise = qty > 0 ? Math.round(linePricing.grossPaise / qty) : pricingRatePaise;
-
-      subtotalPaise += linePricing.taxablePaise;
-      discountTotalPaise += linePricing.discountPaise;
-      gstTotalPaise += linePricing.gstPaise;
-      totalAmountPaise += linePricing.totalPaise;
-      costOfGoodsPaise += deduction.costSnapshotPaise;
-
-      const primaryAlloc = deduction.allocations[0];
-      resolvedItems.push({
-        productId: prod._id,
-        productName: prod.name,
-        productCode: prod.code,
-        hsnCode: prod.hsnCode,
-        unit: effBilledUnit,
-        appliedRateMode: resolvedBillingMode,
-        usageInstructions: prod.usageInstructions
-          ? {
-              purpose: prod.usageInstructions.purpose,
-              dosage: prod.usageInstructions.dosage,
-              timing: prod.usageInstructions.timing,
-              applicationMethod: prod.usageInstructions.applicationMethod,
-              mixingInstructions: prod.usageInstructions.mixingInstructions,
-              precautions: prod.usageInstructions.precautions,
-            }
-          : undefined,
-        batchId: primaryAlloc?.batchId || clientItem.batchId,
-        batchNumber: primaryAlloc?.batchNumber,
-        batchAllocations: deduction.allocations,
-        quantity: qty,
-        baseQuantity: deduction.baseQuantity,
-        unitPrice: fromPaise(displayUnitPricePaise),
-        unitPricePaise: displayUnitPricePaise,
-        grossAmountPaise: linePricing.grossPaise,
-        discountPercent: effectiveDiscount,
-        discountAmountPaise: linePricing.discountPaise,
-        taxableAmountPaise: linePricing.taxablePaise,
-        gstPercent: prod.gstRate ?? 0,
-        gstAmountPaise: linePricing.gstPaise,
-        total: fromPaise(linePricing.totalPaise),
-        totalPaise: linePricing.totalPaise,
-        costSnapshotPaise: deduction.costSnapshotPaise,
+      deductedEntries.push({
+        prod: deduction.product,
+        clientItem,
+        qty,
+        effBilledUnit,
+        deduction,
       });
     }
+
+    const summary = calculateBillingTotalsAndDiscounts({
+      billingMode: resolvedBillingMode,
+      items: deductedEntries.map((entry) => ({
+        product: entry.prod,
+        unit: entry.effBilledUnit,
+        quantity: entry.qty,
+        baseQuantity: entry.deduction.baseQuantity,
+        discount: entry.clientItem,
+      })),
+      overallDiscount,
+    });
+
+    const lineCosts = summary.lines.map((sLine, idx) => {
+      const entry = deductedEntries[idx];
+      return computeAllocationsCostExclGst({
+        allocations: entry.deduction.allocations,
+        gstPercent: sLine.gstPercent,
+        taxClassificationStatus: entry.prod.taxClassificationStatus,
+        fallbackUnitCostPaise: entry.prod.landedCostPerUnitPaise ?? entry.prod.purchaseRatePaise ?? 0,
+        totalBaseQuantity: entry.deduction.baseQuantity,
+      });
+    });
+
+    const profitInfo = computeAccountingInvoiceProfit({ summary, lineCosts });
+
+    const draftFingerprint = computeDraftFingerprint({
+      billingMode: resolvedBillingMode,
+      customerType: isWalkIn ? 'walk_in' : 'shop_farmer',
+      farmerId: isWalkIn ? 'WALK_IN' : String(registeredFarmer?._id || farmerId || ''),
+      lines: summary.lines,
+      overallDiscountMode: summary.overallDiscountMode,
+      overallDiscountValue: summary.overallDiscountValue,
+      totalDiscountPaise: summary.discountTotalPaise,
+    });
+
+    let consumedApprovalDoc: any = null;
+    let effectiveDiscountReason = discountReason ? String(discountReason).trim() : '';
+
+    if (summary.discountTotalPaise > 0) {
+      const settings = await getEffectiveDiscountSettings(tenantId);
+      const limits = resolveCallerDiscountLimits(settings, createdBy);
+      const governance = evaluateDiscountGovernance({
+        summary,
+        limits,
+        profitInfo,
+        discountReason: effectiveDiscountReason,
+      });
+
+      if (discountApprovalId) {
+        if (!mongoose.Types.ObjectId.isValid(String(discountApprovalId))) {
+          throw new ErpError(400, 'INVALID_APPROVAL_ID', 'Invalid discountApprovalId.');
+        }
+        const existingApproval: any = await DiscountApprovalRequest.findOne({
+          _id: discountApprovalId,
+          tenantId,
+        }).session(session);
+        if (!existingApproval) {
+          throw new ErpError(404, 'DISCOUNT_APPROVAL_NOT_FOUND', 'Approved discount request not found.');
+        }
+        if (existingApproval.status === 'CONSUMED') {
+          throw new ErpError(409, 'DISCOUNT_APPROVAL_ALREADY_USED', 'Discount approval request has already been used for another invoice.');
+        }
+        if (existingApproval.status !== 'APPROVED') {
+          throw new ErpError(
+            409,
+            'DISCOUNT_APPROVAL_NOT_ACTIVE',
+            `Discount request is ${existingApproval.status}. Admin approval is required before completing this sale.`
+          );
+        }
+        if (existingApproval.draftFingerprint !== draftFingerprint) {
+          throw new ErpError(
+            409,
+            'DISCOUNT_APPROVAL_MISMATCH',
+            'Invoice items, quantities, or discounts changed after Admin approval. Submit a fresh approval request.'
+          );
+        }
+        consumedApprovalDoc = await DiscountApprovalRequest.findOneAndUpdate(
+          { _id: existingApproval._id, status: 'APPROVED', draftFingerprint },
+          { $set: { status: 'CONSUMED', consumedAt: new Date(), consumedInvoiceId: invoiceId } },
+          { new: true, session }
+        );
+        if (!consumedApprovalDoc) {
+          throw new ErpError(409, 'DISCOUNT_APPROVAL_ALREADY_USED', 'Approval could not be consumed atomically.');
+        }
+        if (!effectiveDiscountReason && (existingApproval.discountReason || existingApproval.reason)) {
+          effectiveDiscountReason = String(existingApproval.discountReason || existingApproval.reason).trim();
+        }
+      } else {
+        if (limits.mandatoryDiscountReason && !effectiveDiscountReason) {
+          throw new ErpError(
+            400,
+            'DISCOUNT_REASON_REQUIRED',
+            'A discount reason is mandatory whenever an additional discount is applied.'
+          );
+        }
+        if (governance.requiresFinancialAdminApproval && !isFinancialAdmin) {
+          throw new ErpError(
+            403,
+            'DISCOUNT_APPROVAL_REQUIRED',
+            governance.exceededReasons.includes('MISSING_BATCH_COST_REQUIRES_APPROVAL')
+              ? 'Batch landed cost is missing; Financial Admin approval is required before discounting this item.'
+              : 'Additional discount pushes net invoice revenue below cost / minimum margin; Financial Admin approval is required.',
+            {
+              exceededReasons: governance.exceededReasons,
+              requiresFinancialAdminApproval: true,
+              effectiveCapPaise: governance.effectiveCapPaise,
+              requestedDiscountPaise: governance.requestedDiscountPaise,
+              draftFingerprint,
+            }
+          );
+        }
+        const canDirectOverride = canOverrideDiscount || isFinancialAdmin;
+        if (!governance.withinStandardLimit && !canDirectOverride) {
+          throw new ErpError(
+            403,
+            limits.requireAdminApprovalAboveLimit ? 'DISCOUNT_APPROVAL_REQUIRED' : 'DISCOUNT_LIMIT_EXCEEDED',
+            `Additional discount ₹${fromPaise(summary.discountTotalPaise).toFixed(2)} exceeds permitted limit (max ${governance.maxPercent}% and ₹${fromPaise(governance.invoiceCapPaise).toFixed(2)} per invoice).`,
+            {
+              exceededReasons: governance.exceededReasons,
+              requiresFinancialAdminApproval: governance.requiresFinancialAdminApproval,
+              effectiveCapPaise: governance.effectiveCapPaise,
+              requestedDiscountPaise: governance.requestedDiscountPaise,
+              draftFingerprint,
+            }
+          );
+        }
+      }
+    }
+
+    const subtotalPaise = summary.subtotalPaise;
+    const discountTotalPaise = summary.discountTotalPaise;
+    const gstTotalPaise = summary.gstTotalPaise;
+    const totalAmountPaise = summary.totalAmountPaise;
+    const costOfGoodsPaise = deductedEntries.reduce((s, d) => s + d.deduction.costSnapshotPaise, 0);
+
+    const resolvedItems = summary.lines.map((sLine, idx) => {
+      const entry = deductedEntries[idx];
+      const lCost = lineCosts[idx];
+      const primaryAlloc = entry.deduction.allocations[0];
+      return {
+        productId: entry.prod._id,
+        productName: entry.prod.name,
+        productCode: entry.prod.code,
+        hsnCode: entry.prod.hsnCode,
+        unit: entry.effBilledUnit,
+        appliedRateMode: sLine.appliedRateMode,
+        mrpPerPackagePaise: sLine.mrpPerPackagePaise,
+        approvedRatePaise: sLine.approvedRatePaise,
+        sellingTaxBasis: sLine.sellingTaxBasis,
+        gstInclusive: sLine.gstInclusive,
+        originalTaxablePaise: sLine.originalTaxablePaise,
+        originalGstPaise: sLine.originalGstPaise,
+        originalTotalPaise: sLine.originalTotalPaise,
+        productDiscountMode: sLine.productDiscountMode,
+        productDiscountValue: sLine.productDiscountValue,
+        productDiscountPaise: sLine.productDiscountPaise,
+        allocatedBillDiscountPaise: sLine.allocatedBillDiscountPaise,
+        usageInstructions: entry.prod.usageInstructions
+          ? {
+              purpose: entry.prod.usageInstructions.purpose,
+              dosage: entry.prod.usageInstructions.dosage,
+              timing: entry.prod.usageInstructions.timing,
+              applicationMethod: entry.prod.usageInstructions.applicationMethod,
+              mixingInstructions: entry.prod.usageInstructions.mixingInstructions,
+              precautions: entry.prod.usageInstructions.precautions,
+            }
+          : undefined,
+        batchId: primaryAlloc?.batchId || entry.clientItem.batchId,
+        batchNumber: primaryAlloc?.batchNumber,
+        batchAllocations: entry.deduction.allocations,
+        quantity: entry.qty,
+        baseQuantity: entry.deduction.baseQuantity,
+        unitPrice: fromPaise(sLine.finalUnitPricePaise),
+        unitPricePaise: sLine.finalUnitPricePaise,
+        grossAmountPaise: sLine.originalTotalPaise,
+        discountPercent: sLine.effectiveDiscountPercent,
+        discountAmountPaise: sLine.totalDiscountPaise,
+        taxableAmountPaise: sLine.taxableAmountPaise,
+        gstPercent: sLine.gstPercent,
+        gstAmountPaise: sLine.gstAmountPaise,
+        total: fromPaise(sLine.totalPaise),
+        totalPaise: sLine.totalPaise,
+        costSnapshotPaise: lCost.grossLandedCostPaise || entry.deduction.costSnapshotPaise,
+        costExclGstSnapshotPaise: lCost.costExclGstPaise,
+        hasMissingCostSnapshot: lCost.hasMissingCost,
+      };
+    });
 
     const { paidAmountPaise, creditAmountPaise, paymentMode, allocations } = normalizeSalePaymentInput(
       payment,
@@ -519,7 +649,7 @@ export async function createSaleInvoice(params: CreateSaleInvoiceParams) {
           ? 'paid'
           : 'partial';
 
-    const grossProfitPaise = totalAmountPaise - costOfGoodsPaise;
+    const grossProfitPaise = profitInfo.postDiscountProfitPaise;
 
     const [invoice] = await Invoice.create(
       [
@@ -567,9 +697,24 @@ export async function createSaleInvoice(params: CreateSaleInvoiceParams) {
           cultureId: linkedCulture?._id,
           pondId: pondId || linkedCulture?.pondId,
           items: resolvedItems,
-          billingMode: enforceStrictCredit || billingMode === 'credit' ? 'credit' : 'cash',
+          billingMode: enforceStrictCredit || resolvedBillingMode === 'credit' ? 'credit' : 'cash',
+          originalTaxablePaise: summary.originalTaxablePaise,
+          originalGstPaise: summary.originalGstPaise,
+          originalSubtotalPaise: summary.originalSubtotalPaise,
+          productDiscountTotalPaise: summary.productDiscountTotalPaise,
+          overallDiscountMode: summary.overallDiscountMode,
+          overallDiscountValue: summary.overallDiscountValue,
+          overallDiscountPaise: summary.overallDiscountPaise,
+          discountReason: effectiveDiscountReason || undefined,
+          discountApprovalId: consumedApprovalDoc?._id || undefined,
+          discountApprovedBy: consumedApprovalDoc?.reviewedBy || undefined,
+          discountApprovedAt: consumedApprovalDoc?.reviewedAt || undefined,
+          preDiscountProfitPaise: profitInfo.preDiscountProfitPaise,
+          postDiscountMarginPercent: profitInfo.postDiscountMarginPercent,
+          hasMissingCostBatches: profitInfo.hasMissingCostBatches,
           subtotalPaise,
           discountTotalPaise,
+          additionalDiscountPercent: summary.additionalDiscountPercent,
           gstTotalPaise,
           totalAmount: fromPaise(totalAmountPaise),
           totalAmountPaise,
@@ -736,17 +881,21 @@ export async function createSaleInvoice(params: CreateSaleInvoiceParams) {
 
     await logAudit({
       tenantId,
-      action: 'BILL_CREATE',
+      action: discountTotalPaise > 0 ? 'BILL_CREATE_WITH_DISCOUNT' : 'BILL_CREATE',
       userId: createdBy,
       collection: 'invoices',
       documentId: invoice._id,
       before: null,
-      after: invoice.toObject(),
+      after: {
+        ...invoice.toObject(),
+        discountApprovalId: consumedApprovalDoc?._id,
+        discountApprovedBy: consumedApprovalDoc?.reviewedBy,
+      },
       session,
     });
 
     const populated = await Invoice.findById(invoice._id)
-      .populate('items.productId', 'name code unit baseStockUnit')
+      .populate('items.productId', 'name code unit baseStockUnit packageType packSize usageInstructions')
       .session(session);
 
     return { invoice: populated || invoice, payments: createdPayments, _idempotent: false };
@@ -1031,10 +1180,16 @@ export async function createSaleReturn(params: {
     // Track prior returned qty per productId to block duplicate over-returns
     const priorReturns: any[] = await SaleReturn.find({ invoiceId: invoice._id }).session(session);
     const alreadyReturnedByProduct = new Map<string, number>();
+    const alreadyReturnedAmountsByProduct = new Map<string, { taxablePaise: number; gstPaise: number; totalPaise: number }>();
     for (const pr of priorReturns) {
       for (const it of pr.items || []) {
         const pid = String(it.productId);
         alreadyReturnedByProduct.set(pid, (alreadyReturnedByProduct.get(pid) || 0) + Number(it.quantity || 0));
+        const curAmt = alreadyReturnedAmountsByProduct.get(pid) || { taxablePaise: 0, gstPaise: 0, totalPaise: 0 };
+        curAmt.taxablePaise += Number(it.taxableAdjustmentPaise || 0);
+        curAmt.gstPaise += Number(it.gstAdjustmentPaise || 0);
+        curAmt.totalPaise += Number(it.refundAmountPaise ?? toPaise(it.refundAmount || 0));
+        alreadyReturnedAmountsByProduct.set(pid, curAmt);
       }
     }
 
@@ -1062,8 +1217,10 @@ export async function createSaleReturn(params: {
         throw new ErpError(422, 'PRODUCT_NOT_RETURNABLE', `Product "${prod.name}" is marked non-returnable.`);
       }
 
-      const previouslyReturned = alreadyReturnedByProduct.get(String(invItem.productId)) || 0;
-      const returnableQty = Number(invItem.quantity || 0) - previouslyReturned;
+      const pid = String(invItem.productId);
+      const invQty = Number(invItem.quantity || 0);
+      const previouslyReturned = alreadyReturnedByProduct.get(pid) || 0;
+      const returnableQty = invQty - previouslyReturned;
       if (qty > returnableQty + 1e-6) {
         throw new ErpError(
           409,
@@ -1073,12 +1230,50 @@ export async function createSaleReturn(params: {
       }
 
       const ratePaise = invItem.unitPricePaise ?? toPaise(invItem.unitPrice || 0);
-      const effectiveLinePricing = computeLinePricingPaise({
-        ratePaise,
-        quantity: qty,
-        discountPercent: invItem.discountPercent || 0,
-        gstPercent: invItem.gstPercent || 0,
-        gstInclusive: true,
+      const prevAmt = alreadyReturnedAmountsByProduct.get(pid) || { taxablePaise: 0, gstPaise: 0, totalPaise: 0 };
+
+      let refundTaxablePaise: number;
+      let refundGstPaise: number;
+      let refundLineTotalPaise: number;
+
+      if (invItem.totalPaise != null && invItem.taxableAmountPaise != null && invQty > 0) {
+        const lineTotalOrig = Number(invItem.totalPaise);
+        const lineTaxOrig = Number(invItem.taxableAmountPaise);
+        const lineGstOrig = Number(invItem.gstAmountPaise ?? (lineTotalOrig - lineTaxOrig));
+
+        if (Math.abs(qty - returnableQty) <= 1e-6) {
+          refundLineTotalPaise = Math.max(0, lineTotalOrig - prevAmt.totalPaise);
+          refundTaxablePaise = Math.max(0, lineTaxOrig - prevAmt.taxablePaise);
+          refundGstPaise = Math.max(0, refundLineTotalPaise - refundTaxablePaise);
+        } else {
+          const qtyScaled = BigInt(Math.round(qty * 1_000_000));
+          const invQtyScaled = BigInt(Math.max(1, Math.round(invQty * 1_000_000)));
+          refundLineTotalPaise = divideBigIntHalfAway(BigInt(lineTotalOrig) * qtyScaled, invQtyScaled);
+          refundGstPaise = divideBigIntHalfAway(BigInt(lineGstOrig) * qtyScaled, invQtyScaled);
+          refundTaxablePaise = Math.max(0, refundLineTotalPaise - refundGstPaise);
+        }
+      } else {
+        const effectiveLinePricing = computeLinePricingPaise({
+          ratePaise,
+          quantity: qty,
+          discountPercent: invItem.discountPercent || 0,
+          gstPercent: invItem.gstPercent || 0,
+          gstInclusive: invItem.gstInclusive !== false,
+        });
+        refundTaxablePaise = effectiveLinePricing.taxablePaise;
+        refundGstPaise = effectiveLinePricing.gstPaise;
+        refundLineTotalPaise = effectiveLinePricing.totalPaise;
+      }
+
+      const effectiveLinePricing = {
+        taxablePaise: refundTaxablePaise,
+        gstPaise: refundGstPaise,
+        totalPaise: refundLineTotalPaise,
+      };
+      alreadyReturnedAmountsByProduct.set(pid, {
+        taxablePaise: prevAmt.taxablePaise + refundTaxablePaise,
+        gstPaise: prevAmt.gstPaise + refundGstPaise,
+        totalPaise: prevAmt.totalPaise + refundLineTotalPaise,
       });
 
       subtotalRefundPaise += effectiveLinePricing.taxablePaise;
@@ -1381,8 +1576,31 @@ export async function buildInvoicePrintContract(invoiceId: string, userRole?: st
     hsnGroups.set(key, g);
   }
 
+  const shopGstin = String(safeCompany?.gstin || '').trim();
+  const hasRegisteredGstin = Boolean(shopGstin);
+  const hasPositiveGst = Number(safeInvoice.gstTotalPaise || 0) > 0;
+  const documentType =
+    hasRegisteredGstin && hasPositiveGst
+      ? 'TAX_INVOICE'
+      : hasRegisteredGstin
+        ? 'BILL_OF_SUPPLY'
+        : 'RETAIL_INVOICE';
+  const documentTitle =
+    documentType === 'TAX_INVOICE'
+      ? 'TAX INVOICE'
+      : documentType === 'BILL_OF_SUPPLY'
+        ? 'BILL OF SUPPLY'
+        : 'RETAIL INVOICE';
+
   return {
-    documentType: 'TAX_INVOICE',
+    documentType,
+    documentTitle,
+    taxRegistration: {
+      isGstRegistered: hasRegisteredGstin,
+      gstin: shopGstin || null,
+      invoiceTitle: documentTitle,
+      note: hasRegisteredGstin ? undefined : 'GSTIN not registered in Shop Master — printed as Retail Invoice / Bill of Supply.',
+    },
     generatedAt: new Date().toISOString(),
     company: safeCompany,
     customer: isWalkInInv
@@ -1390,6 +1608,20 @@ export async function buildInvoicePrintContract(invoiceId: string, userRole?: st
       : resolvedFarmerCustomer,
     culture,
     invoice: safeInvoice,
+    discountSummary: {
+      originalTaxablePaise: safeInvoice.originalTaxablePaise ?? safeInvoice.subtotalPaise,
+      originalGstPaise: safeInvoice.originalGstPaise ?? safeInvoice.gstTotalPaise,
+      originalSubtotalPaise:
+        safeInvoice.originalSubtotalPaise ??
+        (Number(safeInvoice.totalAmountPaise || 0) + Number(safeInvoice.discountTotalPaise || 0)),
+      productDiscountTotalPaise: safeInvoice.productDiscountTotalPaise ?? 0,
+      overallDiscountMode: safeInvoice.overallDiscountMode || 'none',
+      overallDiscountValue: safeInvoice.overallDiscountValue ?? 0,
+      overallDiscountPaise: safeInvoice.overallDiscountPaise ?? 0,
+      discountTotalPaise: safeInvoice.discountTotalPaise ?? 0,
+      additionalDiscountPercent: safeInvoice.additionalDiscountPercent ?? 0,
+      discountReason: safeInvoice.discountReason,
+    },
     hsnTaxSummary: [...hsnGroups.values()],
     payments,
     dosageSummary: (safeInvoice.items || [])

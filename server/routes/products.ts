@@ -939,14 +939,14 @@ router.put('/:id', requireAnyAdmin, requirePermission('products:edit'), async (r
       req.body.mrp !== undefined;
 
     if (hasSellingFieldEdit) {
-      let propCashDisc =
+      let propCashDisc: number | undefined =
         req.body.cashSellingDiscountPercent !== undefined
           ? validateDiscountPercentField(req.body.cashSellingDiscountPercent, 'Cash Selling Disc %')
-          : beforeNorm.cashSellingDiscountPercent;
-      let propCreditDisc =
+          : (beforeNorm.cashSellingDiscountPercent ?? undefined);
+      let propCreditDisc: number | undefined =
         req.body.creditSellingDiscountPercent !== undefined
           ? validateDiscountPercentField(req.body.creditSellingDiscountPercent, 'Credit Selling Disc %')
-          : beforeNorm.creditSellingDiscountPercent;
+          : (beforeNorm.creditSellingDiscountPercent ?? undefined);
 
       let propCashPaise: number | undefined;
       let propCreditPaise: number | undefined;
@@ -956,8 +956,14 @@ router.put('/:id', requireAnyAdmin, requirePermission('products:edit'), async (r
         if (!effectiveProposedMrpPaise || effectiveProposedMrpPaise <= 0) {
           return res.status(400).json({ error: 'Positive MRP is required when calculating Cash/Credit selling rates', code: 'MISSING_MRP' });
         }
-        propCashPaise = computeSellingRateFromMrpDiscountPaise(effectiveProposedMrpPaise, propCashDisc);
-        propCreditPaise = computeSellingRateFromMrpDiscountPaise(effectiveProposedMrpPaise, propCreditDisc);
+        propCashPaise =
+          propCashDisc != null
+            ? computeSellingRateFromMrpDiscountPaise(effectiveProposedMrpPaise, propCashDisc)
+            : (beforeNorm.cashSellingRatePerPackagePaise ?? undefined);
+        propCreditPaise =
+          propCreditDisc != null
+            ? computeSellingRateFromMrpDiscountPaise(effectiveProposedMrpPaise, propCreditDisc)
+            : (beforeNorm.creditSellingRatePerPackagePaise ?? undefined);
         propSellPaise = propCashPaise;
       } else {
         propCashPaise =
@@ -1019,7 +1025,11 @@ router.put('/:id', requireAnyAdmin, requirePermission('products:edit'), async (r
           ...updates,
           gstRate: nextGstRate,
           mrpPaise: effectiveProposedMrpPaise,
-          gstInclusive: true,
+          gstInclusive: hasCashCreditDiscountEdit
+            ? true
+            : req.body.gstInclusive !== undefined
+              ? Boolean(req.body.gstInclusive)
+              : before.gstInclusive,
           cashSellingDiscountPercent: propCashDisc,
           cashSellingRatePaise: propCashPaise,
           creditSellingDiscountPercent: propCreditDisc,
@@ -1052,14 +1062,18 @@ router.put('/:id', requireAnyAdmin, requirePermission('products:edit'), async (r
           updates.mrp = reqMrpPaise != null ? fromPaise(reqMrpPaise) : undefined;
         }
         if (hasCashCreditDiscountEdit) {
-          updates.cashSellingDiscountPercent = propCashDisc;
-          updates.cashSellingRatePaise = propCashPaise;
-          updates.cashSellingRate = propCashPaise != null ? fromPaise(propCashPaise) : undefined;
-          updates.creditSellingDiscountPercent = propCreditDisc;
-          updates.creditSellingRatePaise = propCreditPaise;
-          updates.creditSellingRate = propCreditPaise != null ? fromPaise(propCreditPaise) : undefined;
-          updates.approvedSellingRatePaise = propCashPaise;
-          updates.approvedSellingRate = propCashPaise != null ? fromPaise(propCashPaise) : undefined;
+          if (propCashDisc !== undefined) updates.cashSellingDiscountPercent = propCashDisc;
+          if (propCashPaise !== undefined) {
+            updates.cashSellingRatePaise = propCashPaise;
+            updates.cashSellingRate = fromPaise(propCashPaise);
+            updates.approvedSellingRatePaise = propCashPaise;
+            updates.approvedSellingRate = fromPaise(propCashPaise);
+          }
+          if (propCreditDisc !== undefined) updates.creditSellingDiscountPercent = propCreditDisc;
+          if (propCreditPaise !== undefined) {
+            updates.creditSellingRatePaise = propCreditPaise;
+            updates.creditSellingRate = fromPaise(propCreditPaise);
+          }
         } else if (req.body.approvedSellingRate !== undefined) {
           updates.approvedSellingRatePaise = propSellPaise;
           updates.approvedSellingRate = propSellPaise != null ? fromPaise(propSellPaise) : undefined;

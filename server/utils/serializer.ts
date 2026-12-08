@@ -396,12 +396,16 @@ export function serializeInvoice(invoice: any, userRole?: string): any {
 
   if (!isFinancialAuthorized(userRole)) {
     delete doc.grossProfitPaise;
+    delete doc.preDiscountProfitPaise;
     delete doc.costOfGoodsPaise;
     delete doc.marginPercent;
+    delete doc.hasMissingCostBatches;
     if (Array.isArray(doc.items)) {
       doc.items = doc.items.map((item: any) => {
         const clean = { ...item };
         delete clean.costSnapshotPaise;
+        delete clean.costExclGstSnapshotPaise;
+        delete clean.hasMissingCostSnapshot;
         delete clean.unitCostPaise;
         delete clean.purchaseRatePaise;
         delete clean.landedCostPaise;
@@ -410,6 +414,7 @@ export function serializeInvoice(invoice: any, userRole?: string): any {
           clean.batchAllocations = clean.batchAllocations.map((alloc: any) => {
             const safeAlloc = { ...alloc };
             delete safeAlloc.unitCostPaise;
+            delete safeAlloc.purchaseRatePaise;
             return safeAlloc;
           });
         }

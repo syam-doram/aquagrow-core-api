@@ -116,19 +116,38 @@ router.get('/:id', requirePermission('sales:view'), async (req: any, res) => {
 
 router.post('/', requirePermission('sales:create'), async (req: any, res) => {
   try {
-    const { customerType, farmerId, walkInCustomer, customerAcknowledgement, cultureId, pondId, items, payment, idempotencyKey } = req.body;
-    const { invoice, payments, _idempotent } = await createSaleInvoice({
-      tenantId: req.user.tenantId || 'shop',
+    const {
       customerType,
+      billingMode,
       farmerId,
       walkInCustomer,
       customerAcknowledgement,
       cultureId,
       pondId,
       items,
+      overallDiscount,
+      discountReason,
+      discountApprovalId,
+      payment,
+      idempotencyKey,
+    } = req.body;
+    const { invoice, payments, _idempotent } = await createSaleInvoice({
+      tenantId: req.user.tenantId || 'shop',
+      customerType,
+      billingMode,
+      farmerId,
+      walkInCustomer,
+      customerAcknowledgement,
+      cultureId,
+      pondId,
+      items,
+      overallDiscount,
+      discountReason,
+      discountApprovalId,
       payment,
       idempotencyKey: idempotencyKey || req.headers['idempotency-key'],
       canOverrideDiscount: Boolean(req.userPermissions?.has('sales:discount:override')),
+      userRole: req.user?.role,
       createdBy: req.user.id,
     });
 
