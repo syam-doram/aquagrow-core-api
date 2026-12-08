@@ -186,6 +186,105 @@ router.get('/', requirePermission('products:view'), async (req: any, res) => {
   }
 });
 
+// ── GET / & PUT /shop-profile — Safe Shop GSTIN & Legal Header Configuration ───
+
+router.get('/shop-profile', requirePermission('products:view'), async (req: any, res) => {
+  try {
+    const doc = await CompanyMaster.findOne({ recordType: 'shop_entity', isActive: true }).lean();
+    if (!doc) {
+      return res.json({
+        configured: false,
+        recordType: 'shop_entity',
+        name: 'KAKATIYA AQUA NEEDS',
+        gstin: null,
+        isGstRegistered: false,
+      });
+    }
+    const serialized = serializeCompanyMaster(doc, req.user?.role);
+    res.json({
+      ...serialized,
+      configured: true,
+      isGstRegistered: Boolean(serialized?.gstin),
+    });
+  } catch (err) {
+    sendErpError(res, err, '[company shop-profile GET]');
+  }
+});
+
+router.put('/shop-profile', requireAnyAdmin, requireFinancialAccess, requirePermission('roles:manage'), async (req: any, res) => {
+  try {
+    const rawGstin = req.body?.gstin != null ? String(req.body.gstin).trim().toUpperCase() : '';
+    if (rawGstin && !/^[0-9]{2}[A-Z]{5}[0-9]{4}[A-Z]{1}[1-9A-Z]{1}Z[0-9A-Z]{1}$/.test(rawGstin)) {
+      return res.status(400).json({
+        error: 'Invalid Indian GSTIN format (expected 15-character GSTIN like 36ABCDE1234F1Z5).',
+        code: 'INVALID_GSTIN',
+      });
+    }
+    const normalizeAddressString = (val: any): string | undefined => {
+      if (val === undefined) return undefined;
+      if (val == null) return '';
+      if (typeof val === 'string') return val.trim();
+      if (typeof val === 'object') {
+        const parts = [val.line1, val.city, val.state, val.pincode]
+          .map((p) => (p != null ? String(p).trim() : ''))
+          .filter(Boolean);
+        return parts.join(', ');
+      }
+      return String(val).trim();
+    };
+    const existing: any = await CompanyMaster.findOne({ recordType: 'shop_entity', isActive: true });
+    const beforeObj = existing ? existing.toObject() : null;
+    const resolvedAddress = normalizeAddressString(req.body?.address);
+    const fields: Record<string, any> = {
+      recordType: 'shop_entity',
+      name: String(req.body?.name || existing?.name || 'KAKATIYA AQUA NEEDS').trim(),
+      legalName: req.body?.legalName !== undefined ? String(req.body.legalName).trim() : existing?.legalName,
+      gstin: req.body?.gstin !== undefined ? (rawGstin || undefined) : existing?.gstin,
+      stateCode: req.body?.stateCode !== undefined ? String(req.body.stateCode).trim() : (rawGstin ? rawGstin.slice(0, 2) : existing?.stateCode),
+      address: resolvedAddress !== undefined ? resolvedAddress : existing?.address,
+      phoneNumber: req.body?.phoneNumber !== undefined ? String(req.body.phoneNumber).trim() : existing?.phoneNumber,
+      email: req.body?.email !== undefined ? String(req.body.email).trim() : existing?.email,
+      isDefault: true,
+      isActive: true,
+    };
+
+    let saved: any;
+    if (existing) {
+      Object.assign(existing, fields);
+      if (req.body?.gstin !== undefined && !rawGstin) {
+        existing.gstin = undefined;
+      }
+      saved = await existing.save();
+    } else {
+      saved = await CompanyMaster.create({
+        ...fields,
+        tenantId: req.user.tenantId || 'shop',
+        code: 'SHOP_MAIN',
+        createdBy: req.user.id,
+      });
+    }
+
+    await logAudit({
+      tenantId: req.user.tenantId || 'shop',
+      action: existing ? 'SHOP_PROFILE_UPDATE' : 'SHOP_PROFILE_CREATE',
+      userId: req.user.id,
+      collection: 'companymasters',
+      documentId: saved._id,
+      before: beforeObj,
+      after: saved.toObject(),
+    });
+
+    const serialized = serializeCompanyMaster(saved, req.user?.role);
+    res.json({
+      ...serialized,
+      configured: true,
+      isGstRegistered: Boolean(serialized?.gstin),
+    });
+  } catch (err) {
+    sendErpError(res, err, '[company shop-profile PUT]');
+  }
+});
+
 router.get('/:id', requirePermission('products:view'), async (req: any, res) => {
   try {
     const company = await CompanyMaster.findById(req.params.id);

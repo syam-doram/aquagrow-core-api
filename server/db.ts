@@ -611,10 +611,10 @@ const ProductSchema = new mongoose.Schema({
   approvedSellingRate: { type: Number },     // Owner approved rate (₹)
   approvedSellingRatePaise: { type: Number, min: 0 },
   sellingDiscountPercent: { type: Number, default: 0, min: 0, max: 100 }, // % discount for farmer
-  cashSellingDiscountPercent: { type: Number, default: 0, min: 0, max: 100 },
+  cashSellingDiscountPercent: { type: Number, min: 0, max: 100 },
   cashSellingRate: { type: Number },
   cashSellingRatePaise: { type: Number, min: 0 },
-  creditSellingDiscountPercent: { type: Number, default: 0, min: 0, max: 100 },
+  creditSellingDiscountPercent: { type: Number, min: 0, max: 100 },
   creditSellingRate: { type: Number },
   creditSellingRatePaise: { type: Number, min: 0 },
   pendingPriceReview: {
@@ -760,6 +760,12 @@ const InvoiceSchema = new mongoose.Schema({
     hsnCode: { type: String },
     unit: { type: String },
     appliedRateMode: { type: String, enum: ['cash', 'credit'] },
+    packageType: { type: String },
+    packSize: { type: Number },
+    mrpPerPackagePaise: { type: Number, min: 0 },
+    approvedRatePaise: { type: Number, min: 0 },
+    sellingTaxBasis: { type: String, enum: ['inclusive', 'exclusive'] },
+    gstInclusive: { type: Boolean },
     usageInstructions: {
       purpose: { type: String },
       dosage: { type: String },
@@ -781,7 +787,15 @@ const InvoiceSchema = new mongoose.Schema({
     baseQuantity: { type: Number, min: 0.001 }, // baseStockUnit quantity deducted
     unitPrice: { type: Number, required: true, min: 0 }, // approved selling rate (₹)
     unitPricePaise: { type: Number, min: 0 },
+    finalUnitPricePaise: { type: Number, min: 0 },
     grossAmountPaise: { type: Number, min: 0 },
+    originalLineTotalPaise: { type: Number, min: 0 },
+    originalLineTaxablePaise: { type: Number, min: 0 },
+    originalLineGstPaise: { type: Number, min: 0 },
+    additionalDiscountMode: { type: String, enum: ['none', 'percent', 'amount'], default: 'none' },
+    additionalDiscountValue: { type: Number, default: 0, min: 0 },
+    productDiscountPaise: { type: Number, default: 0, min: 0 },
+    allocatedBillDiscountPaise: { type: Number, default: 0, min: 0 },
     discountPercent: { type: Number, default: 0, min: 0, max: 100 },
     discountAmountPaise: { type: Number, default: 0, min: 0 },
     taxableAmountPaise: { type: Number, min: 0 },
@@ -790,9 +804,26 @@ const InvoiceSchema = new mongoose.Schema({
     total: { type: Number, required: true, min: 0 },
     totalPaise: { type: Number, min: 0 },
     costSnapshotPaise: { type: Number, min: 0 }, // redacted for non-financial staff
+    costExclGstSnapshotPaise: { type: Number, min: 0 }, // redacted for non-financial staff
+    hasMissingCostSnapshot: { type: Boolean },
   }],
+  originalSubtotalPaise: { type: Number, min: 0 },
+  productDiscountTotalPaise: { type: Number, default: 0, min: 0 },
+  overallDiscountMode: { type: String, enum: ['none', 'percent', 'amount'], default: 'none' },
+  overallDiscountValue: { type: Number, default: 0, min: 0 },
+  overallDiscountPaise: { type: Number, default: 0, min: 0 },
   subtotalPaise: { type: Number, min: 0 },
   discountTotalPaise: { type: Number, default: 0, min: 0 },
+  additionalDiscountPercent: { type: Number, default: 0, min: 0, max: 100 },
+  discountReason: { type: String, trim: true },
+  discountApprovalId: { type: mongoose.Schema.Types.ObjectId, ref: 'DiscountApprovalRequest' },
+  discountApprovalStatus: {
+    type: String,
+    enum: ['not_required', 'within_limit', 'admin_approved', 'admin_override'],
+    default: 'not_required',
+  },
+  discountApprovedBy: { type: String },
+  discountApprovedByName: { type: String },
   gstTotalPaise: { type: Number, default: 0, min: 0 },
   totalAmount: { type: Number, required: true, min: 0 },
   totalAmountPaise: { type: Number, min: 0 },
@@ -801,7 +832,10 @@ const InvoiceSchema = new mongoose.Schema({
   creditAmount: { type: Number, default: 0, min: 0 },
   creditAmountPaise: { type: Number, default: 0, min: 0 },
   costOfGoodsPaise: { type: Number, min: 0 }, // redacted for non-financial staff
+  preDiscountProfitPaise: { type: Number },   // redacted for non-financial staff
   grossProfitPaise: { type: Number },         // redacted for non-financial staff
+  marginPercent: { type: Number },            // redacted for non-financial staff
+  hasMissingCostBatches: { type: Boolean },   // redacted for non-financial staff
   paymentMode: { type: String, enum: ['Cash', 'UPI', 'Bank', 'Credit', 'Mixed'] },
   billingMode: { type: String, enum: ['cash', 'credit'] },
   paymentStatus: { type: String, enum: ['unpaid', 'partial', 'paid', 'refunded', 'cancelled'], default: 'unpaid' },

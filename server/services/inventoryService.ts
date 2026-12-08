@@ -32,6 +32,7 @@ export interface BatchCandidate {
   landedCost?: number;
   purchaseRatePaise?: number;
   purchaseRate?: number;
+  gstPercent?: number;
   status: string;
 }
 
@@ -41,6 +42,8 @@ export interface BatchAllocationSlice {
   expiryDate?: Date;
   quantity: number;
   unitCostPaise: number;
+  purchaseRatePaise?: number;
+  gstPercent?: number;
 }
 
 export interface FefoPlanResult {
@@ -130,6 +133,8 @@ export function planFefoBatchAllocations(
       expiryDate: batch.expiryDate ? new Date(batch.expiryDate) : undefined,
       quantity: cleanTake,
       unitCostPaise: getBatchUnitCostPaise(batch),
+      purchaseRatePaise: batch.purchaseRatePaise != null ? Number(batch.purchaseRatePaise) : undefined,
+      gstPercent: batch.gstPercent != null ? Number(batch.gstPercent) : undefined,
     });
     remaining = Math.round((remaining - cleanTake) * 1_000_000) / 1_000_000;
   }

@@ -19,6 +19,7 @@ import {
   createSaleReturn,
   recordPaymentOrCreditCollection,
 } from '../services/billingService.js';
+import { previewBillingDraft } from '../services/discountService.js';
 import { logAudit } from '../utils/auditLog.js';
 import { sendErpError } from '../services/erpErrors.js';
 import {
@@ -590,6 +591,28 @@ router.get('/:id', requirePermission('sales:view'), async (req: any, res) => {
   }
 });
 
+// ── POST /preview — authoritative billing, discount & GST preview (profit restricted to financial admins) ─
+router.post('/preview', requirePermission('sales:view'), async (req: any, res) => {
+  try {
+    const { _internal: _omit, ...publicPreview } = await previewBillingDraft({
+      tenantId: req.user.tenantId || 'shop',
+      userId: req.user.id,
+      userRole: req.user.role,
+      canOverrideDiscount: Boolean(req.userPermissions?.has('sales:discount:override')),
+      billingMode: req.body?.billingMode,
+      customerType: req.body?.customerType,
+      farmerId: req.body?.farmerId,
+      items: req.body?.items || [],
+      overallDiscount: req.body?.overallDiscount,
+      discountReason: req.body?.discountReason,
+      discountApprovalId: req.body?.discountApprovalId,
+    });
+    res.json(publicPreview);
+  } catch (err) {
+    sendErpError(res, err, '[sales preview POST]');
+  }
+});
+
 // ── POST / — create bill atomically (FEFO + paise + idempotency + ledger) ─────
 router.post('/', requirePermission('sales:create'), async (req: any, res) => {
   try {
@@ -605,6 +628,9 @@ router.post('/', requirePermission('sales:create'), async (req: any, res) => {
       cultureId,
       pondId,
       items,
+      overallDiscount,
+      discountReason,
+      discountApprovalId,
       payment,
       idempotencyKey,
       pdfUrl,
@@ -622,9 +648,13 @@ router.post('/', requirePermission('sales:create'), async (req: any, res) => {
       cultureId,
       pondId,
       items,
+      overallDiscount,
+      discountReason,
+      discountApprovalId,
       payment,
       idempotencyKey: idempotencyKey || req.headers['idempotency-key'],
       canOverrideDiscount: Boolean(req.userPermissions?.has('sales:discount:override')),
+      userRole: req.user?.role,
       createdBy: req.user.id,
     });
 

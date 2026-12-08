@@ -21,6 +21,8 @@ import {
 } from '../middleware/auth.js';
 import { isFinancialAuthorized, serializePurchaseOrders } from '../utils/serializer.js';
 import { fromPaise, multiplyRatePaiseByQty, toPaise } from '../utils/money.js';
+import { CompanyMaster } from '../models/companyMaster.js';
+import { buildDiscountHistoryReport } from '../services/discountService.js';
 import { getFarmerApprovedLimitPaise, getFarmerOutstandingPaise } from '../services/farmerCreditService.js';
 import { computeInventoryValuationSummary } from '../services/inventoryService.js';
 import { baseQtyToPackages, computeBaseUnitsPerPackage, validateProductUnitConfig } from '../utils/packageConversion.js';
@@ -308,24 +310,41 @@ router.get('/profit', requireAnyAdmin, requireFinancialAccess, requirePermission
       status: { $ne: 'cancelled' },
     }).populate('items.productId', 'name purchaseRate purchaseRatePaise landedCostPerUnitPaise approvedSellingRate');
 
+    let billedTotalPaise = 0;
     let totalRevenuePaise = 0;
+    let totalOutputGstPaise = 0;
     let totalCostOfGoodsPaise = 0;
 
     for (const inv of invoices) {
-      totalRevenuePaise += (inv as any).totalAmountPaise ?? toPaise(inv.totalAmount || 0);
-      if ((inv as any).costOfGoodsPaise != null) {
-        totalCostOfGoodsPaise += (inv as any).costOfGoodsPaise;
-      } else {
-        for (const it of inv.items) {
-          const prod = it.productId as any;
-          if ((it as any).costSnapshotPaise != null) {
-            totalCostOfGoodsPaise += (it as any).costSnapshotPaise;
-          } else {
-            const qty = it.quantity || 0;
-            const unitCostPaise = prod?.landedCostPerUnitPaise ?? prod?.purchaseRatePaise ?? toPaise(prod?.purchaseRate || 0);
-            totalCostOfGoodsPaise += multiplyRatePaiseByQty(unitCostPaise, qty);
-          }
+      const invBilledP = (inv as any).totalAmountPaise ?? toPaise(inv.totalAmount || 0);
+      const invGstP = Number((inv as any).gstTotalPaise ?? 0);
+      const invNetRevP =
+        (inv as any).subtotalPaise != null ? Number((inv as any).subtotalPaise) : Math.max(0, invBilledP - invGstP);
+      billedTotalPaise += invBilledP;
+      totalOutputGstPaise += invGstP;
+      totalRevenuePaise += invNetRevP;
+
+      let lineCostSum = 0;
+      let hasLineCosts = false;
+      for (const it of inv.items || []) {
+        const prod = it.productId as any;
+        if ((it as any).costExclGstSnapshotPaise != null) {
+          lineCostSum += Number((it as any).costExclGstSnapshotPaise);
+          hasLineCosts = true;
+        } else if ((it as any).costSnapshotPaise != null) {
+          lineCostSum += Number((it as any).costSnapshotPaise);
+          hasLineCosts = true;
+        } else if (prod) {
+          const qty = it.baseQuantity ?? it.quantity ?? 0;
+          const unitCostPaise = prod?.landedCostPerUnitPaise ?? prod?.purchaseRatePaise ?? toPaise(prod?.purchaseRate || 0);
+          lineCostSum += multiplyRatePaiseByQty(unitCostPaise, qty);
+          hasLineCosts = true;
         }
+      }
+      if (hasLineCosts) {
+        totalCostOfGoodsPaise += lineCostSum;
+      } else if ((inv as any).costOfGoodsPaise != null) {
+        totalCostOfGoodsPaise += Number((inv as any).costOfGoodsPaise);
       }
     }
 
@@ -339,6 +358,8 @@ router.get('/profit', requireAnyAdmin, requireFinancialAccess, requirePermission
       totalRevenue: fromPaise(totalRevenuePaise),
       totalCostOfGoods: fromPaise(totalCostOfGoodsPaise),
       grossProfit: fromPaise(grossProfitPaise),
+      billedTotalPaise,
+      totalOutputGstPaise,
       totalRevenuePaise,
       totalCostOfGoodsPaise,
       grossProfitPaise,
@@ -740,20 +761,34 @@ router.get('/profit-by-product', requireAnyAdmin, requireFinancialAccess, requir
       for (const it of inv.items || []) {
         const prod = it.productId || {};
         const pid = String(prod._id || it.productId);
-        const revP = Number(it.totalPaise ?? toPaise(it.total || 0));
+        const lineBilledP = Number(it.totalPaise ?? toPaise(it.total || 0));
+        const lineGstP = Number(it.gstAmountPaise ?? 0);
+        const revP =
+          it.taxableAmountPaise != null
+            ? Number(it.taxableAmountPaise)
+            : Math.max(0, lineBilledP - lineGstP);
         const unitCostP = prod?.landedCostPerUnitPaise ?? prod?.purchaseRatePaise ?? 0;
-        const cogsP = it.costSnapshotPaise != null ? Number(it.costSnapshotPaise) : multiplyRatePaiseByQty(unitCostP, Number(it.quantity || 0));
+        const cogsP =
+          it.costExclGstSnapshotPaise != null
+            ? Number(it.costExclGstSnapshotPaise)
+            : it.costSnapshotPaise != null
+              ? Number(it.costSnapshotPaise)
+              : multiplyRatePaiseByQty(unitCostP, Number(it.baseQuantity ?? it.quantity ?? 0));
         const cur = byProd.get(pid) || {
           productId: pid,
           code: it.productCode || prod.code,
           name: it.productName || prod.name,
           company: prod.company,
           quantitySold: 0,
+          billedRevenuePaise: 0,
+          gstCollectedPaise: 0,
           revenuePaise: 0,
           costOfGoodsPaise: 0,
           grossProfitPaise: 0,
         };
         cur.quantitySold += Number(it.baseQuantity ?? it.quantity ?? 0);
+        cur.billedRevenuePaise += lineBilledP;
+        cur.gstCollectedPaise += lineGstP;
         cur.revenuePaise += revP;
         cur.costOfGoodsPaise += cogsP;
         cur.grossProfitPaise = cur.revenuePaise - cur.costOfGoodsPaise;
@@ -834,24 +869,36 @@ router.get(
         Supplier.find({ isActive: { $ne: false } }).select('currentBalancePaise').lean(),
       ]);
 
+      let grossBilledSalesPaise = 0;
+      let outputGstCollectedPaise = 0;
       let grossSalesPaise = 0;
       let cogsPaise = 0;
       for (const inv of invoices as any[]) {
-        grossSalesPaise += Number(inv.totalAmountPaise ?? toPaise(inv.totalAmount || 0));
+        const invBilledP = Number(inv.totalAmountPaise ?? toPaise(inv.totalAmount || 0));
+        const invGstP = Number(inv.gstTotalPaise ?? 0);
+        const invNetP =
+          inv.subtotalPaise != null ? Number(inv.subtotalPaise) : Math.max(0, invBilledP - invGstP);
+        grossBilledSalesPaise += invBilledP;
+        outputGstCollectedPaise += invGstP;
+        grossSalesPaise += invNetP;
         for (const it of inv.items || []) {
           const prod = it.productId || {};
           const unitCostP = prod.landedCostPerUnitPaise ?? prod.purchaseRatePaise ?? 0;
           cogsPaise +=
-            it.costSnapshotPaise != null
-              ? Number(it.costSnapshotPaise)
-              : multiplyRatePaiseByQty(unitCostP, Number(it.quantity || 0));
+            it.costExclGstSnapshotPaise != null
+              ? Number(it.costExclGstSnapshotPaise)
+              : it.costSnapshotPaise != null
+                ? Number(it.costSnapshotPaise)
+                : multiplyRatePaiseByQty(unitCostP, Number(it.baseQuantity ?? it.quantity ?? 0));
         }
       }
 
-      const returnsPaise = (returns as any[]).reduce(
-        (s, r) => s + Number(r.totalRefundPaise ?? toPaise(r.totalRefund || 0)),
-        0
-      );
+      const returnsPaise = (returns as any[]).reduce((s, r) => {
+        const totalRet = Number(r.totalRefundPaise ?? toPaise(r.totalRefund || 0));
+        const gstRet = Number(r.gstAdjustmentPaise ?? 0);
+        const netRet = r.subtotalRefundPaise != null ? Number(r.subtotalRefundPaise) : Math.max(0, totalRet - gstRet);
+        return s + netRet;
+      }, 0);
       const netRevenuePaise = Math.max(0, grossSalesPaise - returnsPaise);
       const grossProfitPaise = netRevenuePaise - cogsPaise;
 
@@ -901,6 +948,8 @@ router.get(
         from: range.fromStr,
         to: range.toStr,
         pnl: {
+          grossBilledSalesPaise,
+          outputGstCollectedPaise,
           grossSalesPaise,
           returnsPaise,
           netRevenuePaise,
@@ -1450,6 +1499,162 @@ router.get(
       });
     } catch (err) {
       sendErpError(res, err, '[reports/wholesale-analysis]');
+    }
+  }
+);
+
+// ── GET /gst-summary — Output GST, Input GST (Purchases) & HSN Slab Breakdown ─
+router.get(
+  '/gst-summary',
+  requireAnyAdmin,
+  requirePermission('finance:reports:view'),
+  async (req: any, res) => {
+    try {
+      const { fromStr, toStr, from, to } = parseDateWindow(req.query, 30);
+      const [invoices, returns, supplierInvoices, shopEntity] = await Promise.all([
+        Invoice.find({ createdAt: { $gte: from, $lte: to }, status: { $ne: 'cancelled' } }).lean(),
+        SaleReturn.find({ createdAt: { $gte: from, $lte: to }, refundStatus: { $ne: 'rejected' } }).lean(),
+        SupplierPurchaseInvoice.find({
+          receivedDate: { $gte: from, $lte: to },
+          reviewStatus: { $ne: 'rejected' },
+        }).lean(),
+        CompanyMaster.findOne({ recordType: 'shop_entity', isActive: true }).lean(),
+      ]);
+
+      let billedGrossSalesPaise = 0;
+      let taxableSalesPaise = 0;
+      let outputGstPaise = 0;
+      let discountTotalPaise = 0;
+      let inclusiveItemCount = 0;
+      let exclusiveItemCount = 0;
+
+      const hsnSlabMap = new Map<
+        string,
+        {
+          hsnCode: string;
+          gstPercent: number;
+          taxablePaise: number;
+          cgstPaise: number;
+          sgstPaise: number;
+          gstPaise: number;
+          totalPaise: number;
+          itemCount: number;
+        }
+      >();
+
+      for (const inv of invoices as any[]) {
+        const billedP = Number(inv.totalAmountPaise ?? toPaise(inv.totalAmount || 0));
+        const gstP = Number(inv.gstTotalPaise ?? 0);
+        const taxP = inv.subtotalPaise != null ? Number(inv.subtotalPaise) : Math.max(0, billedP - gstP);
+        billedGrossSalesPaise += billedP;
+        taxableSalesPaise += taxP;
+        outputGstPaise += gstP;
+        discountTotalPaise += Number(inv.discountTotalPaise || 0);
+
+        for (const it of inv.items || []) {
+          if (it.sellingTaxBasis === 'exclusive' || it.gstInclusive === false) {
+            exclusiveItemCount += 1;
+          } else {
+            inclusiveItemCount += 1;
+          }
+          const hsn = String(it.hsnCode || 'UNSPECIFIED');
+          const gstPct = Number(it.gstPercent || 0);
+          const key = `${hsn}|${gstPct}`;
+          const row = hsnSlabMap.get(key) || {
+            hsnCode: hsn,
+            gstPercent: gstPct,
+            taxablePaise: 0,
+            cgstPaise: 0,
+            sgstPaise: 0,
+            gstPaise: 0,
+            totalPaise: 0,
+            itemCount: 0,
+          };
+          const lTax = Number(it.taxableAmountPaise ?? 0);
+          const lGst = Number(it.gstAmountPaise ?? 0);
+          const lTot = Number(it.totalPaise ?? toPaise(it.total || 0));
+          const halfGst = Math.floor(lGst / 2);
+          row.taxablePaise += lTax > 0 || lGst === 0 ? lTax : Math.max(0, lTot - lGst);
+          row.gstPaise += lGst;
+          row.cgstPaise += halfGst;
+          row.sgstPaise += lGst - halfGst;
+          row.totalPaise += lTot;
+          row.itemCount += 1;
+          hsnSlabMap.set(key, row);
+        }
+      }
+
+      let returnTaxablePaise = 0;
+      let returnGstPaise = 0;
+      for (const ret of returns as any[]) {
+        const retTot = Number(ret.totalRefundPaise ?? toPaise(ret.totalRefund || 0));
+        const retGst = Number(ret.gstAdjustmentPaise ?? 0);
+        const retTax = ret.subtotalRefundPaise != null ? Number(ret.subtotalRefundPaise) : Math.max(0, retTot - retGst);
+        returnTaxablePaise += retTax;
+        returnGstPaise += retGst;
+      }
+
+      let inputTaxablePaise = 0;
+      let inputGstPaise = 0;
+      for (const sInv of supplierInvoices as any[]) {
+        inputTaxablePaise += Number(sInv.subtotalPaise || 0);
+        inputGstPaise += Number(sInv.gstTotalPaise || 0);
+      }
+
+      const netOutputTaxablePaise = taxableSalesPaise - returnTaxablePaise;
+      const netOutputGstPaise = outputGstPaise - returnGstPaise;
+      const halfNetOut = Math.floor(netOutputGstPaise / 2);
+
+      res.json({
+        from: fromStr,
+        to: toStr,
+        shopTaxProfile: {
+          name: (shopEntity as any)?.name || 'KAKATIYA AQUA NEEDS',
+          gstin: (shopEntity as any)?.gstin || null,
+          isGstRegistered: Boolean((shopEntity as any)?.gstin),
+        },
+        summary: {
+          invoiceCount: invoices.length,
+          returnCount: returns.length,
+          supplierInvoiceCount: supplierInvoices.length,
+          billedGrossSalesPaise,
+          discountTotalPaise,
+          taxableSalesPaise,
+          outputGstPaise,
+          outputCgstPaise: Math.floor(outputGstPaise / 2),
+          outputSgstPaise: outputGstPaise - Math.floor(outputGstPaise / 2),
+          returnTaxablePaise,
+          returnGstPaise,
+          netOutputTaxablePaise,
+          netOutputGstPaise,
+          netOutputCgstPaise: halfNetOut,
+          netOutputSgstPaise: netOutputGstPaise - halfNetOut,
+          inputTaxablePaise,
+          inputGstPaise,
+          netGstPayablePaise: netOutputGstPaise - inputGstPaise,
+          inclusiveItemCount,
+          exclusiveItemCount,
+        },
+        hsnSlabs: [...hsnSlabMap.values()].sort((a, b) => b.totalPaise - a.totalPaise),
+      });
+    } catch (err) {
+      sendErpError(res, err, '[reports/gst-summary]');
+    }
+  }
+);
+
+// ── GET /discount-history — Discount & Approval Governance Report ─────────────
+router.get(
+  '/discount-history',
+  requireAnyAdmin,
+  requirePermission('finance:reports:view'),
+  async (req: any, res) => {
+    try {
+      const report = await buildDiscountHistoryReport({ query: req.query, userRole: req.user?.role });
+      res.setHeader('X-Total-Count', String(report.total));
+      res.json(report);
+    } catch (err) {
+      sendErpError(res, err, '[reports/discount-history]');
     }
   }
 );

@@ -31,7 +31,8 @@ export const authLimiter = rateLimit({
 
 export const apiLimiter = rateLimit({
   windowMs: 60 * 1000,
-  max: 120,
+  // Allow multi-terminal shop counters + Admin SPAs behind one shop NAT IP without spurious 429s
+  max: 600,
   skip: () => process.env.NODE_ENV === 'test',
   message: { error: 'Rate limit exceeded.' },
   standardHeaders: true,

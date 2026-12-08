@@ -49,7 +49,7 @@ function parseDecimalToScaled(value: number | string, label = 'number'): { scale
 }
 
 /** Round BigInt numerator / denominator half-away-from-zero to safe integer number. */
-function divideBigIntHalfAway(numerator: bigint, denominator: bigint): number {
+export function divideBigIntHalfAway(numerator: bigint, denominator: bigint): number {
   if (denominator <= 0n) throw new RangeError('Denominator must be positive');
   const negative = numerator < 0n;
   const absNum = negative ? -numerator : numerator;
