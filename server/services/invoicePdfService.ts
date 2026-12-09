@@ -10,6 +10,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import PDFDocument from 'pdfkit';
+import { computeReceiptDisplaySummary, type ReceiptDisplaySummary } from './billingPricingEngine.js';
 import { buildInvoicePrintContract } from './billingService.js';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -334,10 +335,11 @@ export async function generateInvoicePdfBuffer(
       const duePaise = inv.creditAmountPaise ?? Math.round(Number(inv.creditAmount || 0) * 100);
       const payAmtLine = `Paid: ${fmtInrPaise(paidPaise)}   |   Due: ${fmtInrPaise(duePaise)}`;
 
+      const cardHeight = cultureLine ? 90 : 76;
       const boxStartY = y;
       doc.save();
-      doc.roundedRect(pageLeft, boxStartY, halfW, 74, 4).fillAndStroke('#f8fafc', '#cbd5e1');
-      doc.roundedRect(rightX, boxStartY, halfW, 74, 4).fillAndStroke('#f8fafc', '#cbd5e1');
+      doc.roundedRect(pageLeft, boxStartY, halfW, cardHeight, 4).fillAndStroke('#f8fafc', '#cbd5e1');
+      doc.roundedRect(rightX, boxStartY, halfW, cardHeight, 4).fillAndStroke('#f8fafc', '#cbd5e1');
       doc.restore();
 
       drawMixedText(doc, 'CUSTOMER DETAILS / వినియోగదారు వివరాలు', pageLeft + 8, boxStartY + 6, {
@@ -365,19 +367,32 @@ export async function generateInvoicePdfBuffer(
       py += drawMixedText(doc, payStatLine, rightX + 8, py, { width: halfW - 16, fontSize: 8.2, color: '#334155' }) + 2;
       drawMixedText(doc, payAmtLine, rightX + 8, py, { width: halfW - 16, bold: true, fontSize: 8.8, color: '#065f46' });
 
-      y = boxStartY + 86;
+      y = boxStartY + cardHeight + 10;
 
-      // ── Items Table ────────────────────────────────────────────────────────
-      const cols = [
-        { label: '#', x: pageLeft, w: 18, align: 'left' as const },
-        { label: 'Product / HSN / Batch', x: pageLeft + 20, w: 170, align: 'left' as const },
-        { label: 'Qty', x: pageLeft + 194, w: 50, align: 'right' as const },
-        { label: 'MRP', x: pageLeft + 248, w: 52, align: 'right' as const },
-        { label: 'Rate', x: pageLeft + 304, w: 62, align: 'right' as const },
-        { label: 'Disc', x: pageLeft + 370, w: 46, align: 'right' as const },
-        { label: 'GST', x: pageLeft + 420, w: 48, align: 'right' as const },
-        { label: 'Total', x: pageLeft + 472, w: pageWidth - 472, align: 'right' as const },
-      ];
+      // ── Items Table (matches latest Print / PDF layout: no MRP, no separate GST col, conditional Addl Disc) ──
+      const receiptSummary: ReceiptDisplaySummary =
+        contract.receiptSummary || computeReceiptDisplaySummary(inv, contract.discountSummary);
+      const showAddlDiscCol = receiptSummary.hasAnyProductDiscount;
+
+      const cols = showAddlDiscCol
+        ? [
+            { key: 'idx', label: '#', x: pageLeft, w: 18, align: 'left' as const },
+            { key: 'product', label: 'Product / Batch', x: pageLeft + 20, w: 182, align: 'left' as const },
+            { key: 'hsn', label: 'HSN', x: pageLeft + 204, w: 56, align: 'left' as const },
+            { key: 'qty', label: 'Qty', x: pageLeft + 262, w: 56, align: 'right' as const },
+            { key: 'rate', label: 'Approved Rate', x: pageLeft + 320, w: 74, align: 'right' as const },
+            { key: 'disc', label: 'Addl Disc', x: pageLeft + 396, w: 58, align: 'right' as const },
+            { key: 'total', label: 'Total', x: pageLeft + 456, w: pageWidth - 456, align: 'right' as const },
+          ]
+        : [
+            { key: 'idx', label: '#', x: pageLeft, w: 18, align: 'left' as const },
+            { key: 'product', label: 'Product / Batch', x: pageLeft + 20, w: 222, align: 'left' as const },
+            { key: 'hsn', label: 'HSN', x: pageLeft + 244, w: 60, align: 'left' as const },
+            { key: 'qty', label: 'Qty', x: pageLeft + 306, w: 62, align: 'right' as const },
+            { key: 'rate', label: 'Approved Rate', x: pageLeft + 370, w: 78, align: 'right' as const },
+            { key: 'total', label: 'Total', x: pageLeft + 450, w: pageWidth - 450, align: 'right' as const },
+          ];
+      const colByKey = Object.fromEntries(cols.map((c) => [c.key, c])) as Record<string, (typeof cols)[number]>;
 
       const drawTableHeader = (hdrY: number) => {
         doc.save();
@@ -396,19 +411,31 @@ export async function generateInvoicePdfBuffer(
       };
 
       y = drawTableHeader(y);
-      const items: any[] = Array.isArray(inv.items) ? inv.items : [];
 
-      items.forEach((it, idx) => {
+      receiptSummary.lines.forEach((lineEntry, idx) => {
+        const it = lineEntry.item || {};
         const prodTitle = String(it.productName || it.productId?.name || 'Item');
         const hsnText = String(it.hsnCode || it.productId?.hsnCode || '—');
-        const batchText = it.batchNumber || (Array.isArray(it.batchAllocations) ? it.batchAllocations.map((b: any) => b.batchNumber).filter(Boolean).join(', ') : '');
-        const subMeta = `HSN: ${hsnText}${batchText ? ` · Batch: ${batchText}` : ''}`;
+        const batchText =
+          it.batchNumber ||
+          (Array.isArray(it.batchAllocations)
+            ? it.batchAllocations.map((b: any) => b.batchNumber).filter(Boolean).join(', ')
+            : '');
+        const subMeta = [
+          it.productCode ? String(it.productCode) : '',
+          batchText ? `Batch: ${batchText}` : '',
+        ]
+          .filter(Boolean)
+          .join(' · ');
 
-        doc.font(splitScriptRuns(prodTitle).some((r) => r.script === 'te') ? 'NotoTEBold' : 'NotoENBold').fontSize(8.5);
-        const hTitle = doc.heightOfString(prodTitle, { width: cols[1].w - 4 });
-        doc.font('NotoEN').fontSize(7.2);
-        const hMeta = doc.heightOfString(subMeta, { width: cols[1].w - 4 });
-        const rowHeight = Math.max(26, hTitle + hMeta + 8);
+        doc.font(splitScriptRuns(prodTitle).some((r) => r.script === 'te') ? 'NotoTEBold' : 'NotoENBold').fontSize(8.3);
+        const hTitle = doc.heightOfString(prodTitle, { width: colByKey.product.w - 4 });
+        let hMeta = 0;
+        if (subMeta) {
+          doc.font('NotoEN').fontSize(7);
+          hMeta = doc.heightOfString(subMeta, { width: colByKey.product.w - 4 });
+        }
+        const rowHeight = Math.max(28, hTitle + hMeta + 10);
 
         if (y + rowHeight > pageBottom - 120) {
           doc.addPage();
@@ -422,61 +449,68 @@ export async function generateInvoicePdfBuffer(
           doc.restore();
         }
 
-        drawMixedText(doc, String(idx + 1), cols[0].x + 2, y + 3, { width: cols[0].w - 4, fontSize: 8 });
-        const titleUsed = drawMixedText(doc, prodTitle, cols[1].x + 2, y + 3, { width: cols[1].w - 4, bold: true, fontSize: 8.3 });
-        drawMixedText(doc, subMeta, cols[1].x + 2, y + 3 + Math.max(10, titleUsed), {
-          width: cols[1].w - 4,
-          fontSize: 7,
-          color: '#475569',
-        });
-
-        drawMixedText(doc, `${it.quantity} ${it.unit || 'unit'}`, cols[2].x + 2, y + 3, {
-          width: cols[2].w - 4,
-          align: 'right',
+        drawMixedText(doc, String(idx + 1), colByKey.idx.x + 2, y + 3, {
+          width: colByKey.idx.w - 4,
           fontSize: 8,
         });
-        drawMixedText(doc, it.mrpPerPackagePaise ? fmtInrPaise(it.mrpPerPackagePaise) : '—', cols[3].x + 2, y + 3, {
-          width: cols[3].w - 4,
+        const titleUsed = drawMixedText(doc, prodTitle, colByKey.product.x + 2, y + 3, {
+          width: colByKey.product.w - 4,
+          bold: true,
+          fontSize: 8.3,
+        });
+        if (subMeta) {
+          drawMixedText(doc, subMeta, colByKey.product.x + 2, y + 3 + Math.max(10, titleUsed), {
+            width: colByKey.product.w - 4,
+            fontSize: 7,
+            color: '#475569',
+          });
+        }
+
+        drawMixedText(doc, hsnText, colByKey.hsn.x + 2, y + 3, {
+          width: colByKey.hsn.w - 4,
+          align: 'left',
+          fontSize: 7.8,
+          color: '#334155',
+        });
+
+        drawMixedText(doc, `${it.quantity} ${it.unit || 'unit'}`, colByKey.qty.x + 2, y + 3, {
+          width: colByKey.qty.w - 4,
           align: 'right',
           fontSize: 8,
         });
 
         const ratePaise = it.approvedRatePaise ?? it.unitPricePaise ?? Math.round(Number(it.unitPrice || 0) * 100);
-        const basisLabel = it.sellingTaxBasis === 'exclusive' || it.gstInclusive === false ? 'Excl.' : 'Incl.';
-        drawMixedText(doc, fmtInrPaise(ratePaise), cols[4].x + 2, y + 3, {
-          width: cols[4].w - 4,
+        const basisLabel = it.sellingTaxBasis === 'exclusive' || it.gstInclusive === false ? 'Excl. GST' : 'Incl. GST';
+        const gstPct = it.gstPercent ?? 0;
+        drawMixedText(doc, fmtInrPaise(ratePaise), colByKey.rate.x + 2, y + 3, {
+          width: colByKey.rate.w - 4,
           align: 'right',
           fontSize: 8,
         });
-        drawMixedText(doc, basisLabel, cols[4].x + 2, y + 13, {
-          width: cols[4].w - 4,
+        drawMixedText(doc, `${gstPct}% ${basisLabel}`, colByKey.rate.x + 2, y + 13, {
+          width: colByKey.rate.w - 4,
           align: 'right',
           fontSize: 6.8,
           color: '#64748b',
         });
 
-        drawMixedText(doc, (it.discountAmountPaise || 0) > 0 ? `-${fmtInrPaise(it.discountAmountPaise)}` : '—', cols[5].x + 2, y + 3, {
-          width: cols[5].w - 4,
-          align: 'right',
-          fontSize: 8,
-          color: (it.discountAmountPaise || 0) > 0 ? '#b45309' : '#64748b',
-        });
+        if (showAddlDiscCol && colByKey.disc) {
+          drawMixedText(
+            doc,
+            lineEntry.productDiscPaise > 0 ? `-${fmtInrPaise(lineEntry.productDiscPaise)}` : '—',
+            colByKey.disc.x + 2,
+            y + 3,
+            {
+              width: colByKey.disc.w - 4,
+              align: 'right',
+              fontSize: 8,
+              color: lineEntry.productDiscPaise > 0 ? '#b45309' : '#64748b',
+            }
+          );
+        }
 
-        drawMixedText(doc, `${it.gstPercent ?? 0}%`, cols[6].x + 2, y + 3, {
-          width: cols[6].w - 4,
-          align: 'right',
-          fontSize: 8,
-        });
-        drawMixedText(doc, fmtInrPaise(it.gstAmountPaise ?? 0), cols[6].x + 2, y + 13, {
-          width: cols[6].w - 4,
-          align: 'right',
-          fontSize: 6.8,
-          color: '#64748b',
-        });
-
-        const lineTotalPaise = it.totalPaise ?? Math.round(Number(it.total || 0) * 100);
-        drawMixedText(doc, fmtInrPaise(lineTotalPaise), cols[7].x + 2, y + 3, {
-          width: cols[7].w - 4,
+        drawMixedText(doc, fmtInrPaise(lineEntry.displayTotalPaise), colByKey.total.x + 2, y + 3, {
+          width: colByKey.total.w - 4,
           align: 'right',
           bold: true,
           fontSize: 8.5,
@@ -493,37 +527,15 @@ export async function generateInvoicePdfBuffer(
         y = 34;
       }
 
-      // ── HSN Summary (Left) & Totals Box (Right) ────────────────────────────
-      const dSum = contract.discountSummary || {};
-      const discTotalP = Number(inv.discountTotalPaise ?? dSum.discountTotalPaise ?? 0);
-      const grandTotalP = Number(inv.totalAmountPaise ?? Math.round(Number(inv.totalAmount || 0) * 100));
+      // ── Notes (Left) & Totals Box (Right) — matches Print / PDF summary ────
       const taxableP = Number(inv.subtotalPaise ?? Math.round(Number(inv.subtotal || 0) * 100));
       const gstTotalP = Number(inv.gstTotalPaise ?? Math.round(Number(inv.gstTotal || 0) * 100));
+      const hasGst = gstTotalP > 0;
 
       const leftBlockW = 290;
-      let hsnEndY = y;
-      if (gstTotalP > 0 && Array.isArray(contract.hsnTaxSummary) && contract.hsnTaxSummary.length > 0) {
-        drawMixedText(doc, 'HSN / GST BREAKUP (CGST + SGST)', pageLeft, hsnEndY, {
-          width: leftBlockW,
-          bold: true,
-          fontSize: 7.8,
-          color: '#334155',
-        });
-        hsnEndY += 12;
-        for (const h of contract.hsnTaxSummary) {
-          drawMixedText(
-            doc,
-            `HSN ${h.hsnCode} (${h.gstPercent}%): Taxable ${fmtInrPaise(h.taxablePaise)} | CGST ${fmtInrPaise(h.cgstPaise)} + SGST ${fmtInrPaise(h.sgstPaise)}`,
-            pageLeft,
-            hsnEndY,
-            { width: leftBlockW, fontSize: 7.5, color: '#475569' }
-          );
-          hsnEndY += 11;
-        }
-      }
+      let notesEndY = y;
       if (inv.discountReason) {
-        hsnEndY += 4;
-        hsnEndY += drawMixedText(doc, `Discount Note: ${inv.discountReason}`, pageLeft, hsnEndY, {
+        notesEndY += drawMixedText(doc, `Discount Note: ${inv.discountReason}`, pageLeft, notesEndY, {
           width: leftBlockW,
           fontSize: 7.8,
           color: '#b45309',
@@ -539,24 +551,31 @@ export async function generateInvoicePdfBuffer(
         ty += opts.bold ? 16 : 13;
       };
 
-      if (discTotalP > 0) {
-        const origSub = inv.originalSubtotalPaise ?? dSum.originalSubtotalPaise ?? grandTotalP + discTotalP;
-        drawTotalRow('Original Subtotal', fmtInrPaise(origSub));
-        if ((inv.productDiscountTotalPaise || 0) > 0) {
-          drawTotalRow('Product Discount', `-${fmtInrPaise(inv.productDiscountTotalPaise)}`, { color: '#b45309' });
+      if (receiptSummary.billDiscountPaise > 0) {
+        drawTotalRow('Subtotal', fmtInrPaise(receiptSummary.itemsSubtotalPaise));
+        drawTotalRow('Discount', `-${fmtInrPaise(receiptSummary.billDiscountPaise)}`, { color: '#b45309' });
+        doc.moveTo(totX, ty).lineTo(totX + totW, ty).lineWidth(1).strokeColor('#0f172a').stroke();
+        ty += 5;
+        drawTotalRow('Grand Total / మొత్తం', fmtInrPaise(receiptSummary.grandTotalPaise), { bold: true, color: '#065f46' });
+        if (hasGst) {
+          drawMixedText(
+            doc,
+            `Taxable: ${fmtInrPaise(taxableP)} · GST: ${fmtInrPaise(gstTotalP)}`,
+            totX,
+            ty,
+            { width: totW, align: 'right', fontSize: 7.4, color: '#64748b' }
+          );
+          ty += 12;
         }
-        if ((inv.overallDiscountPaise || 0) > 0) {
-          drawTotalRow('Bill Discount', `-${fmtInrPaise(inv.overallDiscountPaise)}`, { color: '#b45309' });
-        }
-        drawTotalRow('Total Saved', `-${fmtInrPaise(discTotalP)}`, { bold: true, color: '#b45309' });
+      } else {
+        drawTotalRow('Taxable Value', fmtInrPaise(taxableP));
+        drawTotalRow('GST Total', fmtInrPaise(gstTotalP));
+        doc.moveTo(totX, ty).lineTo(totX + totW, ty).lineWidth(1).strokeColor('#0f172a').stroke();
+        ty += 5;
+        drawTotalRow('Grand Total / మొత్తం', fmtInrPaise(receiptSummary.grandTotalPaise), { bold: true, color: '#065f46' });
       }
-      drawTotalRow('Taxable Value', fmtInrPaise(taxableP));
-      drawTotalRow('Total GST', fmtInrPaise(gstTotalP));
-      doc.moveTo(totX, ty).lineTo(totX + totW, ty).lineWidth(1).strokeColor('#0f172a').stroke();
-      ty += 5;
-      drawTotalRow('Grand Total / మొత్తం', fmtInrPaise(grandTotalP), { bold: true, color: '#065f46' });
 
-      y = Math.max(hsnEndY, ty) + 10;
+      y = Math.max(notesEndY, ty) + 10;
 
       // ── Approved Usage Instructions (EN + Telugu safe) ──────────────────────
       const dosages: any[] = Array.isArray(contract.dosageSummary) ? contract.dosageSummary : [];

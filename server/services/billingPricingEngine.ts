@@ -5,6 +5,7 @@ import {
   computeLinePricingPaise,
   computeProfitMetricsPaise,
   convertTaxBasisPaise,
+  divideBigIntHalfAway,
   fromPaise,
   multiplyRatePaiseByQty,
   toPaise,
@@ -665,5 +666,137 @@ export function computeAccountingInvoiceProfit(params: {
     postDiscountProfitPaise: postDiscountMetrics.grossProfitPaise,
     postDiscountMarginPercent: postDiscountMetrics.profitMarginPercent,
     belowCost: !hasMissingCostBatches && postDiscountMetrics.grossProfitPaise < 0,
+  };
+}
+
+export interface ReceiptDisplayLine {
+  item: any;
+  productDiscPaise: number;
+  billAllocPaise: number;
+  displayTotalPaise: number;
+  displayTaxablePaise: number;
+  displayGstPaise: number;
+}
+
+export interface ReceiptDisplaySummary {
+  lines: ReceiptDisplayLine[];
+  hasAnyProductDiscount: boolean;
+  itemsSubtotalPaise: number;
+  billDiscountPaise: number;
+  grandTotalPaise: number;
+}
+
+/**
+ * Computes consistent customer-facing receipt line & summary totals matching Print / PDF / WhatsApp.
+ * Separates product-specific additional discounts from pro-rata overall bill discounts so the
+ * overall bill discount is shown cleanly in the summary and never deducted twice.
+ */
+export function computeReceiptDisplaySummary(invoice: any, discountSummary?: any): ReceiptDisplaySummary {
+  const items: any[] = Array.isArray(invoice?.items) ? invoice.items : [];
+  const dSum = discountSummary || {};
+  const totalDiscPaise = Math.max(0, Math.round(Number(invoice?.discountTotalPaise ?? dSum.discountTotalPaise ?? 0)));
+  const explicitProdTotal = invoice?.productDiscountTotalPaise ?? dSum.productDiscountTotalPaise;
+  const explicitOverall = invoice?.overallDiscountPaise ?? dSum.overallDiscountPaise;
+
+  const productDiscTotal = explicitProdTotal != null ? Math.max(0, Math.round(Number(explicitProdTotal))) : 0;
+  const overallDisc =
+    explicitOverall != null
+      ? Math.max(0, Math.round(Number(explicitOverall)))
+      : productDiscTotal === 0 && totalDiscPaise > 0
+        ? totalDiscPaise
+        : 0;
+
+  const lines: ReceiptDisplayLine[] = items.map((it) => {
+    const rawLineDisc = Math.max(0, Math.round(Number(it?.discountAmountPaise ?? 0)));
+    const rawLineTotal = Math.max(
+      0,
+      Math.round(Number(it?.totalPaise ?? Math.round(Number(it?.total ?? 0) * 100)))
+    );
+
+    let productDiscPaise = 0;
+    let billAllocPaise = 0;
+
+    if (it?.productDiscountPaise != null || it?.allocatedBillDiscountPaise != null) {
+      productDiscPaise = Math.max(0, Math.round(Number(it?.productDiscountPaise ?? 0)));
+      billAllocPaise = Math.max(0, Math.round(Number(it?.allocatedBillDiscountPaise ?? 0)));
+      if (it?.productDiscountPaise == null && it?.allocatedBillDiscountPaise != null) {
+        productDiscPaise = Math.max(0, rawLineDisc - billAllocPaise);
+      } else if (it?.allocatedBillDiscountPaise == null && it?.productDiscountPaise != null) {
+        billAllocPaise = Math.max(0, rawLineDisc - productDiscPaise);
+      }
+    } else if (productDiscTotal === 0 && overallDisc > 0) {
+      productDiscPaise = 0;
+      billAllocPaise = rawLineDisc;
+    } else if (overallDisc === 0) {
+      productDiscPaise = rawLineDisc;
+      billAllocPaise = 0;
+    } else {
+      const gstPct = Math.max(0, Number(it?.gstPercent ?? 0));
+      if (it?.discountMode === 'amount' && Number(it?.discountAmount || 0) > 0) {
+        const enteredPaise = Math.round(Number(it.discountAmount) * 100);
+        const isExclusive = it?.sellingTaxBasis === 'exclusive' || it?.gstInclusive === false;
+        const inclReduction =
+          isExclusive && gstPct > 0
+            ? convertTaxBasisPaise(enteredPaise, gstPct, 'exclusive', 'inclusive')
+            : enteredPaise;
+        productDiscPaise = Math.min(rawLineDisc, inclReduction);
+      } else if (
+        it?.discountMode === 'percent' &&
+        Number(it?.discountPercent || 0) > 0 &&
+        it?.originalTotalPaise != null
+      ) {
+        const origPaise = Math.max(0, Math.round(Number(it.originalTotalPaise)));
+        const discScaled = BigInt(Math.round(Number(it.discountPercent) * 100));
+        productDiscPaise = Math.min(rawLineDisc, divideBigIntHalfAway(BigInt(origPaise) * discScaled, 10000n));
+      } else {
+        productDiscPaise = 0;
+      }
+      billAllocPaise = Math.max(0, rawLineDisc - productDiscPaise);
+    }
+
+    const displayTotalPaise =
+      it?.originalTotalPaise != null && productDiscPaise === 0
+        ? Math.max(0, Math.round(Number(it.originalTotalPaise)))
+        : rawLineTotal + billAllocPaise;
+
+    let displayTaxablePaise = displayTotalPaise;
+    let displayGstPaise = 0;
+    const gstPct = Math.max(0, Number(it?.gstPercent ?? 0));
+
+    if (billAllocPaise === 0 && it?.taxableAmountPaise != null && it?.gstAmountPaise != null) {
+      displayTaxablePaise = Math.max(0, Math.round(Number(it.taxableAmountPaise)));
+      displayGstPaise = Math.max(0, Math.round(Number(it.gstAmountPaise)));
+    } else if (productDiscPaise === 0 && it?.originalTaxablePaise != null && it?.originalGstPaise != null) {
+      displayTaxablePaise = Math.max(0, Math.round(Number(it.originalTaxablePaise)));
+      displayGstPaise = Math.max(0, Math.round(Number(it.originalGstPaise)));
+    } else if (gstPct > 0 && displayTotalPaise > 0) {
+      displayTaxablePaise = convertTaxBasisPaise(displayTotalPaise, gstPct, 'inclusive', 'exclusive');
+      displayGstPaise = displayTotalPaise - displayTaxablePaise;
+    }
+
+    return {
+      item: it,
+      productDiscPaise,
+      billAllocPaise,
+      displayTotalPaise,
+      displayTaxablePaise,
+      displayGstPaise,
+    };
+  });
+
+  const hasAnyProductDiscount = lines.some((l) => l.productDiscPaise > 0);
+  const itemsSubtotalPaise = lines.reduce((sum, l) => sum + l.displayTotalPaise, 0);
+  const grandTotalPaise =
+    invoice?.totalAmountPaise != null
+      ? Math.max(0, Math.round(Number(invoice.totalAmountPaise)))
+      : Math.max(0, Math.round(Number(invoice?.totalAmount || 0) * 100));
+  const billDiscountPaise = overallDisc > 0 ? overallDisc : Math.max(0, itemsSubtotalPaise - grandTotalPaise);
+
+  return {
+    lines,
+    hasAnyProductDiscount,
+    itemsSubtotalPaise,
+    billDiscountPaise,
+    grandTotalPaise,
   };
 }
