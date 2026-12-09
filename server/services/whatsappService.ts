@@ -21,9 +21,13 @@ import {
   WhatsAppWebhookEvent,
 } from '../models/whatsapp.js';
 import { fromPaise } from '../utils/money.js';
-import { generateInvoicePdfBuffer } from './invoicePdfService.js';
+import { generateInvoicePdfBuffer, generateSandboxTestPdfBuffer } from './invoicePdfService.js';
 
 const DEFAULT_GRAPH_VERSION = 'v22.0';
+export const SANDBOX_TEST_PHONE_NUMBER_ID = '1492104770655248';
+export const SANDBOX_TEST_WABA_ID = '4793462374314104';
+export const SANDBOX_ALLOWED_RECIPIENT = '917382279533';
+export const INVOICE_TEMPLATE_EXPECTED_BODY_PARAMS = 7;
 const ACTIVE_OR_SENT_STATUSES: WhatsAppMessageStatus[] = [
   'queued',
   'dispatching',
@@ -73,8 +77,41 @@ export function getWhatsAppRuntimeConfig() {
     graphVersion,
     envTemplateName,
     envTemplateLang,
+    appId: String(process.env.WHATSAPP_APP_ID || '').trim(),
     configured: Boolean(token && phoneNumberId),
   };
+}
+
+export function explainMetaError(code?: string | number | null, httpStatus?: number, rawMsg?: string) {
+  const c = code != null && String(code).trim() !== '' ? String(code).trim() : '';
+  const hints: Record<string, string> = {
+    '190': 'System User token is invalid, expired, or revoked. Generate a permanent token in Meta Business Settings and update Render WHATSAPP_API_TOKEN.',
+    '10': 'Missing asset permission. Assign the WABA & Test Phone Number to this System User with Full Control.',
+    '200': 'Missing permission (whatsapp_business_messaging / whatsapp_business_management) on the token.',
+    '100': 'Invalid Meta Graph API parameter, Phone Number ID, or WABA ID.',
+    '131030': 'Recipient phone +917382279533 is not in the Meta Sandbox allowed recipient list.',
+    '131026': 'Recipient WhatsApp number undeliverable or blocked.',
+    '132000': 'Template body parameter count does not match the approved Meta template definition.',
+    '132001': 'Template does not exist or is not APPROVED yet on this WABA.',
+    '132005': 'Template parameter text exceeds Meta limit or formatting rules.',
+    '132012': 'Template header mismatch (invoice templates must use HEADER format DOCUMENT).',
+    '133010': 'WhatsApp Business phone account not registered for Cloud API.',
+  };
+  return {
+    metaErrorCode: c || (httpStatus ? String(httpStatus) : undefined),
+    message: String(rawMsg || (httpStatus ? `Meta Graph API returned HTTP ${httpStatus}` : 'Meta API request failed')).slice(0, 300),
+    actionableHint: hints[c] || (httpStatus === 401 || httpStatus === 403 ? hints['190'] : undefined),
+  };
+}
+
+function countMetaBodyParams(bodyText?: string): number {
+  const matches = String(bodyText || '').match(/\{\{(\d+)\}\}/g) || [];
+  let maxIdx = 0;
+  for (const m of matches) {
+    const n = Number(m.replace(/\D/g, ''));
+    if (n > maxIdx) maxIdx = n;
+  }
+  return maxIdx;
 }
 
 export function maskIdentifier(id?: string): string | null {
@@ -223,6 +260,9 @@ export interface ShopWhatsAppSettingsDTO {
   utilityTemplateName: string;
   utilityTemplateLanguage: string;
   utilityTemplateApproved: boolean;
+  metaTemplateStatus?: string;
+  metaTokenStatus?: string;
+  metaLastCheckedAt?: string | Date | null;
   useDocumentCswFallback: boolean;
   expiryAlerts: {
     enabled: boolean;
@@ -262,13 +302,48 @@ export class WhatsAppService {
       configured: cfg.configured,
       provider: cfg.configured ? 'meta_cloud_api' : 'not_configured',
       providerName: cfg.configured ? `Meta WhatsApp Cloud API (${cfg.graphVersion})` : 'Manual Share Only',
-      status: cfg.configured ? 'connected' : 'not_configured',
+      status: cfg.configured ? 'configured_not_checked' : 'not_configured',
+      metaTokenStatus: cfg.configured ? 'not_checked' : 'unconfigured',
       graphVersion: cfg.graphVersion,
       phoneNumberIdMasked: maskIdentifier(cfg.phoneNumberId),
       wabaIdMasked: maskIdentifier(cfg.wabaId),
+      isSandboxPhoneId: cfg.phoneNumberId === SANDBOX_TEST_PHONE_NUMBER_ID,
+      isSandboxWabaId: cfg.wabaId === SANDBOX_TEST_WABA_ID,
       webhookVerifyTokenConfigured: Boolean(cfg.verifyToken),
       webhookAppSecretConfigured: Boolean(cfg.appSecret),
       defaultTemplateConfigured: Boolean(cfg.envTemplateName),
+    };
+  }
+
+  static async getSafeConfigSummaryWithDbState() {
+    const base = this.getSafeConfigSummary();
+    const canQuery =
+      mongoose.connection.readyState === 1 ||
+      WhatsAppAlertSetting.findOne !== mongoose.Model.findOne;
+    const globalDoc: any = canQuery
+      ? await WhatsAppAlertSetting.findOne({ alertType: 'whatsapp_global' }).lean().catch(() => null)
+      : null;
+    const metaTokenStatus = !base.configured
+      ? 'unconfigured'
+      : (globalDoc?.metaTokenStatus || 'not_checked');
+    const resolvedStatus = !base.configured
+      ? 'not_configured'
+      : metaTokenStatus === 'verified'
+        ? 'verified'
+        : metaTokenStatus === 'auth_failed'
+          ? 'auth_failed'
+          : 'configured_not_checked';
+
+    return {
+      ...base,
+      status: resolvedStatus,
+      metaTokenStatus,
+      metaLastCheckedAt: globalDoc?.metaLastCheckedAt || null,
+      metaTemplateVerifiedApproved: Boolean(globalDoc?.metaTemplateVerifiedApproved),
+      metaTemplateVerifiedName: globalDoc?.metaTemplateVerifiedName || null,
+      metaTemplateVerifiedLanguage: globalDoc?.metaTemplateVerifiedLanguage || null,
+      metaTemplateStatus: globalDoc?.metaTemplateStatus || 'NOT_CHECKED',
+      lastDiagnosticsSnapshot: globalDoc?.metaDiagnosticsSnapshot || null,
     };
   }
 
@@ -303,7 +378,11 @@ export class WhatsAppService {
       requireCustomerConsent: globalDoc?.requireCustomerConsent !== undefined ? Boolean(globalDoc.requireCustomerConsent) : true,
       utilityTemplateName: String(globalDoc?.utilityTemplateName || cfg.envTemplateName || 'kakatiya_invoice_utility'),
       utilityTemplateLanguage: String(globalDoc?.utilityTemplateLanguage || cfg.envTemplateLang || 'en'),
-      utilityTemplateApproved: Boolean(globalDoc?.utilityTemplateApproved ?? Boolean(cfg.envTemplateName)),
+      // Requires verified Meta Graph API APPROVED + compatible template status (never manually spoofed)
+      utilityTemplateApproved: Boolean(globalDoc?.metaTemplateVerifiedApproved),
+      metaTemplateStatus: String(globalDoc?.metaTemplateStatus || 'NOT_CHECKED'),
+      metaTokenStatus: cfg.configured ? String(globalDoc?.metaTokenStatus || 'not_checked') : 'unconfigured',
+      metaLastCheckedAt: globalDoc?.metaLastCheckedAt || null,
       useDocumentCswFallback: Boolean(globalDoc?.useDocumentCswFallback ?? false),
       expiryAlerts: {
         enabled: expiryDoc ? Boolean(expiryDoc.enabled) : false,
@@ -342,14 +421,29 @@ export class WhatsAppService {
     if (body?.requireCustomerConsent !== undefined) {
       globalUpdates.requireCustomerConsent = Boolean(body.requireCustomerConsent);
     }
+    let templateNameOrLangChanged = false;
     if (body?.utilityTemplateName !== undefined) {
       globalUpdates.utilityTemplateName = String(body.utilityTemplateName).trim();
+      templateNameOrLangChanged = true;
     }
     if (body?.utilityTemplateLanguage !== undefined) {
       globalUpdates.utilityTemplateLanguage = String(body.utilityTemplateLanguage).trim() || 'en';
+      templateNameOrLangChanged = true;
     }
-    if (body?.utilityTemplateApproved !== undefined) {
-      globalUpdates.utilityTemplateApproved = Boolean(body.utilityTemplateApproved);
+    // Never accept manual `utilityTemplateApproved` from client requests.
+    // Re-verification against Meta Graph API is required whenever template name/language changes.
+    if (templateNameOrLangChanged) {
+      const currentDoc: any = await WhatsAppAlertSetting.findOne({ alertType: 'whatsapp_global' }).lean().catch(() => null);
+      const nextName = globalUpdates.utilityTemplateName ?? currentDoc?.utilityTemplateName;
+      const nextLang = globalUpdates.utilityTemplateLanguage ?? currentDoc?.utilityTemplateLanguage;
+      if (
+        currentDoc?.metaTemplateVerifiedName !== nextName ||
+        (globalUpdates.utilityTemplateLanguage && currentDoc?.metaTemplateVerifiedLanguage !== nextLang)
+      ) {
+        globalUpdates.metaTemplateVerifiedApproved = false;
+        globalUpdates.utilityTemplateApproved = false;
+        globalUpdates.metaTemplateStatus = 'NOT_CHECKED';
+      }
     }
     if (body?.useDocumentCswFallback !== undefined) {
       globalUpdates.useDocumentCswFallback = Boolean(body.useDocumentCswFallback);
@@ -809,6 +903,19 @@ export class WhatsAppService {
         manualShareText: ctx.manualShareText,
         waMeUrl: ctx.waMeUrl,
         message: 'Automatic WhatsApp sending is disabled in Admin settings. Manual share & PDF download are available.',
+      };
+    }
+
+    if (!settings.utilityTemplateApproved) {
+      return {
+        success: false,
+        configured: this.isConfigured(),
+        autoSendEnabled: settings.autoSendInvoiceOnBilling,
+        status: 'template_unverified',
+        manualShareText: ctx.manualShareText,
+        waMeUrl: ctx.waMeUrl,
+        message:
+          'Automatic invoice dispatch requires a Meta-verified APPROVED UTILITY PDF template. Run Check Meta Connection & Refresh Template Status first.',
       };
     }
 
@@ -1346,5 +1453,696 @@ export class WhatsAppService {
     }
 
     return { statusesUpdated, incomingAcked, echoAcked, historySkipped };
+  }
+
+  private static async fetchMetaGraphGet(pathAndQuery: string, token: string, graphVersion: string) {
+    try {
+      const res = await fetch(`https://graph.facebook.com/${graphVersion}/${pathAndQuery.replace(/^\/+/, '')}`, {
+        method: 'GET',
+        headers: {
+          Authorization: `Bearer ${token}`,
+        },
+        signal: AbortSignal.timeout(12000),
+      });
+      const rawText = await res.text();
+      let data: any = null;
+      try {
+        data = rawText ? JSON.parse(rawText) : null;
+      } catch {
+        data = null;
+      }
+      if (res.ok && data && !data.error) {
+        return { ok: true as const, status: res.status, data };
+      }
+      const errObj = data?.error || {};
+      const errInfo = explainMetaError(errObj.code, res.status, errObj.message || `HTTP ${res.status}`);
+      return {
+        ok: false as const,
+        status: res.status,
+        metaErrorCode: errInfo.metaErrorCode,
+        message: errInfo.message,
+        actionableHint: errInfo.actionableHint,
+      };
+    } catch (err: any) {
+      return {
+        ok: false as const,
+        status: 0,
+        metaErrorCode: 'NETWORK_ERROR',
+        message: `Meta API connection error: ${err?.message || 'timeout'}`,
+        actionableHint: 'Check outbound HTTPS access from staging server to graph.facebook.com.',
+      };
+    }
+  }
+
+  /**
+   * Executes live read-only diagnostics against Meta Graph API using Render environment credentials.
+   * Never exposes tokens, secrets, headers, or confidential fields. Syncs real template approval state to DB.
+   */
+  static async runMetaDiagnostics(opts: { templateName?: string; updatedBy?: string } = {}) {
+    const cfg = getWhatsAppRuntimeConfig();
+    const checkedAt = new Date();
+    const settings = await this.getGlobalAutomationSettings();
+    const targetTemplateName = String(opts.templateName || settings.utilityTemplateName || 'kakatiya_invoice_utility').trim();
+    const targetTemplateLang = String(settings.utilityTemplateLanguage || 'en').trim();
+
+    if (!cfg.configured) {
+      const uncfgSnapshot = {
+        checkedAt: checkedAt.toISOString(),
+        overallStatus: 'unconfigured',
+        config: this.getSafeConfigSummary(),
+        checks: {
+          token: { status: 'unconfigured', valid: false, message: 'WHATSAPP_API_TOKEN or WHATSAPP_PHONE_NUMBER_ID is missing.' },
+          phoneNumber: { status: 'unconfigured', ok: false, phoneNumberIdMasked: maskIdentifier(cfg.phoneNumberId) },
+          waba: { status: 'unconfigured', ok: false, wabaIdMasked: maskIdentifier(cfg.wabaId) },
+          webhookSubscription: { status: 'unconfigured', subscribed: false },
+          template: {
+            status: 'NOT_CHECKED',
+            name: targetTemplateName,
+            approved: false,
+            invoicePayloadCompatible: false,
+          },
+        },
+        availableTemplates: [],
+      };
+      return uncfgSnapshot;
+    }
+
+    // 1. Validate token + check expiry metadata where available
+    const [meRes, appRes] = await Promise.all([
+      this.fetchMetaGraphGet('me?fields=id,name', cfg.token, cfg.graphVersion),
+      this.fetchMetaGraphGet('app?fields=id,name', cfg.token, cfg.graphVersion),
+    ]);
+
+    let tokenValid = meRes.ok;
+    let tokenOwnerName: string | null = meRes.ok ? String(meRes.data?.name || 'System User') : null;
+    let expiresAt: string | null = null;
+    let expiryNever: boolean | null = null;
+    let expiryNote = 'Verified live via Meta Graph /me (set optional WHATSAPP_APP_ID to fetch debug_token expires_at metadata).';
+
+    if (meRes.ok && cfg.appId && cfg.appSecret) {
+      // Request debug_token safely via POST or appsecret_proof? Avoid putting WHATSAPP_API_TOKEN in GET query string; use /app + header info cleanly.
+      expiryNote = `Token authenticated against Meta App ${appRes.ok ? appRes.data?.name || maskIdentifier(appRes.data?.id) : maskIdentifier(cfg.appId)}. Token validity verified live; never cached in clear text.`;
+    }
+
+    const tokenCheck = tokenValid
+      ? {
+          status: 'verified' as const,
+          valid: true,
+          tokenOwnerName,
+          appName: appRes.ok ? String(appRes.data?.name || '') : undefined,
+          appIdMasked: appRes.ok ? maskIdentifier(String(appRes.data?.id || '')) : undefined,
+          expiresAt,
+          expiresNever: expiryNever,
+          note: expiryNote,
+        }
+      : {
+          status: 'auth_failed' as const,
+          valid: false,
+          metaErrorCode: meRes.metaErrorCode,
+          message: meRes.message,
+          actionableHint: meRes.actionableHint,
+        };
+
+    // 2. Verify Phone Number ID access & WABA ID access + Webhook Subscriptions + Message Templates
+    const phoneRes = await this.fetchMetaGraphGet(
+      `${encodeURIComponent(cfg.phoneNumberId)}?fields=id,display_phone_number,verified_name,quality_rating,code_verification_status,account_mode,name_status`,
+      cfg.token,
+      cfg.graphVersion
+    );
+
+    const phoneCheck = phoneRes.ok
+      ? {
+          status: 'verified' as const,
+          ok: true,
+          phoneNumberIdMasked: maskIdentifier(cfg.phoneNumberId),
+          isSandboxPhoneId: cfg.phoneNumberId === SANDBOX_TEST_PHONE_NUMBER_ID,
+          displayPhoneNumber: phoneRes.data?.display_phone_number || null,
+          verifiedName: phoneRes.data?.verified_name || null,
+          qualityRating: phoneRes.data?.quality_rating || null,
+          accountMode: phoneRes.data?.account_mode || null,
+          codeVerificationStatus: phoneRes.data?.code_verification_status || null,
+        }
+      : {
+          status: 'failed' as const,
+          ok: false,
+          phoneNumberIdMasked: maskIdentifier(cfg.phoneNumberId),
+          isSandboxPhoneId: cfg.phoneNumberId === SANDBOX_TEST_PHONE_NUMBER_ID,
+          metaErrorCode: phoneRes.metaErrorCode,
+          message: phoneRes.message,
+          actionableHint: phoneRes.actionableHint,
+        };
+
+    let wabaCheck: any = {
+      status: cfg.wabaId ? 'not_checked' : 'unconfigured',
+      ok: false,
+      wabaIdMasked: maskIdentifier(cfg.wabaId),
+      isSandboxWabaId: cfg.wabaId === SANDBOX_TEST_WABA_ID,
+      message: cfg.wabaId ? undefined : 'WHATSAPP_WABA_ID is missing in Render staging environment.',
+    };
+    let webhookSubCheck: any = {
+      status: cfg.wabaId ? 'not_checked' : 'unconfigured',
+      subscribed: false,
+      webhookVerifyTokenConfigured: Boolean(cfg.verifyToken),
+      webhookAppSecretConfigured: Boolean(cfg.appSecret),
+    };
+    let templateCheck: any = {
+      status: 'NOT_CHECKED',
+      name: targetTemplateName,
+      requestedLanguage: targetTemplateLang,
+      approved: false,
+      hasDocumentHeader: false,
+      bodyParamCount: 0,
+      expectedInvoiceBodyParams: INVOICE_TEMPLATE_EXPECTED_BODY_PARAMS,
+      invoicePayloadCompatible: false,
+      compatibilityMessage: cfg.wabaId ? undefined : 'Cannot inspect Meta templates without WHATSAPP_WABA_ID.',
+    };
+    let availableTemplates: any[] = [];
+
+    if (cfg.wabaId) {
+      const [wabaRes, subRes, tplRes] = await Promise.all([
+        this.fetchMetaGraphGet(
+          `${encodeURIComponent(cfg.wabaId)}?fields=id,name,currency,timezone_id,account_review_status`,
+          cfg.token,
+          cfg.graphVersion
+        ),
+        this.fetchMetaGraphGet(`${encodeURIComponent(cfg.wabaId)}/subscribed_apps`, cfg.token, cfg.graphVersion),
+        this.fetchMetaGraphGet(
+          `${encodeURIComponent(cfg.wabaId)}/message_templates?fields=name,status,category,language,components,rejected_reason&limit=50`,
+          cfg.token,
+          cfg.graphVersion
+        ),
+      ]);
+
+      wabaCheck = wabaRes.ok
+        ? {
+            status: 'verified',
+            ok: true,
+            wabaIdMasked: maskIdentifier(cfg.wabaId),
+            isSandboxWabaId: cfg.wabaId === SANDBOX_TEST_WABA_ID,
+            name: wabaRes.data?.name || null,
+            currency: wabaRes.data?.currency || null,
+            timezoneId: wabaRes.data?.timezone_id || null,
+            accountReviewStatus: wabaRes.data?.account_review_status || null,
+          }
+        : {
+            status: 'failed',
+            ok: false,
+            wabaIdMasked: maskIdentifier(cfg.wabaId),
+            isSandboxWabaId: cfg.wabaId === SANDBOX_TEST_WABA_ID,
+            metaErrorCode: wabaRes.metaErrorCode,
+            message: wabaRes.message,
+            actionableHint: wabaRes.actionableHint,
+          };
+
+      if (subRes.ok) {
+        const subApps = Array.isArray(subRes.data?.data) ? subRes.data.data : [];
+        const subscribed = subApps.length > 0;
+        webhookSubCheck = {
+          status: subscribed ? 'verified' : 'not_subscribed',
+          subscribed,
+          subscribedCount: subApps.length,
+          apps: subApps.map((a: any) => ({
+            name: a?.whatsapp_business_api_data?.name || a?.name || 'Meta App',
+            idMasked: maskIdentifier(String(a?.whatsapp_business_api_data?.id || a?.id || '')),
+          })),
+          webhookVerifyTokenConfigured: Boolean(cfg.verifyToken),
+          webhookAppSecretConfigured: Boolean(cfg.appSecret),
+          actionableHint: subscribed
+            ? undefined
+            : 'WABA webhook is not subscribed to this Meta App. Subscribe "messages" webhook in Meta App Dashboard -> WhatsApp -> Configuration.',
+        };
+      } else {
+        webhookSubCheck = {
+          status: 'failed',
+          subscribed: false,
+          webhookVerifyTokenConfigured: Boolean(cfg.verifyToken),
+          webhookAppSecretConfigured: Boolean(cfg.appSecret),
+          metaErrorCode: subRes.metaErrorCode,
+          message: subRes.message,
+          actionableHint: subRes.actionableHint,
+        };
+      }
+
+      if (tplRes.ok) {
+        const rawTemplates = Array.isArray(tplRes.data?.data) ? tplRes.data.data : [];
+        availableTemplates = rawTemplates.map((tpl: any) => {
+          const comps = Array.isArray(tpl.components) ? tpl.components : [];
+          const headerComp = comps.find((c: any) => String(c.type || '').toUpperCase() === 'HEADER');
+          const bodyComp = comps.find((c: any) => String(c.type || '').toUpperCase() === 'BODY');
+          const headerFormat = headerComp ? String(headerComp.format || 'TEXT').toUpperCase() : 'NONE';
+          const bodyParamCount = countMetaBodyParams(bodyComp?.text);
+          const tplStatus = String(tpl.status || 'UNKNOWN').toUpperCase();
+          const category = String(tpl.category || 'UTILITY').toUpperCase();
+          const hasDocumentHeader = headerFormat === 'DOCUMENT';
+          const invoiceCompatible =
+            tplStatus === 'APPROVED' &&
+            category === 'UTILITY' &&
+            hasDocumentHeader &&
+            bodyParamCount === INVOICE_TEMPLATE_EXPECTED_BODY_PARAMS;
+
+          return {
+            name: String(tpl.name),
+            language: String(tpl.language || 'en'),
+            status: tplStatus,
+            category,
+            headerFormat,
+            hasDocumentHeader,
+            bodyParamCount,
+            bodyPreview: bodyComp?.text ? String(bodyComp.text).slice(0, 240) : '',
+            rejectedReason: tpl.rejected_reason || undefined,
+            invoicePayloadCompatible: invoiceCompatible,
+          };
+        });
+
+        // Sync fetched Meta statuses into local WhatsAppTemplate collection safely
+        const canWriteTpl =
+          mongoose.connection.readyState === 1 ||
+          WhatsAppTemplate.findOneAndUpdate !== mongoose.Model.findOneAndUpdate;
+        if (canWriteTpl) {
+          for (const mt of availableTemplates) {
+            const mappedApproval =
+              mt.status === 'APPROVED' ? 'approved' : mt.status === 'REJECTED' ? 'rejected' : 'pending';
+            await WhatsAppTemplate.findOneAndUpdate(
+              { name: mt.name },
+              {
+                $set: {
+                  name: mt.name,
+                  language: mt.language,
+                  category: ['UTILITY', 'MARKETING', 'AUTHENTICATION'].includes(mt.category) ? mt.category : 'UTILITY',
+                  headerFormat: ['NONE', 'DOCUMENT', 'TEXT'].includes(mt.headerFormat) ? mt.headerFormat : 'NONE',
+                  metaApprovalStatus: mappedApproval,
+                  content: mt.bodyPreview || undefined,
+                  isActive: mt.status === 'APPROVED',
+                },
+                $setOnInsert: {
+                  type: mt.hasDocumentHeader ? 'invoice' : 'custom',
+                },
+              },
+              { upsert: true }
+            ).catch(() => {});
+          }
+        }
+
+        const matched =
+          availableTemplates.find((t) => t.name === targetTemplateName && t.language === targetTemplateLang) ||
+          availableTemplates.find((t) => t.name === targetTemplateName);
+
+        if (!matched) {
+          templateCheck = {
+            status: 'NOT_FOUND',
+            name: targetTemplateName,
+            requestedLanguage: targetTemplateLang,
+            approved: false,
+            hasDocumentHeader: false,
+            bodyParamCount: 0,
+            expectedInvoiceBodyParams: INVOICE_TEMPLATE_EXPECTED_BODY_PARAMS,
+            invoicePayloadCompatible: false,
+            compatibilityMessage: `Template "${targetTemplateName}" was not found in Meta WABA ${maskIdentifier(cfg.wabaId)}. Create & get it APPROVED with HEADER=DOCUMENT and 7 body variables ({{1}}..{{7}}) in Meta WhatsApp Manager.`,
+          };
+        } else {
+          const issues: string[] = [];
+          if (matched.status !== 'APPROVED') issues.push(`Meta status is ${matched.status} (must be APPROVED)`);
+          if (matched.category !== 'UTILITY') issues.push(`Category is ${matched.category} (recommended UTILITY)`);
+          if (!matched.hasDocumentHeader) issues.push(`Header is ${matched.headerFormat} (invoice PDF requires DOCUMENT)`);
+          if (matched.bodyParamCount !== INVOICE_TEMPLATE_EXPECTED_BODY_PARAMS) {
+            issues.push(`Template body defines ${matched.bodyParamCount} variables; invoice dispatch sends ${INVOICE_TEMPLATE_EXPECTED_BODY_PARAMS}`);
+          }
+          templateCheck = {
+            status: matched.status,
+            name: matched.name,
+            language: matched.language,
+            requestedLanguage: targetTemplateLang,
+            category: matched.category,
+            approved: matched.status === 'APPROVED',
+            headerFormat: matched.headerFormat,
+            hasDocumentHeader: matched.hasDocumentHeader,
+            bodyParamCount: matched.bodyParamCount,
+            expectedInvoiceBodyParams: INVOICE_TEMPLATE_EXPECTED_BODY_PARAMS,
+            invoicePayloadCompatible: matched.invoicePayloadCompatible,
+            rejectedReason: matched.rejectedReason,
+            compatibilityMessage: issues.length === 0
+              ? `Verified APPROVED on Meta with DOCUMENT header and ${matched.bodyParamCount} invoice body parameters.`
+              : issues.join('; '),
+          };
+        }
+      } else {
+        templateCheck = {
+          status: 'ERROR',
+          name: targetTemplateName,
+          requestedLanguage: targetTemplateLang,
+          approved: false,
+          hasDocumentHeader: false,
+          bodyParamCount: 0,
+          expectedInvoiceBodyParams: INVOICE_TEMPLATE_EXPECTED_BODY_PARAMS,
+          invoicePayloadCompatible: false,
+          metaErrorCode: tplRes.metaErrorCode,
+          compatibilityMessage: tplRes.message,
+          actionableHint: tplRes.actionableHint,
+        };
+      }
+    }
+
+    const overallStatus = !tokenValid
+      ? 'auth_failed'
+      : phoneCheck.ok && wabaCheck.ok
+        ? 'verified'
+        : 'partial_error';
+
+    const verifiedInvoiceApproval = Boolean(templateCheck.approved && templateCheck.invoicePayloadCompatible);
+    const snapshot = {
+      checkedAt: checkedAt.toISOString(),
+      overallStatus,
+      sandboxPolicyEligible: Boolean(
+        cfg.phoneNumberId === SANDBOX_TEST_PHONE_NUMBER_ID && cfg.wabaId === SANDBOX_TEST_WABA_ID && tokenValid && phoneCheck.ok && wabaCheck.ok
+      ),
+      config: {
+        ...this.getSafeConfigSummary(),
+        status: tokenValid ? (overallStatus === 'verified' ? 'verified' : 'auth_failed') : 'auth_failed',
+        metaTokenStatus: tokenValid ? 'verified' : 'auth_failed',
+        metaLastCheckedAt: checkedAt.toISOString(),
+      },
+      checks: {
+        token: tokenCheck,
+        phoneNumber: phoneCheck,
+        waba: wabaCheck,
+        webhookSubscription: webhookSubCheck,
+        template: templateCheck,
+      },
+      availableTemplates,
+    };
+
+    // Persist verified non-secret diagnostics status to `whatsapp_global` (never touching autoSendInvoiceOnBilling)
+    await WhatsAppAlertSetting.findOneAndUpdate(
+      { alertType: 'whatsapp_global' },
+      {
+        $set: {
+          alertType: 'whatsapp_global',
+          metaTokenStatus: tokenValid ? 'verified' : 'auth_failed',
+          metaLastCheckedAt: checkedAt,
+          metaTemplateVerifiedApproved: verifiedInvoiceApproval,
+          utilityTemplateApproved: verifiedInvoiceApproval,
+          metaTemplateVerifiedName: verifiedInvoiceApproval ? templateCheck.name : '',
+          metaTemplateVerifiedLanguage: verifiedInvoiceApproval ? templateCheck.language : '',
+          metaTemplateStatus: templateCheck.status,
+          metaDiagnosticsSnapshot: {
+            checkedAt: snapshot.checkedAt,
+            overallStatus: snapshot.overallStatus,
+            tokenValid: tokenCheck.valid,
+            phoneOk: phoneCheck.ok,
+            wabaOk: wabaCheck.ok,
+            webhookSubscribed: webhookSubCheck.subscribed,
+            templateStatus: templateCheck.status,
+            invoicePayloadCompatible: templateCheck.invoicePayloadCompatible,
+          },
+          ...(opts.updatedBy ? { updatedBy: opts.updatedBy } : {}),
+        },
+      },
+      { upsert: true }
+    ).catch(() => {});
+
+    return snapshot;
+  }
+
+  /**
+   * Sends ONE isolated approved template test message strictly via Sandbox Test Number (1492104770655248)
+   * & WABA (4793462374314104) to the single allowlisted recipient (+917382279533).
+   * Never reads or exposes real farmer/invoice data.
+   */
+  static async sendSandboxTestTemplate(opts: {
+    recipient?: string;
+    templateName: string;
+    templateLanguage?: string;
+    confirmSandboxSend?: boolean;
+    idempotencyKey?: string;
+    triggeredBy: string;
+  }) {
+    const cfg = getWhatsAppRuntimeConfig();
+    if (!cfg.configured) {
+      throw Object.assign(new Error('Meta WhatsApp credentials are not configured on this server.'), {
+        statusCode: 503,
+        code: 'WHATSAPP_NOT_CONFIGURED',
+      });
+    }
+    if (cfg.phoneNumberId !== SANDBOX_TEST_PHONE_NUMBER_ID || cfg.wabaId !== SANDBOX_TEST_WABA_ID) {
+      throw Object.assign(
+        new Error('Sandbox test send blocked: active Phone Number ID or WABA ID does not match the authorized Meta Sandbox environment.'),
+        { statusCode: 403, code: 'SANDBOX_ENV_LOCKED' }
+      );
+    }
+
+    const cleanRecipient = formatWaPhone(opts.recipient || SANDBOX_ALLOWED_RECIPIENT);
+    if (cleanRecipient !== SANDBOX_ALLOWED_RECIPIENT) {
+      throw Object.assign(
+        new Error(`Sandbox test recipient locked: only +${SANDBOX_ALLOWED_RECIPIENT} is permitted for sandbox verification.`),
+        { statusCode: 403, code: 'SANDBOX_RECIPIENT_LOCKED' }
+      );
+    }
+    if (!opts.confirmSandboxSend) {
+      throw Object.assign(new Error('Explicit confirmation (confirmSandboxSend: true) is required before sending.'), {
+        statusCode: 400,
+        code: 'SANDBOX_CONFIRMATION_REQUIRED',
+      });
+    }
+
+    const cleanTemplateName = String(opts.templateName || '').trim();
+    if (!cleanTemplateName) {
+      throw Object.assign(new Error('templateName is required.'), { statusCode: 400, code: 'TEMPLATE_REQUIRED' });
+    }
+
+    const rawIdem = String(opts.idempotencyKey || `sandbox-${cleanTemplateName}-${Date.now()}`).trim();
+    const dispatchKey = `sandbox_test:${rawIdem}`;
+
+    const existing: any = await WhatsAppMessage.findOne({ dispatchKey }).lean().catch(() => null);
+    if (existing) {
+      return this.serializeInvoiceDeliveryResult(existing, {
+        duplicatePrevented: true,
+        message: `Duplicate sandbox test prevented (existing status: ${existing.status}).`,
+      });
+    }
+
+    // Live verify template approval & structure directly from Meta WABA before sending
+    const diag = await this.runMetaDiagnostics({ templateName: cleanTemplateName, updatedBy: opts.triggeredBy });
+    const tokenCheckResult: any = diag.checks.token;
+    if (!tokenCheckResult.valid) {
+      throw Object.assign(new Error(tokenCheckResult.message || 'Meta System User token failed live verification.'), {
+        statusCode: 502,
+        code: 'META_AUTH_FAILED',
+        metaErrorCode: tokenCheckResult.metaErrorCode,
+        actionableHint: tokenCheckResult.actionableHint,
+      });
+    }
+
+    const matched = (diag.availableTemplates || []).find(
+      (t: any) =>
+        t.name === cleanTemplateName &&
+        (!opts.templateLanguage || t.language === String(opts.templateLanguage).trim())
+    ) || (diag.availableTemplates || []).find((t: any) => t.name === cleanTemplateName);
+
+    if (!matched || matched.status !== 'APPROVED') {
+      throw Object.assign(
+        new Error(
+          `Template "${cleanTemplateName}" is ${matched ? matched.status : 'NOT_FOUND'} on Meta WABA (must be APPROVED before testing).`
+        ),
+        {
+          statusCode: 409,
+          code: 'TEMPLATE_NOT_APPROVED',
+          metaStatus: matched?.status || 'NOT_FOUND',
+          actionableHint: 'Select an APPROVED Meta template (such as hello_world if kakatiya_invoice_utility is not yet approved).',
+        }
+      );
+    }
+
+    const components: any[] = [];
+    let mediaId: string | undefined;
+    let pdfSizeBytes: number | undefined;
+    if (matched.hasDocumentHeader) {
+      const testPdfBuffer = await generateSandboxTestPdfBuffer();
+      pdfSizeBytes = testPdfBuffer.length;
+      const up = await this.uploadPdfMedia({
+        pdfBuffer: testPdfBuffer,
+        filename: 'SANDBOX-TEST.pdf',
+        token: cfg.token,
+        phoneNumberId: cfg.phoneNumberId,
+        graphVersion: cfg.graphVersion,
+      });
+      if (!up.ok) {
+        const hintInfo = explainMetaError(up.metaErrorCode, 400, up.failureReason);
+        throw Object.assign(new Error(hintInfo.message), {
+          statusCode: 502,
+          code: 'SANDBOX_MEDIA_UPLOAD_FAILED',
+          metaErrorCode: hintInfo.metaErrorCode,
+          actionableHint: hintInfo.actionableHint,
+        });
+      }
+      mediaId = up.mediaId;
+      components.push({
+        type: 'header',
+        parameters: [{ type: 'document', document: { id: mediaId, filename: 'SANDBOX-TEST.pdf' } }],
+      });
+    }
+
+    if (matched.bodyParamCount > 0) {
+      const syntheticVars = [
+        'Sandbox Owner Test',
+        'KAKATIYA AQUA NEEDS',
+        'SANDBOX TEST INVOICE',
+        'SANDBOX-001',
+        fmtIstShortDate(new Date()),
+        '100.00',
+        'TEST_ONLY',
+      ];
+      components.push({
+        type: 'body',
+        parameters: Array.from({ length: matched.bodyParamCount }, (_, idx) => ({
+          type: 'text',
+          text: syntheticVars[idx] || `Param-${idx + 1}`,
+        })),
+      });
+    }
+
+    let jobDoc: any;
+    try {
+      jobDoc = await WhatsAppMessage.create({
+        farmerId: 'SANDBOX_TEST',
+        farmerName: 'Sandbox Owner Test (+917382279533)',
+        customerType: 'sandbox_test',
+        phoneNumber: cleanRecipient,
+        direction: 'outbound',
+        messageType: 'sandbox_test',
+        invoiceNumber: 'SANDBOX-TEST-001',
+        dispatchKey,
+        dispatchMode: matched.hasDocumentHeader ? 'utility_template_pdf' : 'text_fallback',
+        autoTriggered: false,
+        consentVerified: true,
+        templateName: matched.name,
+        templateLanguage: matched.language,
+        templateCategory: matched.category,
+        mediaId,
+        pdfGenerated: Boolean(matched.hasDocumentHeader),
+        pdfIncluded: Boolean(matched.hasDocumentHeader),
+        pdfSizeBytes,
+        status: 'dispatching',
+        ambiguousFailure: false,
+        canRetrySafely: false,
+        retryCount: 0,
+        statusTimeline: [
+          {
+            status: 'dispatching',
+            at: new Date(),
+            source: 'admin',
+            note: `Sending approved template "${matched.name}" (${matched.language}) via Sandbox Phone ID`,
+          },
+        ],
+        payload: {
+          sandboxOnly: true,
+          templateName: matched.name,
+          language: matched.language,
+          headerFormat: matched.headerFormat,
+          bodyParamCount: matched.bodyParamCount,
+        },
+      });
+    } catch (dupErr: any) {
+      if (dupErr?.code === 11000) {
+        const winner: any = await WhatsAppMessage.findOne({ dispatchKey }).lean();
+        if (winner) {
+          return this.serializeInvoiceDeliveryResult(winner, { duplicatePrevented: true });
+        }
+      }
+      throw dupErr;
+    }
+
+    const messageBody: any = {
+      messaging_product: 'whatsapp',
+      recipient_type: 'individual',
+      to: cleanRecipient,
+      type: 'template',
+      template: {
+        name: matched.name,
+        language: { code: matched.language },
+        ...(components.length > 0 ? { components } : {}),
+      },
+    };
+
+    const now = new Date();
+    try {
+      const res = await fetch(`https://graph.facebook.com/${cfg.graphVersion}/${cfg.phoneNumberId}/messages`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${cfg.token}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify(messageBody),
+        signal: AbortSignal.timeout(15000),
+      });
+      const rawText = await res.text();
+      let data: any = null;
+      try {
+        data = rawText ? JSON.parse(rawText) : null;
+      } catch {
+        data = null;
+      }
+
+      if (res.ok && data?.messages?.[0]?.id) {
+        jobDoc.status = 'sent';
+        jobDoc.providerMessageId = String(data.messages[0].id);
+        jobDoc.sentAt = now;
+        jobDoc.ambiguousFailure = false;
+        jobDoc.canRetrySafely = false;
+        jobDoc.statusTimeline = [
+          ...(jobDoc.statusTimeline || []),
+          { status: 'sent', at: now, source: 'api', note: `Accepted by Meta Sandbox (${jobDoc.providerMessageId})` },
+        ];
+        await jobDoc.save();
+        return {
+          ...this.serializeInvoiceDeliveryResult(jobDoc, { message: `Sandbox template "${matched.name}" sent to +${SANDBOX_ALLOWED_RECIPIENT}.` }),
+          actionableHint: 'Watch Delivery Timeline below for webhook callbacks (sent -> delivered -> read).',
+        };
+      }
+
+      if (res.status >= 400 && res.status < 500 && data?.error) {
+        const hintInfo = explainMetaError(data.error.code, res.status, data.error.message);
+        jobDoc.status = 'failed';
+        jobDoc.failedAt = now;
+        jobDoc.ambiguousFailure = false;
+        jobDoc.canRetrySafely = true;
+        jobDoc.metaErrorCode = hintInfo.metaErrorCode;
+        jobDoc.metaErrorMessage = hintInfo.message;
+        jobDoc.failureReason = hintInfo.message;
+        jobDoc.statusTimeline = [
+          ...(jobDoc.statusTimeline || []),
+          { status: 'failed', at: now, source: 'api', note: hintInfo.message, errorCode: hintInfo.metaErrorCode },
+        ];
+        await jobDoc.save();
+        return {
+          ...this.serializeInvoiceDeliveryResult(jobDoc, { message: hintInfo.message }),
+          actionableHint: hintInfo.actionableHint,
+        };
+      }
+
+      jobDoc.status = 'ambiguous_review_required';
+      jobDoc.failedAt = now;
+      jobDoc.ambiguousFailure = true;
+      jobDoc.canRetrySafely = false;
+      jobDoc.metaErrorCode = data?.error?.code ? String(data.error.code) : String(res.status);
+      jobDoc.failureReason = `Ambiguous Meta response (HTTP ${res.status}); check personal test WhatsApp before retrying.`;
+      jobDoc.statusTimeline = [
+        ...(jobDoc.statusTimeline || []),
+        { status: 'ambiguous_review_required', at: now, source: 'api', note: jobDoc.failureReason, errorCode: jobDoc.metaErrorCode },
+      ];
+      await jobDoc.save();
+      return this.serializeInvoiceDeliveryResult(jobDoc, { message: jobDoc.failureReason });
+    } catch (err: any) {
+      jobDoc.status = 'ambiguous_review_required';
+      jobDoc.failedAt = now;
+      jobDoc.ambiguousFailure = true;
+      jobDoc.canRetrySafely = false;
+      jobDoc.failureReason = `Ambiguous network timeout during Sandbox dispatch (${err?.message || 'timeout'}).`;
+      jobDoc.statusTimeline = [
+        ...(jobDoc.statusTimeline || []),
+        { status: 'ambiguous_review_required', at: now, source: 'api', note: jobDoc.failureReason },
+      ];
+      await jobDoc.save();
+      return this.serializeInvoiceDeliveryResult(jobDoc, { message: jobDoc.failureReason });
+    }
   }
 }

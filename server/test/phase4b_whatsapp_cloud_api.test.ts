@@ -176,6 +176,7 @@ test('Stage B E2E: PDF generation (Telugu + cost redaction), auto-send OFF defau
   const envBackup = { ...process.env };
   const originalFetch = globalThis.fetch;
 
+  process.env.NODE_ENV = 'test';
   process.env.WHATSAPP_API_TOKEN = 'synthetic-sandbox-token-value';
   process.env.WHATSAPP_PHONE_NUMBER_ID = '1492104770655248';
   process.env.WHATSAPP_WABA_ID = '4793462374314104';
@@ -476,6 +477,16 @@ test('Stage B E2E: PDF generation (Telugu + cost redaction), auto-send OFF defau
     if (hit && upd.$set) Object.assign(hit, deepClone(upd.$set));
     return { modifiedCount: hit ? 1 : 0 };
   });
+  t.mock.method(WhatsAppTemplate, 'findOneAndUpdate', async (filter: any, upd: any) => {
+    let hit = store.waTemplates.find((tpl: any) => matchesFilter(tpl, filter));
+    if (!hit) {
+      hit = { _id: new mongoose.Types.ObjectId(), createdAt: new Date(), ...(upd.$setOnInsert || {}), ...(upd.$set || {}) };
+      store.waTemplates.push(hit);
+    } else if (upd.$set) {
+      Object.assign(hit, deepClone(upd.$set));
+    }
+    return deepClone(hit);
+  });
   t.mock.method(WhatsAppWebhookEvent, 'create', async (doc: any) => {
     const obj = { _id: new mongoose.Types.ObjectId(), createdAt: new Date(), ...deepClone(doc) };
     store.waWebhookEvents.push(obj);
@@ -484,7 +495,7 @@ test('Stage B E2E: PDF generation (Telugu + cost redaction), auto-send OFF defau
   t.mock.method(WhatsAppWebhookEvent, 'find', () => wrapQuery(deepClone(store.waWebhookEvents)));
 
   // Mock Meta Graph API transport cleanly (records all calls & switches behavior by scenario)
-  let metaScenario: 'ok' | '4xx' | 'timeout' | '502' = 'ok';
+  let metaScenario: 'ok' | '4xx' | 'timeout' | '502' | 'auth_fail' | 'tpl_pending' = 'ok';
   let mediaCounter = 0;
   let wamidCounter = 0;
   const metaCalls: Array<{ url: string; method: string; bodyText?: string }> = [];
@@ -494,6 +505,91 @@ test('Stage B E2E: PDF generation (Telugu + cost redaction), auto-send OFF defau
     // Let local test HTTP calls to 127.0.0.1 execute normally
     if (urlStr.startsWith('http://127.0.0.1:')) {
       return originalFetch(url, init);
+    }
+
+    assert.ok(urlStr.startsWith('https://graph.facebook.com/v22.0/'), `Unexpected Meta URL: ${urlStr}`);
+    const method = String(init.method || 'GET').toUpperCase();
+
+    if (method === 'GET') {
+      if (metaScenario === 'auth_fail') {
+        return new Response(
+          JSON.stringify({ error: { message: 'Error validating access token: Session has expired', code: 190 } }),
+          { status: 401, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (urlStr.includes('/v22.0/me')) {
+        return new Response(JSON.stringify({ id: 'sys-user-1', name: 'Aquagrow System User' }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (urlStr.includes('/v22.0/app')) {
+        return new Response(JSON.stringify({ id: 'app-123456', name: 'Kakatiya ERP App' }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (urlStr.includes('/1492104770655248?')) {
+        return new Response(
+          JSON.stringify({
+            id: '1492104770655248',
+            display_phone_number: '+1 555-168-9930',
+            verified_name: 'Test Number',
+            quality_rating: 'GREEN',
+            account_mode: 'SANDBOX',
+            code_verification_status: 'VERIFIED',
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (urlStr.includes('/4793462374314104/subscribed_apps')) {
+        return new Response(
+          JSON.stringify({ data: [{ whatsapp_business_api_data: { id: 'app-123456', name: 'Kakatiya ERP App' } }] }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (urlStr.includes('/4793462374314104/message_templates')) {
+        return new Response(
+          JSON.stringify({
+            data: [
+              {
+                name: 'kakatiya_invoice_utility',
+                status: metaScenario === 'tpl_pending' ? 'PENDING' : 'APPROVED',
+                category: 'UTILITY',
+                language: 'en',
+                components: [
+                  { type: 'HEADER', format: 'DOCUMENT' },
+                  {
+                    type: 'BODY',
+                    text: 'Dear {{1}}, thank you for choosing {{2}}. Attached {{3}} #{{4}} dated {{5}}. Total ₹{{6}} ({{7}}).',
+                  },
+                ],
+              },
+              {
+                name: 'hello_world',
+                status: 'APPROVED',
+                category: 'UTILITY',
+                language: 'en_US',
+                components: [{ type: 'BODY', text: 'Welcome and congratulations!! This message demonstrates your ability to send a WhatsApp message notification.' }],
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (urlStr.includes('/4793462374314104?')) {
+        return new Response(
+          JSON.stringify({
+            id: '4793462374314104',
+            name: 'Sandbox WABA',
+            currency: 'INR',
+            timezone_id: '76',
+            account_review_status: 'APPROVED',
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return new Response(JSON.stringify({ error: { message: 'Unhandled GET', code: 100 } }), { status: 400 });
     }
 
     assert.ok(urlStr.startsWith('https://graph.facebook.com/v22.0/1492104770655248/'), `Unexpected Meta URL: ${urlStr}`);
@@ -553,6 +649,7 @@ test('Stage B E2E: PDF generation (Telugu + cost redaction), auto-send OFF defau
   const baseUrl = `http://127.0.0.1:${port}`;
 
   const ownerToken = signAccess({ sub: String(ownerId), role: 'owner', tenantId: 'shop', userType: 'admin' });
+  const salesAdminToken = signAccess({ sub: String(new mongoose.Types.ObjectId()), role: 'sales_admin', tenantId: 'shop', userType: 'admin' });
   const staffToken = signAccess({ sub: String(staffId), role: 'billing_staff', tenantId: 'shop', userType: 'staff' });
 
   async function callApi(token: string | null, method: string, reqPath: string, body?: any, headers: Record<string, string> = {}) {
@@ -630,16 +727,29 @@ test('Stage B E2E: PDF generation (Telugu + cost redaction), auto-send OFF defau
     fs.mkdirSync(scratchDir, { recursive: true });
     fs.writeFileSync(path.join(scratchDir, 'sample-telugu-invoice.pdf'), pdfInfo.buffer);
 
-    // 6. Admin enables auto-send & approves Utility PDF template
+    // 6. Manual utilityTemplateApproved override is ignored until verified live via Meta Diagnostics
     const updSettings = await callApi(ownerToken, 'PUT', '/api/whatsapp/settings', {
       autoSendInvoiceOnBilling: true,
       requireCustomerConsent: true,
       utilityTemplateName: 'kakatiya_invoice_utility',
       utilityTemplateLanguage: 'en',
-      utilityTemplateApproved: true,
+      utilityTemplateApproved: true, // must be ignored!
     });
     assert.equal(updSettings.status, 200);
     assert.equal(updSettings.data.autoSendInvoiceOnBilling, true);
+    assert.equal(updSettings.data.utilityTemplateApproved, false);
+
+    // Run Meta Diagnostics -> verifies token, phone, WABA, webhook subscription & kakatiya_invoice_utility -> sets utilityTemplateApproved=true
+    const diagVerifyRes = await callApi(ownerToken, 'GET', '/api/whatsapp/meta/diagnostics');
+    assert.equal(diagVerifyRes.status, 200);
+    assert.equal(diagVerifyRes.data.overallStatus, 'verified');
+    assert.equal(diagVerifyRes.data.checks.token.valid, true);
+    assert.equal(diagVerifyRes.data.checks.phoneNumber.displayPhoneNumber, '+1 555-168-9930');
+    assert.equal(diagVerifyRes.data.checks.waba.ok, true);
+    assert.equal(diagVerifyRes.data.checks.webhookSubscription.subscribed, true);
+    assert.equal(diagVerifyRes.data.checks.template.approved, true);
+    assert.equal(diagVerifyRes.data.checks.template.invoicePayloadCompatible, true);
+    assert.equal(diagVerifyRes.data.checks.template.bodyParamCount, 7);
 
     // 7. Non-opted-in walk-in customer stays skipped even when auto-send is ON
     const billOptOut = await callApi(staffToken, 'POST', '/api/shop/sales', {
@@ -837,6 +947,139 @@ test('Stage B E2E: PDF generation (Telugu + cost redaction), auto-send OFF defau
     assert.equal(statsRes.data.read, 1);
     assert.equal(statsRes.data.failedMessages, 0);
     assert.ok(statsRes.data.deliveryRate > 0);
+
+    // 14. Meta Diagnostics & Sandbox Test RBAC, Safety Locks, Token Failure, & Idempotent Send
+    // Non-Super-Admin (`sales_admin` even with `whatsapp:manage`, plus `billing_staff`) rejected 403
+    assert.equal((await callApi(salesAdminToken, 'GET', '/api/whatsapp/meta/diagnostics')).status, 403);
+    assert.equal((await callApi(staffToken, 'GET', '/api/whatsapp/meta/diagnostics')).status, 403);
+    assert.equal(
+      (
+        await callApi(salesAdminToken, 'POST', '/api/whatsapp/meta/sandbox-test', {
+          recipient: '+917382279533',
+          templateName: 'hello_world',
+          confirmSandboxSend: true,
+        })
+      ).status,
+      403
+    );
+
+    // Auth failure returns actionable sanitized error without leaking secret tokens
+    metaScenario = 'auth_fail';
+    const failDiag = await callApi(ownerToken, 'GET', '/api/whatsapp/meta/diagnostics');
+    assert.equal(failDiag.status, 200);
+    assert.equal(failDiag.data.overallStatus, 'auth_failed');
+    assert.equal(failDiag.data.checks.token.metaErrorCode, '190');
+    assert.equal(JSON.stringify(failDiag.data).includes('synthetic-sandbox-token-value'), false);
+    assert.equal(JSON.stringify(failDiag.data).includes('sandbox-hmac-secret-key'), false);
+
+    // Pending template check revokes automatic approval & blocks sandbox test send (409)
+    metaScenario = 'tpl_pending';
+    const pendDiag = await callApi(ownerToken, 'GET', '/api/whatsapp/meta/diagnostics');
+    assert.equal(pendDiag.data.checks.template.status, 'PENDING');
+    assert.equal(pendDiag.data.checks.template.approved, false);
+    const settingsAfterPend = await callApi(ownerToken, 'GET', '/api/whatsapp/settings');
+    assert.equal(settingsAfterPend.data.utilityTemplateApproved, false);
+
+    const pendSendRes = await callApi(ownerToken, 'POST', '/api/whatsapp/meta/sandbox-test', {
+      recipient: '+917382279533',
+      templateName: 'kakatiya_invoice_utility',
+      confirmSandboxSend: true,
+    });
+    assert.equal(pendSendRes.status, 409);
+    assert.equal(pendSendRes.data.code, 'TEMPLATE_NOT_APPROVED');
+
+    // Enforce recipient & confirmation locks
+    metaScenario = 'ok';
+    const badRecipient = await callApi(ownerToken, 'POST', '/api/whatsapp/meta/sandbox-test', {
+      recipient: '+919999999999',
+      templateName: 'hello_world',
+      confirmSandboxSend: true,
+    });
+    assert.equal(badRecipient.status, 403);
+    assert.equal(badRecipient.data.code, 'SANDBOX_RECIPIENT_LOCKED');
+
+    const noConfirm = await callApi(ownerToken, 'POST', '/api/whatsapp/meta/sandbox-test', {
+      recipient: '+917382279533',
+      templateName: 'hello_world',
+      confirmSandboxSend: false,
+    });
+    assert.equal(noConfirm.status, 400);
+    assert.equal(noConfirm.data.code, 'SANDBOX_CONFIRMATION_REQUIRED');
+
+    // Enforce Sandbox Phone ID lock (shop number 1417953721411799 must be blocked!)
+    process.env.WHATSAPP_PHONE_NUMBER_ID = '1417953721411799';
+    const shopNumBlocked = await callApi(ownerToken, 'POST', '/api/whatsapp/meta/sandbox-test', {
+      recipient: '+917382279533',
+      templateName: 'hello_world',
+      confirmSandboxSend: true,
+    });
+    assert.equal(shopNumBlocked.status, 403);
+    assert.equal(shopNumBlocked.data.code, 'SANDBOX_ENV_LOCKED');
+    process.env.WHATSAPP_PHONE_NUMBER_ID = '1492104770655248';
+
+    // Successful Sandbox template send (`hello_world`) + duplicate lock + webhook delivered update
+    const callsBeforeSandbox = metaCalls.length;
+    const sbOk = await callApi(ownerToken, 'POST', '/api/whatsapp/meta/sandbox-test', {
+      recipient: '+917382279533',
+      templateName: 'hello_world',
+      templateLanguage: 'en_US',
+      confirmSandboxSend: true,
+      idempotencyKey: 'sb-run-001',
+    });
+    assert.equal(sbOk.status, 200);
+    assert.equal(sbOk.data.status, 'sent');
+    assert.equal(metaCalls.length, callsBeforeSandbox + 1);
+
+    const sbDup = await callApi(ownerToken, 'POST', '/api/whatsapp/meta/sandbox-test', {
+      recipient: '+917382279533',
+      templateName: 'hello_world',
+      templateLanguage: 'en_US',
+      confirmSandboxSend: true,
+      idempotencyKey: 'sb-run-001',
+    });
+    assert.equal(sbDup.status, 200);
+    assert.equal(sbDup.data.duplicatePrevented, true);
+    assert.equal(metaCalls.length, callsBeforeSandbox + 1);
+
+    const sbWamid = sbOk.data.providerMessageId;
+    const sbWhBody = JSON.stringify({
+      object: 'whatsapp_business_account',
+      entry: [
+        {
+          id: '4793462374314104',
+          changes: [
+            {
+              field: 'messages',
+              value: {
+                metadata: { phone_number_id: '1492104770655248' },
+                statuses: [{ id: sbWamid, status: 'delivered', timestamp: '1765240500' }],
+              },
+            },
+          ],
+        },
+      ],
+    });
+    const sbSig =
+      'sha256=' + crypto.createHmac('sha256', 'sandbox-hmac-secret-key').update(Buffer.from(sbWhBody, 'utf8')).digest('hex');
+    await callApi(null, 'POST', '/api/webhooks/whatsapp', sbWhBody, { 'x-hub-signature-256': sbSig });
+    const sbLogs = await callApi(ownerToken, 'GET', '/api/whatsapp/messages?farmerId=SANDBOX_TEST');
+    assert.equal(sbLogs.status, 200);
+    assert.equal(sbLogs.data[0].status, 'delivered');
+
+    // Verify sandbox rate limiter blocks >5 burst requests when rate limiting is active
+    process.env.NODE_ENV = 'production';
+    const burstStatuses: number[] = [];
+    for (let k = 0; k < 6; k += 1) {
+      const r = await callApi(ownerToken, 'POST', '/api/whatsapp/meta/sandbox-test', {
+        recipient: '+917382279533',
+        templateName: 'hello_world',
+        templateLanguage: 'en_US',
+        confirmSandboxSend: true,
+        idempotencyKey: 'sb-run-001',
+      });
+      burstStatuses.push(r.status);
+    }
+    assert.equal(burstStatuses[5], 429);
   } finally {
     globalThis.fetch = originalFetch;
     process.env = envBackup;
