@@ -1576,7 +1576,11 @@ export async function buildInvoicePrintContract(invoiceId: string, userRole?: st
     hsnGroups.set(key, g);
   }
 
-  const shopGstin = String(safeCompany?.gstin || '').trim();
+  // The shop's own GSTIN is statutory customer-facing invoice header info even when purchase costs/bank details are redacted.
+  const shopGstin = String((company as any)?.gstin || safeCompany?.gstin || '').trim();
+  const safeCompanyForPrint = safeCompany
+    ? { ...safeCompany, ...(shopGstin ? { gstin: shopGstin } : {}) }
+    : null;
   const hasRegisteredGstin = Boolean(shopGstin);
   const hasPositiveGst = Number(safeInvoice.gstTotalPaise || 0) > 0;
   const documentType =
@@ -1602,7 +1606,7 @@ export async function buildInvoicePrintContract(invoiceId: string, userRole?: st
       note: hasRegisteredGstin ? undefined : 'GSTIN not registered in Shop Master — printed as Retail Invoice / Bill of Supply.',
     },
     generatedAt: new Date().toISOString(),
-    company: safeCompany,
+    company: safeCompanyForPrint,
     customer: isWalkInInv
       ? { customerType: 'walk_in', ...(safeInvoice.walkInCustomer || snap || { name: 'Walk-in Customer' }) }
       : resolvedFarmerCustomer,

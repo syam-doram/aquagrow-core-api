@@ -18,7 +18,7 @@ import { ShopCulture } from '../models/culture.js';
 import { SaleReturn } from '../models/saleReturn.js';
 import { StockMovement } from '../models/stockMovement.js';
 import { SequenceCounter } from '../models/sequenceCounter.js';
-import { WhatsAppMessage } from '../models/whatsapp.js';
+import { WhatsAppAlertSetting, WhatsAppMessage } from '../models/whatsapp.js';
 import { AuditLog } from '../utils/auditLog.js';
 
 let server: Server;
@@ -367,6 +367,7 @@ function createPhase4Harness(t: any) {
   });
   t.mock.method(SaleReturn, 'find', () => wrapQuery([]));
 
+  t.mock.method(WhatsAppAlertSetting, 'findOne', () => wrapQuery(null));
   // WhatsAppMessage
   t.mock.method(WhatsAppMessage, 'create', async (data: any) => {
     const doc = { _id: new mongoose.Types.ObjectId(), ...deepClone(data), createdAt: new Date() };
@@ -392,6 +393,17 @@ function createPhase4Harness(t: any) {
              (!filter.messageType || m.messageType === filter.messageType)
     );
     return wrapQuery(list.map((m) => deepClone(m)));
+  });
+  t.mock.method(WhatsAppMessage, 'findOneAndUpdate', async (filter: any, upd: any) => {
+    const doc = Array.from(store.whatsappMessages.values()).find((m) => {
+      if (filter._id && String(m._id) !== String(filter._id)) return false;
+      if (filter.status?.$in && !filter.status.$in.includes(m.status)) return false;
+      return true;
+    });
+    if (!doc) return null;
+    if (upd.$set) Object.assign(doc, upd.$set);
+    store.whatsappMessages.set(String(doc._id), doc);
+    return attachSave(store.whatsappMessages, doc);
   });
 
   return store;
@@ -534,8 +546,8 @@ test('Phase 4: Cash billing supports new, walk-in, and credit farmers without al
   // Assert billing_staff redaction (zero cost/profit leaked)
   assert.equal(looseSale.estimatedProfitPaise, undefined);
   assert.equal(looseSale.items[0].costSnapshotPaise, undefined);
-  // Auto WhatsApp failed gracefully without WHATSAPP_API_TOKEN and sale completed cleanly!
-  assert.equal(looseSale.whatsappDelivery?.status, 'failed');
+  // Stage B keeps automatic sending OFF by default (`disabled_by_admin`) while preparing manual `wa.me` fallback!
+  assert.equal(looseSale.whatsappDelivery?.status, 'disabled_by_admin');
   assert.match(looseSale.whatsappDelivery?.waMeUrl || '', /^https:\/\/wa\.me\/919876500001/);
 
   // 3. Reject fractional quantity on sealed product (allowLooseSale: false) -> 422
@@ -586,7 +598,16 @@ test('Phase 4: Cash billing supports new, walk-in, and credit farmers without al
   const replayJson = await replayRes.json();
   assert.equal(replayJson._idempotent, true);
 
-  // 6. WhatsApp retry appends to retryHistory without duplicating invoice
+  // 6. Staff manual send without token creates failed log (attempt #1) & retry appends attempt #2 without duplicating invoice
+  const sendRes = await fetch(`${baseUrl}/api/shop/whatsapp/invoices/${looseSale._id}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+    body: JSON.stringify({}),
+  });
+  assert.equal(sendRes.status, 200);
+  const sendJson = await sendRes.json();
+  assert.equal(sendJson.status, 'failed');
+
   const retryRes = await fetch(`${baseUrl}/api/shop/whatsapp/invoices/${looseSale._id}/retry`, {
     method: 'POST',
     headers: { Authorization: `Bearer ${token}` },

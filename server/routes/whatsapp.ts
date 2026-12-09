@@ -3,9 +3,11 @@
  * Mounted at /api/shop/whatsapp, /api/whatsapp, and /api/v1/shop/whatsapp
  */
 import express from 'express';
+import mongoose from 'mongoose';
 import { Invoice } from '../db.js';
 import { ShopFarmer } from '../models/shopFarmer.js';
 import {
+  WhatsAppAlertSetting,
   WhatsAppMessage,
   WhatsAppTemplate,
   WhatsAppWebhookEvent,
@@ -16,6 +18,14 @@ import { logAudit } from '../utils/auditLog.js';
 
 const router = express.Router();
 router.use(authenticate);
+
+async function resolveGlobalSettingsAuditObjectId(): Promise<mongoose.Types.ObjectId> {
+  const doc: any = await WhatsAppAlertSetting.findOne({ alertType: 'whatsapp_global' }).select('_id').lean();
+  if (doc?._id && mongoose.Types.ObjectId.isValid(String(doc._id))) {
+    return new mongoose.Types.ObjectId(String(doc._id));
+  }
+  return new mongoose.Types.ObjectId();
+}
 
 function serializeMessageForDashboard(msg: any, farmerNameMap: Map<string, string>) {
   const resolvedName =
@@ -108,11 +118,13 @@ router.put('/settings', requireAnyAdmin, requirePermission('whatsapp:manage'), a
     const before = await WhatsAppService.getGlobalAutomationSettings();
     const updated = await WhatsAppService.updateGlobalAutomationSettings(req.body, String(req.user.id));
 
+    const documentId = await resolveGlobalSettingsAuditObjectId();
     await logAudit({
       tenantId: req.user.tenantId || 'shop',
       action: 'WHATSAPP_SETTINGS_UPDATE',
       userId: String(req.user.id),
       collection: 'whatsappalertsettings',
+      documentId,
       before,
       after: updated,
     });
@@ -171,11 +183,13 @@ router.put('/alert-settings', requireAnyAdmin, requirePermission('whatsapp:manag
     const before = await WhatsAppService.getGlobalAutomationSettings();
     const updated = await WhatsAppService.updateGlobalAutomationSettings(req.body, String(req.user.id));
 
+    const documentId = await resolveGlobalSettingsAuditObjectId();
     await logAudit({
       tenantId: req.user.tenantId || 'shop',
       action: 'WHATSAPP_ALERT_SETTINGS_UPDATE',
       userId: String(req.user.id),
       collection: 'whatsappalertsettings',
+      documentId,
       before,
       after: updated,
     });
