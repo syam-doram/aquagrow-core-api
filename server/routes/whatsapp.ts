@@ -3,6 +3,7 @@
  * Mounted at /api/shop/whatsapp, /api/whatsapp, and /api/v1/shop/whatsapp
  */
 import express from 'express';
+import rateLimit from 'express-rate-limit';
 import mongoose from 'mongoose';
 import { Invoice } from '../db.js';
 import { ShopFarmer } from '../models/shopFarmer.js';
@@ -13,11 +14,20 @@ import {
   WhatsAppWebhookEvent,
 } from '../models/whatsapp.js';
 import { buildInvoiceShareText, WhatsAppService } from '../services/whatsappService.js';
-import { authenticate, requireAnyAdmin, requirePermission } from '../middleware/auth.js';
+import { authenticate, requireAnyAdmin, requirePermission, requireSuperAdmin } from '../middleware/auth.js';
 import { logAudit } from '../utils/auditLog.js';
 
 const router = express.Router();
 router.use(authenticate);
+
+const sandboxTestLimiter = rateLimit({
+  windowMs: 10 * 60 * 1000,
+  max: 5,
+  skip: () => process.env.NODE_ENV === 'test',
+  message: { error: 'Rate limit exceeded for WhatsApp Sandbox test messages. Please wait 10 minutes.' },
+  standardHeaders: true,
+  legacyHeaders: false,
+});
 
 async function resolveGlobalSettingsAuditObjectId(): Promise<mongoose.Types.ObjectId> {
   const doc: any = await WhatsAppAlertSetting.findOne({ alertType: 'whatsapp_global' }).select('_id').lean();
@@ -103,10 +113,13 @@ router.get('/webhook-events', requireAnyAdmin, requirePermission('whatsapp:manag
 
 router.get('/settings', requireAnyAdmin, requirePermission('whatsapp:manage'), async (_req, res) => {
   try {
-    const settings = await WhatsAppService.getGlobalAutomationSettings();
+    const [settings, configSummary] = await Promise.all([
+      WhatsAppService.getGlobalAutomationSettings(),
+      WhatsAppService.getSafeConfigSummaryWithDbState(),
+    ]);
     res.json({
       ...settings,
-      configSummary: WhatsAppService.getSafeConfigSummary(),
+      configSummary,
     });
   } catch {
     res.status(500).json({ error: 'Server error' });
@@ -131,7 +144,7 @@ router.put('/settings', requireAnyAdmin, requirePermission('whatsapp:manage'), a
 
     res.json({
       ...updated,
-      configSummary: WhatsAppService.getSafeConfigSummary(),
+      configSummary: await WhatsAppService.getSafeConfigSummaryWithDbState(),
     });
   } catch {
     res.status(500).json({ error: 'Server error' });
@@ -310,6 +323,9 @@ router.post('/templates', requireAnyAdmin, requirePermission('whatsapp:manage'),
     const { name, content, body, type, language, category, headerFormat, metaApprovalStatus, isActive } = req.body;
     const finalContent = content ?? body;
     if (!name || !finalContent) return res.status(400).json({ error: 'name and content are required' });
+    const allowedManualApproval = ['local_draft', 'pending', 'rejected'].includes(String(metaApprovalStatus || ''))
+      ? metaApprovalStatus
+      : 'local_draft';
     const tmpl = new WhatsAppTemplate({
       name: String(name).trim(),
       content: String(finalContent),
@@ -317,7 +333,7 @@ router.post('/templates', requireAnyAdmin, requirePermission('whatsapp:manage'),
       language: language ? String(language).trim() : 'en',
       category: category || 'UTILITY',
       headerFormat: headerFormat || 'DOCUMENT',
-      metaApprovalStatus: metaApprovalStatus || 'local_draft',
+      metaApprovalStatus: allowedManualApproval,
       isActive: isActive !== undefined ? Boolean(isActive) : true,
     });
     await tmpl.save();
@@ -338,7 +354,9 @@ router.put('/templates/:id', requireAnyAdmin, requirePermission('whatsapp:manage
     if (language !== undefined) updates.language = String(language).trim();
     if (category !== undefined) updates.category = category;
     if (headerFormat !== undefined) updates.headerFormat = headerFormat;
-    if (metaApprovalStatus !== undefined) updates.metaApprovalStatus = metaApprovalStatus;
+    if (metaApprovalStatus !== undefined && ['local_draft', 'pending', 'rejected'].includes(String(metaApprovalStatus))) {
+      updates.metaApprovalStatus = metaApprovalStatus;
+    }
     if (isActive !== undefined) updates.isActive = Boolean(isActive);
 
     const tmpl = await WhatsAppTemplate.findByIdAndUpdate(
@@ -365,11 +383,89 @@ router.delete('/templates/:id', requireAnyAdmin, requirePermission('whatsapp:man
 
 router.get('/config', requireAnyAdmin, requirePermission('whatsapp:manage'), async (_req, res) => {
   try {
-    res.json(WhatsAppService.getSafeConfigSummary());
+    res.json(await WhatsAppService.getSafeConfigSummaryWithDbState());
   } catch {
     res.status(500).json({ error: 'Server error' });
   }
 });
+
+// ── Live Meta Cloud API Diagnostics (Super Admin + whatsapp:manage only) ───────
+router.get('/meta/diagnostics', requireSuperAdmin, requirePermission('whatsapp:manage'), async (req: any, res) => {
+  try {
+    const templateName = req.query?.templateName ? String(req.query.templateName) : undefined;
+    const result = await WhatsAppService.runMetaDiagnostics({
+      templateName,
+      updatedBy: String(req.user.id),
+    });
+    const documentId = await resolveGlobalSettingsAuditObjectId();
+    await logAudit({
+      tenantId: req.user.tenantId || 'shop',
+      action: 'WHATSAPP_META_DIAGNOSTICS',
+      userId: String(req.user.id),
+      collection: 'whatsappalertsettings',
+      documentId,
+      before: null,
+      after: {
+        overallStatus: result.overallStatus,
+        checkedAt: result.checkedAt,
+        templateStatus: result.checks?.template?.status,
+      },
+    }).catch(() => {});
+    res.json(result);
+  } catch (e: any) {
+    res.status(500).json({ error: e?.message || 'Meta diagnostics failed' });
+  }
+});
+
+// ── Isolated Sandbox Test Message Send (Super Admin + whatsapp:manage only) ───
+router.post(
+  '/meta/sandbox-test',
+  requireSuperAdmin,
+  requirePermission('whatsapp:manage'),
+  sandboxTestLimiter,
+  async (req: any, res) => {
+    try {
+      const result = await WhatsAppService.sendSandboxTestTemplate({
+        recipient: req.body?.recipient,
+        templateName: req.body?.templateName,
+        templateLanguage: req.body?.templateLanguage,
+        confirmSandboxSend: Boolean(req.body?.confirmSandboxSend),
+        idempotencyKey: req.body?.idempotencyKey || req.headers['idempotency-key'],
+        triggeredBy: String(req.user.id),
+      });
+
+      const docId =
+        result?.logId && mongoose.Types.ObjectId.isValid(String(result.logId))
+          ? new mongoose.Types.ObjectId(String(result.logId))
+          : new mongoose.Types.ObjectId();
+
+      await logAudit({
+        tenantId: req.user.tenantId || 'shop',
+        action: 'WHATSAPP_SANDBOX_TEST_SEND',
+        userId: String(req.user.id),
+        collection: 'whatsappmessages',
+        documentId: docId,
+        before: null,
+        after: {
+          status: result.status,
+          templateName: result.templateName,
+          providerMessageId: result.providerMessageId,
+          duplicatePrevented: result.duplicatePrevented,
+        },
+      }).catch(() => {});
+
+      res.json(result);
+    } catch (e: any) {
+      const codeNum = Number(e?.statusCode) || 500;
+      res.status(codeNum).json({
+        error: e?.message || 'Sandbox test send failed',
+        code: e?.code,
+        metaErrorCode: e?.metaErrorCode,
+        actionableHint: e?.actionableHint,
+      });
+    }
+  }
+);
 
 router.get('/stats', requireAnyAdmin, requirePermission('whatsapp:manage'), async (_req, res) => {
   try {

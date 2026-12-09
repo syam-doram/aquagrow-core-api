@@ -613,3 +613,52 @@ export async function generateInvoicePdfBuffer(
 
   return { buffer, filename, invoiceNumber, documentTitle, contract };
 }
+
+/**
+ * Generates an isolated synthetic A4 PDF for Sandbox template header testing.
+ * Never queries or exposes any farmer, invoice, or financial data.
+ */
+export async function generateSandboxTestPdfBuffer(): Promise<Buffer> {
+  return new Promise<Buffer>((resolve, reject) => {
+    try {
+      const doc = new PDFDocument({
+        size: 'A4',
+        margin: 40,
+        compress: true,
+        info: {
+          Title: 'SANDBOX-TEST - Kakatiya Aqua Needs',
+          Author: 'KAKATIYA AQUA NEEDS',
+          Subject: 'WhatsApp Cloud API Sandbox Verification Document',
+        },
+      });
+      registerFonts(doc);
+      const chunks: Buffer[] = [];
+      doc.on('data', (c: Buffer) => chunks.push(c));
+      doc.on('end', () => resolve(Buffer.concat(chunks)));
+      doc.on('error', reject);
+
+      drawMixedText(doc, 'KAKATIYA AQUA NEEDS — SANDBOX TEST', 40, 48, {
+        width: 515,
+        bold: true,
+        fontSize: 15,
+        color: '#065f46',
+      });
+      drawMixedText(doc, 'కాకతీయ అక్వా నీడ్స్ · వాట్సాప్ శాండ్‌బాక్స్ పరీక్ష పత్రం', 40, 70, {
+        width: 515,
+        fontSize: 10,
+        color: '#475569',
+      });
+      doc.moveTo(40, 92).lineTo(555, 92).lineWidth(1).strokeColor('#047857').stroke();
+      drawMixedText(
+        doc,
+        'Reference: SANDBOX-TEST-001\nEnvironment: Staging Sandbox Only (No real farmer or invoice record used)\nAmount Sample: ₹100.00 (TEST_ONLY)',
+        40,
+        108,
+        { width: 515, fontSize: 10, color: '#0f172a' }
+      );
+      doc.end();
+    } catch (err) {
+      reject(err);
+    }
+  });
+}
