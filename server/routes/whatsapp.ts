@@ -1,28 +1,138 @@
 /**
  * WhatsApp Integration Route
- * Mounted at /api/shop/whatsapp and /api/whatsapp
+ * Mounted at /api/shop/whatsapp, /api/whatsapp, and /api/v1/shop/whatsapp
  */
 import express from 'express';
+import mongoose from 'mongoose';
 import { Invoice } from '../db.js';
 import { ShopFarmer } from '../models/shopFarmer.js';
-import { WhatsAppMessage, WhatsAppAlertSetting, WhatsAppTemplate } from '../models/whatsapp.js';
+import {
+  WhatsAppAlertSetting,
+  WhatsAppMessage,
+  WhatsAppTemplate,
+  WhatsAppWebhookEvent,
+} from '../models/whatsapp.js';
 import { buildInvoiceShareText, WhatsAppService } from '../services/whatsappService.js';
 import { authenticate, requireAnyAdmin, requirePermission } from '../middleware/auth.js';
+import { logAudit } from '../utils/auditLog.js';
 
 const router = express.Router();
 router.use(authenticate);
 
+async function resolveGlobalSettingsAuditObjectId(): Promise<mongoose.Types.ObjectId> {
+  const doc: any = await WhatsAppAlertSetting.findOne({ alertType: 'whatsapp_global' }).select('_id').lean();
+  if (doc?._id && mongoose.Types.ObjectId.isValid(String(doc._id))) {
+    return new mongoose.Types.ObjectId(String(doc._id));
+  }
+  return new mongoose.Types.ObjectId();
+}
+
+function serializeMessageForDashboard(msg: any, farmerNameMap: Map<string, string>) {
+  const resolvedName =
+    msg.farmerName ||
+    (msg.farmerId && farmerNameMap.get(String(msg.farmerId))) ||
+    (msg.farmerId === 'WALK_IN' ? 'Walk-in Customer' : msg.farmerId || 'Customer');
+  return {
+    ...msg,
+    farmerName: resolvedName,
+    phone: msg.phoneNumber || '',
+    templateName: msg.templateName || msg.messageType || 'invoice',
+    canRetrySafely: msg.canRetrySafely !== false && !msg.ambiguousFailure,
+  };
+}
+
+async function queryMessagesWithFarmerNames(query: any) {
+  const filter: any = {};
+  if (query.status) filter.status = query.status;
+  if (query.from || query.to) {
+    filter.createdAt = {};
+    if (query.from) filter.createdAt.$gte = new Date(String(query.from));
+    if (query.to) {
+      const end = new Date(String(query.to));
+      end.setHours(23, 59, 59, 999);
+      filter.createdAt.$lte = end;
+    }
+  }
+  if (query.farmerId) {
+    const q = String(query.farmerId).trim();
+    filter.$or = [
+      { farmerId: q },
+      { farmerName: { $regex: q.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), $options: 'i' } },
+      { invoiceNumber: { $regex: q.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), $options: 'i' } },
+      { phoneNumber: { $regex: q.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), $options: 'i' } },
+    ];
+  }
+
+  const logs = await WhatsAppMessage.find(filter)
+    .sort({ createdAt: -1 })
+    .limit(Math.min(200, Number(query.limit) || 100))
+    .lean();
+
+  const fIds = [...new Set(logs.map((l: any) => l.farmerId).filter((id: string) => id && id !== 'WALK_IN' && /^[a-f0-9]{24}$/i.test(id)))];
+  const farmers = fIds.length ? await ShopFarmer.find({ _id: { $in: fIds } }).select('name').lean() : [];
+  const nameMap = new Map<string, string>((farmers as any[]).map((f) => [String(f._id), f.name]));
+
+  return logs.map((m: any) => serializeMessageForDashboard(m, nameMap));
+}
+
 router.get('/logs', requireAnyAdmin, requirePermission('whatsapp:manage'), async (req, res) => {
   try {
-    const filter: any = {};
-    if (req.query.status)   filter.status = req.query.status;
-    if (req.query.farmerId) filter.farmerId = req.query.farmerId;
+    res.json(await queryMessagesWithFarmerNames(req.query));
+  } catch {
+    res.status(500).json({ error: 'Server error' });
+  }
+});
 
-    const logs = await WhatsAppMessage.find(filter)
-      .sort({ createdAt: -1 })
-      .limit(Number(req.query.limit) || 100);
+router.get('/messages', requireAnyAdmin, requirePermission('whatsapp:manage'), async (req, res) => {
+  try {
+    res.json(await queryMessagesWithFarmerNames(req.query));
+  } catch {
+    res.status(500).json({ error: 'Server error' });
+  }
+});
 
-    res.json(logs);
+router.get('/webhook-events', requireAnyAdmin, requirePermission('whatsapp:manage'), async (req, res) => {
+  try {
+    const limit = Math.min(100, Number(req.query.limit) || 30);
+    const events = await WhatsAppWebhookEvent.find().sort({ createdAt: -1 }).limit(limit).lean();
+    res.json(events);
+  } catch {
+    res.status(500).json({ error: 'Server error' });
+  }
+});
+
+router.get('/settings', requireAnyAdmin, requirePermission('whatsapp:manage'), async (_req, res) => {
+  try {
+    const settings = await WhatsAppService.getGlobalAutomationSettings();
+    res.json({
+      ...settings,
+      configSummary: WhatsAppService.getSafeConfigSummary(),
+    });
+  } catch {
+    res.status(500).json({ error: 'Server error' });
+  }
+});
+
+router.put('/settings', requireAnyAdmin, requirePermission('whatsapp:manage'), async (req: any, res) => {
+  try {
+    const before = await WhatsAppService.getGlobalAutomationSettings();
+    const updated = await WhatsAppService.updateGlobalAutomationSettings(req.body, String(req.user.id));
+
+    const documentId = await resolveGlobalSettingsAuditObjectId();
+    await logAudit({
+      tenantId: req.user.tenantId || 'shop',
+      action: 'WHATSAPP_SETTINGS_UPDATE',
+      userId: String(req.user.id),
+      collection: 'whatsappalertsettings',
+      documentId,
+      before,
+      after: updated,
+    });
+
+    res.json({
+      ...updated,
+      configSummary: WhatsAppService.getSafeConfigSummary(),
+    });
   } catch {
     res.status(500).json({ error: 'Server error' });
   }
@@ -39,18 +149,52 @@ router.get('/settings/expiry-alerts', requireAnyAdmin, requirePermission('whatsa
 
 router.put('/settings/expiry-alerts', requireAnyAdmin, requirePermission('whatsapp:manage'), async (req: any, res) => {
   try {
-    const { enabled, daysBeforeExpiry } = req.body;
-    let settings = await WhatsAppAlertSetting.findOne({ alertType: 'batch_expiry' });
-    if (!settings) {
-      settings = new WhatsAppAlertSetting({ alertType: 'batch_expiry' });
-    }
+    const updated = await WhatsAppService.updateGlobalAutomationSettings(
+      {
+        expiryAlerts: {
+          enabled: req.body?.enabled,
+          days: {
+            d30: Array.isArray(req.body?.daysBeforeExpiry) ? req.body.daysBeforeExpiry.includes(30) : false,
+            d15: Array.isArray(req.body?.daysBeforeExpiry) ? req.body.daysBeforeExpiry.includes(15) : false,
+            d7: Array.isArray(req.body?.daysBeforeExpiry) ? req.body.daysBeforeExpiry.includes(7) : false,
+          },
+          sendTime: req.body?.sendTime || '09:00',
+        },
+      },
+      String(req.user.id)
+    );
+    res.json(updated.expiryAlerts);
+  } catch {
+    res.status(500).json({ error: 'Server error' });
+  }
+});
 
-    if (enabled != null) settings.enabled = Boolean(enabled);
-    if (Array.isArray(daysBeforeExpiry)) settings.daysBeforeExpiry = daysBeforeExpiry;
-    settings.updatedBy = req.user.id;
-    await settings.save();
-
+router.get('/alert-settings', requireAnyAdmin, requirePermission('whatsapp:manage'), async (_req, res) => {
+  try {
+    const settings = await WhatsAppService.getGlobalAutomationSettings();
     res.json(settings);
+  } catch {
+    res.status(500).json({ error: 'Server error' });
+  }
+});
+
+router.put('/alert-settings', requireAnyAdmin, requirePermission('whatsapp:manage'), async (req: any, res) => {
+  try {
+    const before = await WhatsAppService.getGlobalAutomationSettings();
+    const updated = await WhatsAppService.updateGlobalAutomationSettings(req.body, String(req.user.id));
+
+    const documentId = await resolveGlobalSettingsAuditObjectId();
+    await logAudit({
+      tenantId: req.user.tenantId || 'shop',
+      action: 'WHATSAPP_ALERT_SETTINGS_UPDATE',
+      userId: String(req.user.id),
+      collection: 'whatsappalertsettings',
+      documentId,
+      before,
+      after: updated,
+    });
+
+    res.json(updated);
   } catch {
     res.status(500).json({ error: 'Server error' });
   }
@@ -71,6 +215,7 @@ router.post('/invoices/:id', requirePermission('sales:create'), async (req: any,
       phoneNumber: req.body?.phoneNumber,
       farmerName: req.body?.farmerName,
       pdfUrl: req.body?.pdfUrl,
+      confirmAmbiguousOverride: Boolean(req.body?.confirmAmbiguousOverride && req.user?.userType === 'admin'),
       triggeredBy: req.user?.id || 'staff',
     });
     res.json(result);
@@ -83,8 +228,23 @@ router.post('/invoices/:id', requirePermission('sales:create'), async (req: any,
 
 router.post('/invoices/:id/retry', requirePermission('sales:create'), async (req: any, res) => {
   try {
+    const allowOverride = Boolean(req.body?.confirmAmbiguousOverride && (req.userPermissions?.has('whatsapp:manage') || req.user?.userType === 'admin'));
+    const existing: any = await WhatsAppMessage.findOne(
+      req.body?.messageId ? { _id: req.body.messageId } : { referenceId: req.params.id, messageType: 'invoice' }
+    )
+      .sort({ createdAt: -1 })
+      .lean();
+    if (existing && (existing.ambiguousFailure || existing.status === 'ambiguous_review_required') && !allowOverride) {
+      return res.status(409).json({
+        error: 'Previous Meta API attempt had an ambiguous outcome and may have already been accepted. Verify delivery before overriding.',
+        code: 'AMBIGUOUS_SEND_LOCKED',
+        status: existing.status,
+      });
+    }
+
     const result = await WhatsAppService.retryInvoiceMessage(req.params.id, {
       messageId: req.body?.messageId,
+      confirmAmbiguousOverride: allowOverride,
       triggeredBy: req.user?.id || 'staff',
     });
     res.json(result);
@@ -94,49 +254,74 @@ router.post('/invoices/:id/retry', requirePermission('sales:create'), async (req
   }
 });
 
-router.get('/messages', requireAnyAdmin, requirePermission('whatsapp:manage'), async (req, res) => {
-  try {
-    const filter: any = {};
-    if (req.query.status)   filter.status = req.query.status;
-    if (req.query.farmerId) filter.farmerId = req.query.farmerId;
-    const logs = await WhatsAppMessage.find(filter)
-      .sort({ createdAt: -1 })
-      .limit(Number(req.query.limit) || 100);
-    res.json(logs);
-  } catch { res.status(500).json({ error: 'Server error' }); }
-});
-
 router.post('/retry/:id', requireAnyAdmin, requirePermission('whatsapp:manage'), async (req: any, res) => {
   try {
-    const msg = await WhatsAppMessage.findById(req.params.id);
+    const msg: any = await WhatsAppMessage.findById(req.params.id).lean();
     if (!msg) return res.status(404).json({ error: 'Message not found' });
-    msg.status = 'pending';
-    msg.retryCount = (msg.retryCount || 0) + 1;
-    msg.updatedAt = new Date();
-    await msg.save();
-    res.json({ success: true, message: 'Queued for retry' });
-  } catch { res.status(500).json({ error: 'Server error' }); }
+
+    if (['sent', 'delivered', 'read'].includes(msg.status)) {
+      return res.status(409).json({ error: `Message already ${msg.status}; duplicate retry prevented.`, code: 'ALREADY_SENT' });
+    }
+    const allowOverride = Boolean(req.body?.confirmAmbiguousOverride);
+    if ((msg.ambiguousFailure || msg.status === 'ambiguous_review_required') && !allowOverride) {
+      return res.status(409).json({
+        error: 'Previous Meta API attempt had an ambiguous outcome. Pass confirmAmbiguousOverride after verifying delivery.',
+        code: 'AMBIGUOUS_SEND_LOCKED',
+      });
+    }
+
+    if (msg.messageType === 'invoice' && msg.referenceId) {
+      const result = await WhatsAppService.retryInvoiceMessage(String(msg.referenceId), {
+        messageId: String(msg._id),
+        confirmAmbiguousOverride: allowOverride,
+        triggeredBy: String(req.user.id),
+      });
+      return res.json(result);
+    }
+
+    const updated = await WhatsAppMessage.findByIdAndUpdate(
+      req.params.id,
+      { $set: { status: 'queued' }, $inc: { retryCount: 1 } },
+      { new: true }
+    );
+    res.json({ success: true, message: 'Queued for retry', item: updated });
+  } catch {
+    res.status(500).json({ error: 'Server error' });
+  }
 });
 
 router.get('/templates', requireAnyAdmin, requirePermission('whatsapp:manage'), async (_req, res) => {
   try {
-    const templates = await WhatsAppTemplate.find().sort({ createdAt: -1 });
-    res.json(templates);
-  } catch { res.status(500).json({ error: 'Server error' }); }
+    const templates = await WhatsAppTemplate.find().sort({ createdAt: -1 }).lean();
+    res.json(
+      templates.map((t: any) => ({
+        ...t,
+        body: t.content || '',
+        status: t.isActive !== false ? 'active' : 'inactive',
+      }))
+    );
+  } catch {
+    res.status(500).json({ error: 'Server error' });
+  }
 });
 
 router.post('/templates', requireAnyAdmin, requirePermission('whatsapp:manage'), async (req: any, res) => {
   try {
-    const { name, content, type, isActive } = req.body;
-    if (!name || !content) return res.status(400).json({ error: 'name and content are required' });
+    const { name, content, body, type, language, category, headerFormat, metaApprovalStatus, isActive } = req.body;
+    const finalContent = content ?? body;
+    if (!name || !finalContent) return res.status(400).json({ error: 'name and content are required' });
     const tmpl = new WhatsAppTemplate({
       name: String(name).trim(),
-      content: String(content),
-      type: type ? String(type).trim() : undefined,
+      content: String(finalContent),
+      type: type ? String(type).trim() : 'invoice',
+      language: language ? String(language).trim() : 'en',
+      category: category || 'UTILITY',
+      headerFormat: headerFormat || 'DOCUMENT',
+      metaApprovalStatus: metaApprovalStatus || 'local_draft',
       isActive: isActive !== undefined ? Boolean(isActive) : true,
     });
     await tmpl.save();
-    res.status(201).json(tmpl);
+    res.status(201).json({ ...tmpl.toObject(), body: tmpl.content, status: tmpl.isActive ? 'active' : 'inactive' });
   } catch (e: any) {
     if (e.code === 11000) return res.status(409).json({ error: 'Template name already exists' });
     res.status(500).json({ error: 'Server error' });
@@ -145,11 +330,15 @@ router.post('/templates', requireAnyAdmin, requirePermission('whatsapp:manage'),
 
 router.put('/templates/:id', requireAnyAdmin, requirePermission('whatsapp:manage'), async (req: any, res) => {
   try {
-    const { name, content, type, isActive } = req.body;
+    const { name, content, body, type, language, category, headerFormat, metaApprovalStatus, isActive } = req.body;
     const updates: Record<string, any> = {};
     if (name !== undefined) updates.name = String(name).trim();
-    if (content !== undefined) updates.content = String(content);
+    if (content !== undefined || body !== undefined) updates.content = String(content ?? body);
     if (type !== undefined) updates.type = String(type).trim();
+    if (language !== undefined) updates.language = String(language).trim();
+    if (category !== undefined) updates.category = category;
+    if (headerFormat !== undefined) updates.headerFormat = headerFormat;
+    if (metaApprovalStatus !== undefined) updates.metaApprovalStatus = metaApprovalStatus;
     if (isActive !== undefined) updates.isActive = Boolean(isActive);
 
     const tmpl = await WhatsAppTemplate.findByIdAndUpdate(
@@ -158,8 +347,10 @@ router.put('/templates/:id', requireAnyAdmin, requirePermission('whatsapp:manage
       { new: true, runValidators: true }
     );
     if (!tmpl) return res.status(404).json({ error: 'Template not found' });
-    res.json(tmpl);
-  } catch { res.status(500).json({ error: 'Server error' }); }
+    res.json({ ...tmpl.toObject(), body: tmpl.content, status: tmpl.isActive ? 'active' : 'inactive' });
+  } catch {
+    res.status(500).json({ error: 'Server error' });
+  }
 });
 
 router.delete('/templates/:id', requireAnyAdmin, requirePermission('whatsapp:manage'), async (req, res) => {
@@ -167,51 +358,54 @@ router.delete('/templates/:id', requireAnyAdmin, requirePermission('whatsapp:man
     const tmpl = await WhatsAppTemplate.findByIdAndDelete(req.params.id);
     if (!tmpl) return res.status(404).json({ error: 'Template not found' });
     res.status(204).send();
-  } catch { res.status(500).json({ error: 'Server error' }); }
+  } catch {
+    res.status(500).json({ error: 'Server error' });
+  }
 });
 
 router.get('/config', requireAnyAdmin, requirePermission('whatsapp:manage'), async (_req, res) => {
   try {
-    const configured = Boolean(
-      (process.env.WHATSAPP_API_TOKEN && process.env.WHATSAPP_PHONE_NUMBER_ID) ||
-      process.env.WHATSAPP_API_KEY ||
-      process.env.TWILIO_SID ||
-      process.env.WA_TOKEN
-    );
-    res.json({ configured, provider: configured ? 'configured' : 'not_configured' });
-  } catch { res.status(500).json({ error: 'Server error' }); }
+    res.json(WhatsAppService.getSafeConfigSummary());
+  } catch {
+    res.status(500).json({ error: 'Server error' });
+  }
 });
 
 router.get('/stats', requireAnyAdmin, requirePermission('whatsapp:manage'), async (_req, res) => {
   try {
-    const [total, delivered, failed, pending] = await Promise.all([
+    const monthStart = new Date();
+    monthStart.setDate(1);
+    monthStart.setHours(0, 0, 0, 0);
+
+    const [total, sent, delivered, read, failed, ambiguous, pending, sentThisMonth] = await Promise.all([
       WhatsAppMessage.countDocuments({}),
+      WhatsAppMessage.countDocuments({ status: 'sent' }),
       WhatsAppMessage.countDocuments({ status: 'delivered' }),
+      WhatsAppMessage.countDocuments({ status: 'read' }),
       WhatsAppMessage.countDocuments({ status: 'failed' }),
-      WhatsAppMessage.countDocuments({ status: 'pending' }),
+      WhatsAppMessage.countDocuments({ status: 'ambiguous_review_required' }),
+      WhatsAppMessage.countDocuments({ status: { $in: ['queued', 'dispatching', 'pending'] } }),
+      WhatsAppMessage.countDocuments({ createdAt: { $gte: monthStart }, status: { $in: ['sent', 'delivered', 'read'] } }),
     ]);
-    res.json({ total, delivered, failed, pending, deliveryRate: total > 0 ? Math.round((delivered / total) * 100) : 0 });
-  } catch { res.status(500).json({ error: 'Server error' }); }
-});
+    const deliveredOrRead = delivered + read;
+    const totalAttempted = sent + deliveredOrRead + failed + ambiguous;
+    const deliveryRate = totalAttempted > 0 ? Math.round(((sent + deliveredOrRead) / totalAttempted) * 1000) / 10 : 0;
 
-router.get('/alert-settings', requireAnyAdmin, requirePermission('whatsapp:manage'), async (_req, res) => {
-  try {
-    const settings = await WhatsAppService.getAlertSettings();
-    res.json(settings);
-  } catch { res.status(500).json({ error: 'Server error' }); }
-});
-
-router.put('/alert-settings', requireAnyAdmin, requirePermission('whatsapp:manage'), async (req: any, res) => {
-  try {
-    const { enabled, daysBeforeExpiry } = req.body;
-    let settings = await WhatsAppAlertSetting.findOne({ alertType: 'batch_expiry' });
-    if (!settings) settings = new WhatsAppAlertSetting({ alertType: 'batch_expiry' });
-    if (enabled != null) settings.enabled = Boolean(enabled);
-    if (Array.isArray(daysBeforeExpiry)) settings.daysBeforeExpiry = daysBeforeExpiry;
-    settings.updatedBy = req.user.id;
-    await settings.save();
-    res.json(settings);
-  } catch { res.status(500).json({ error: 'Server error' }); }
+    res.json({
+      total,
+      sent,
+      delivered: deliveredOrRead,
+      read,
+      failed,
+      ambiguous,
+      pending,
+      totalSentThisMonth: sentThisMonth,
+      failedMessages: failed + ambiguous,
+      deliveryRate,
+    });
+  } catch {
+    res.status(500).json({ error: 'Server error' });
+  }
 });
 
 // ── POST /prepare/invoice/:id — stable non-sending WhatsApp invoice share contract ─
@@ -223,14 +417,16 @@ router.post('/prepare/invoice/:id', requirePermission('sales:create'), async (re
     if (!invoice) return res.status(404).json({ error: 'Invoice not found' });
 
     let farmerName = invoice.walkInCustomer?.name || req.body?.farmerName || 'Customer';
-    let phoneNumber = invoice.walkInCustomer?.phoneNumber || req.body?.phoneNumber || '';
+    let phoneNumber = invoice.walkInCustomer?.whatsappNumber || invoice.walkInCustomer?.phoneNumber || req.body?.phoneNumber || '';
     let outstandingPaise = 0;
 
     if (invoice.farmerId && invoice.farmerId !== 'WALK_IN') {
-      const farmer: any = await ShopFarmer.findById(invoice.farmerId).select('name phoneNumber totalCreditPaise totalCredit').lean();
+      const farmer: any = await ShopFarmer.findById(invoice.farmerId)
+        .select('name phoneNumber whatsappNumber totalCreditPaise totalCredit')
+        .lean();
       if (farmer) {
-        farmerName = farmer.name;
-        phoneNumber = phoneNumber || farmer.phoneNumber;
+        farmerName = invoice.farmerSnapshot?.name || farmer.name;
+        phoneNumber = phoneNumber || farmer.whatsappNumber || farmer.phoneNumber || '';
         outstandingPaise = farmer.totalCreditPaise ?? Math.round((farmer.totalCredit || 0) * 100);
       }
     }
@@ -241,6 +437,7 @@ router.post('/prepare/invoice/:id', requirePermission('sales:create'), async (re
       quantity: it.quantity,
       unit: it.unit || it.productId?.baseStockUnit || 'unit',
       total: Number((it.totalPaise ?? 0) / 100) || Number(it.total || 0),
+      discount: Number((it.discountAmountPaise ?? 0) / 100),
     }));
     const usageInstructions = (invoice.items || [])
       .map((it: any) => {
@@ -260,6 +457,10 @@ router.post('/prepare/invoice/:id', requirePermission('sales:create'), async (re
       invoiceNumber: invoice.invoiceNumber,
       invoiceId: String(invoice._id),
       customerName: farmerName,
+      originalSubtotal: invoice.originalSubtotalPaise != null ? invoice.originalSubtotalPaise / 100 : undefined,
+      discountTotal: invoice.discountTotalPaise != null ? invoice.discountTotalPaise / 100 : undefined,
+      taxableTotal: invoice.subtotalPaise != null ? invoice.subtotalPaise / 100 : undefined,
+      gstTotal: invoice.gstTotalPaise != null ? invoice.gstTotalPaise / 100 : undefined,
       totalAmount: totalRupees,
       paidAmount: Number((invoice.paidAmountPaise ?? 0) / 100),
       creditAmount: Number((invoice.creditAmountPaise ?? 0) / 100),
@@ -309,10 +510,10 @@ router.post('/prepare/thank-you', requirePermission('sales:create'), async (req:
       }
     }
     if (farmerId && farmerId !== 'WALK_IN') {
-      const f: any = await ShopFarmer.findById(farmerId).select('name phoneNumber').lean();
+      const f: any = await ShopFarmer.findById(farmerId).select('name phoneNumber whatsappNumber').lean();
       if (f) {
         name = f.name;
-        phone = phone || f.phoneNumber;
+        phone = phone || f.whatsappNumber || f.phoneNumber;
       }
     }
 
@@ -335,7 +536,7 @@ router.post('/prepare/credit-reminder', requireAnyAdmin, requirePermission('what
     const { farmerId } = req.body;
     if (!farmerId) return res.status(400).json({ error: 'farmerId is required' });
     const f: any = await ShopFarmer.findById(farmerId)
-      .select('name farmerCode phoneNumber totalCreditPaise totalCredit creditLimitPaise creditStatus creditDueDays')
+      .select('name farmerCode phoneNumber whatsappNumber totalCreditPaise totalCredit creditLimitPaise creditStatus creditDueDays')
       .lean();
     if (!f) return res.status(404).json({ error: 'Farmer not found' });
 
@@ -349,7 +550,7 @@ router.post('/prepare/credit-reminder', requireAnyAdmin, requirePermission('what
         farmerId: f._id,
         farmerCode: f.farmerCode,
         farmerName: f.name,
-        phoneNumber: f.phoneNumber,
+        phoneNumber: f.whatsappNumber || f.phoneNumber,
       },
       outstandingCreditPaise: outP,
       creditDueDays: f.creditDueDays ?? 30,

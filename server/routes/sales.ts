@@ -20,6 +20,7 @@ import {
   recordPaymentOrCreditCollection,
 } from '../services/billingService.js';
 import { previewBillingDraft } from '../services/discountService.js';
+import { generateInvoicePdfBuffer } from '../services/invoicePdfService.js';
 import { logAudit } from '../utils/auditLog.js';
 import { sendErpError } from '../services/erpErrors.js';
 import {
@@ -544,6 +545,20 @@ router.get('/:id/print', requirePermission('sales:view'), async (req: any, res) 
   }
 });
 
+// ── GET /:id/pdf — Server-rendered A4 PDF invoice (costs strictly redacted) ──
+router.get('/:id/pdf', requirePermission('sales:view'), async (req: any, res) => {
+  try {
+    const { buffer, filename } = await generateInvoicePdfBuffer(req.params.id);
+    const disposition = req.query.download === '1' || req.query.download === 'true' ? 'attachment' : 'inline';
+    res.setHeader('Content-Type', 'application/pdf');
+    res.setHeader('Content-Disposition', `${disposition}; filename="${filename}"`);
+    res.setHeader('Cache-Control', 'private, max-age=60');
+    res.send(buffer);
+  } catch (err) {
+    sendErpError(res, err, '[sales pdf GET]');
+  }
+});
+
 // ── POST /:id/acknowledge — record customer receipt/acknowledgement ref ───────
 router.post('/:id/acknowledge', requirePermission('sales:create'), async (req: any, res) => {
   try {
@@ -664,21 +679,18 @@ router.post('/', requirePermission('sales:create'), async (req: any, res) => {
     }
 
     let whatsappDelivery: any = { status: 'skipped_not_opted_in', configured: WhatsAppService.isConfigured() };
-    const shouldAutoWhatsapp = Boolean(safeInv.whatsappOptIn);
-    if (shouldAutoWhatsapp) {
-      try {
-        whatsappDelivery = await WhatsAppService.sendInvoiceById(String(invoice._id), {
-          pdfUrl,
-          triggeredBy: `auto:${req.user.id}`,
-        });
-      } catch (waErr: any) {
-        whatsappDelivery = {
-          success: false,
-          configured: WhatsAppService.isConfigured(),
-          status: 'failed',
-          failureReason: waErr?.message || 'WhatsApp dispatch failed post-sale; invoice remains completed.',
-        };
-      }
+    try {
+      whatsappDelivery = await WhatsAppService.triggerAutoInvoiceIfEligible(String(invoice._id), {
+        pdfUrl,
+        triggeredBy: `auto:${req.user.id}`,
+      });
+    } catch (waErr: any) {
+      whatsappDelivery = {
+        success: false,
+        configured: WhatsAppService.isConfigured(),
+        status: 'failed',
+        failureReason: waErr?.message || 'WhatsApp dispatch failed post-sale; invoice remains completed.',
+      };
     }
 
     res.status(201).json({ ...safeInv, payments, whatsappDelivery });

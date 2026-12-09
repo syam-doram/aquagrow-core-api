@@ -38,6 +38,7 @@ import reportsRoutes from './routes/reports.js';
 import rolesRoutes from './routes/roles.js';
 import auditRoutes from './routes/audit.js';
 import whatsappRoutes from './routes/whatsapp.js';
+import whatsappWebhookRoutes from './routes/whatsappWebhook.js';
 import companyRoutes from './routes/company.js';
 import inventoryRoutes from './routes/inventory.js';
 import shopExpensesRoutes from './routes/shopExpenses.js';
@@ -49,7 +50,14 @@ const app = express();
 app.set('trust proxy', 1);
 const PORT = Number(process.env.PORT) || 3005;
 
-app.use(express.json({ limit: '10mb' }));
+app.use(express.json({
+  limit: '10mb',
+  verify: (req: any, _res, buf) => {
+    if (buf && buf.length) {
+      req.rawBody = buf;
+    }
+  },
+}));
 app.use(express.urlencoded({ limit: '10mb', extended: true }));
 
 const ALLOWED_ORIGINS = [
@@ -102,6 +110,7 @@ app.get('/api/v1/ready', (_req, res) => {
 });
 
 app.use('/api', apiLimiter);
+app.use(['/api/webhooks/whatsapp', '/api/v1/webhooks/whatsapp'], whatsappWebhookRoutes);
 app.use('/api/v1', common);
 app.use('/api/v1/farmer', farmer);
 app.use('/api/v1/admin', adminApi);

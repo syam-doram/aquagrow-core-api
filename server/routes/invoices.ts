@@ -13,6 +13,8 @@ import {
   createSaleInvoice,
   recordPaymentOrCreditCollection,
 } from '../services/billingService.js';
+import { generateInvoicePdfBuffer } from '../services/invoicePdfService.js';
+import { WhatsAppService } from '../services/whatsappService.js';
 import { sendErpError } from '../services/erpErrors.js';
 
 const router = express.Router();
@@ -101,6 +103,19 @@ router.get('/:id/print', requirePermission('sales:view'), async (req: any, res) 
   }
 });
 
+router.get('/:id/pdf', requirePermission('sales:view'), async (req: any, res) => {
+  try {
+    const { buffer, filename } = await generateInvoicePdfBuffer(req.params.id);
+    const disposition = req.query.download === '1' || req.query.download === 'true' ? 'attachment' : 'inline';
+    res.setHeader('Content-Type', 'application/pdf');
+    res.setHeader('Content-Disposition', `${disposition}; filename="${filename}"`);
+    res.setHeader('Cache-Control', 'private, max-age=60');
+    res.send(buffer);
+  } catch (err) {
+    sendErpError(res, err, '[invoices pdf GET]');
+  }
+});
+
 router.get('/:id', requirePermission('sales:view'), async (req: any, res) => {
   try {
     const invoice = await Invoice.findById(req.params.id)
@@ -128,13 +143,16 @@ router.post('/', requirePermission('sales:create'), async (req: any, res) => {
       overallDiscount,
       discountReason,
       discountApprovalId,
+      whatsappOptIn,
       payment,
       idempotencyKey,
+      pdfUrl,
     } = req.body;
     const { invoice, payments, _idempotent } = await createSaleInvoice({
       tenantId: req.user.tenantId || 'shop',
       customerType,
       billingMode,
+      whatsappOptIn: whatsappOptIn !== undefined ? Boolean(whatsappOptIn) : undefined,
       farmerId,
       walkInCustomer,
       customerAcknowledgement,
@@ -152,10 +170,33 @@ router.post('/', requirePermission('sales:create'), async (req: any, res) => {
     });
 
     const safeInv = serializeInvoice(invoice, req.user?.role);
-    res.status(_idempotent ? 200 : 201).json({
+    if (_idempotent) {
+      return res.status(200).json({
+        ...safeInv,
+        payments,
+        _idempotent: true,
+      });
+    }
+
+    let whatsappDelivery: any = { status: 'skipped_not_opted_in', configured: WhatsAppService.isConfigured() };
+    try {
+      whatsappDelivery = await WhatsAppService.triggerAutoInvoiceIfEligible(String(invoice._id), {
+        pdfUrl,
+        triggeredBy: `auto:${req.user.id}`,
+      });
+    } catch (waErr: any) {
+      whatsappDelivery = {
+        success: false,
+        configured: WhatsAppService.isConfigured(),
+        status: 'failed',
+        failureReason: waErr?.message || 'WhatsApp dispatch failed post-sale; invoice remains completed.',
+      };
+    }
+
+    res.status(201).json({
       ...safeInv,
       payments,
-      ...(_idempotent ? { _idempotent: true } : {}),
+      whatsappDelivery,
     });
   } catch (err) {
     sendErpError(res, err, '[invoices POST]');
