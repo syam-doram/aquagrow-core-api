@@ -26,6 +26,7 @@ import {
   computeAccountingInvoiceProfit,
   computeAllocationsCostExclGst,
   computeDraftFingerprint,
+  computeReceiptDisplaySummary,
 } from './billingPricingEngine.js';
 import {
   evaluateDiscountGovernance,
@@ -1596,6 +1597,21 @@ export async function buildInvoicePrintContract(invoiceId: string, userRole?: st
         ? 'BILL OF SUPPLY'
         : 'RETAIL INVOICE';
 
+  const discountSummary = {
+    originalTaxablePaise: safeInvoice.originalTaxablePaise ?? safeInvoice.subtotalPaise,
+    originalGstPaise: safeInvoice.originalGstPaise ?? safeInvoice.gstTotalPaise,
+    originalSubtotalPaise:
+      safeInvoice.originalSubtotalPaise ??
+      (Number(safeInvoice.totalAmountPaise || 0) + Number(safeInvoice.discountTotalPaise || 0)),
+    productDiscountTotalPaise: safeInvoice.productDiscountTotalPaise ?? 0,
+    overallDiscountMode: safeInvoice.overallDiscountMode || 'none',
+    overallDiscountValue: safeInvoice.overallDiscountValue ?? 0,
+    overallDiscountPaise: safeInvoice.overallDiscountPaise ?? 0,
+    discountTotalPaise: safeInvoice.discountTotalPaise ?? 0,
+    additionalDiscountPercent: safeInvoice.additionalDiscountPercent ?? 0,
+    discountReason: safeInvoice.discountReason,
+  };
+
   return {
     documentType,
     documentTitle,
@@ -1612,20 +1628,8 @@ export async function buildInvoicePrintContract(invoiceId: string, userRole?: st
       : resolvedFarmerCustomer,
     culture,
     invoice: safeInvoice,
-    discountSummary: {
-      originalTaxablePaise: safeInvoice.originalTaxablePaise ?? safeInvoice.subtotalPaise,
-      originalGstPaise: safeInvoice.originalGstPaise ?? safeInvoice.gstTotalPaise,
-      originalSubtotalPaise:
-        safeInvoice.originalSubtotalPaise ??
-        (Number(safeInvoice.totalAmountPaise || 0) + Number(safeInvoice.discountTotalPaise || 0)),
-      productDiscountTotalPaise: safeInvoice.productDiscountTotalPaise ?? 0,
-      overallDiscountMode: safeInvoice.overallDiscountMode || 'none',
-      overallDiscountValue: safeInvoice.overallDiscountValue ?? 0,
-      overallDiscountPaise: safeInvoice.overallDiscountPaise ?? 0,
-      discountTotalPaise: safeInvoice.discountTotalPaise ?? 0,
-      additionalDiscountPercent: safeInvoice.additionalDiscountPercent ?? 0,
-      discountReason: safeInvoice.discountReason,
-    },
+    discountSummary,
+    receiptSummary: computeReceiptDisplaySummary(safeInvoice, discountSummary),
     hsnTaxSummary: [...hsnGroups.values()],
     payments,
     dosageSummary: (safeInvoice.items || [])
