@@ -1,5 +1,6 @@
 import mongoose from 'mongoose';
 import { HarvestDraft, Invoice, LedgerEntry, Payment } from '../db.js';
+import { Buyer } from '../models/buyer.js';
 import { HarvestSettlement } from '../models/harvestSettlement.js';
 import { ShopCulture } from '../models/culture.js';
 import { ShopFarmer } from '../models/shopFarmer.js';
@@ -27,31 +28,53 @@ export interface CreateHarvestSettlementParams {
   weightKg: number;
   ratePerKg?: number;
   ratePerKgPaise?: number;
+  buyerId?: string;
+  buyerName?: string;
+  buyerPhone?: string;
+  buyerReference?: string;
   commissionPercent?: number;
+  commissionOverrideReason?: string;
   commissionAmount?: number;
   commissionAmountPaise?: number;
+  allowCommissionOverride?: boolean;
+  requireRegisteredBuyer?: boolean;
+  requireCultureId?: boolean;
+  requireExplicitProceedsAuth?: boolean;
   authorizedExpenses?: Array<{ description: string; category?: string; amount?: number; amountPaise?: number; authorizedBy?: string }>;
   creditDeducted?: number;
   creditDeductedPaise?: number;
   payoutMethod?: 'Cash' | 'UPI' | 'Bank' | 'Credit Adjustment' | 'Pending';
   payoutReference?: string;
-  buyerName?: string;
-  buyerPhone?: string;
-  buyerReference?: string;
   settleImmediately?: boolean;
   notes?: string;
   idempotencyKey?: string;
   createdBy: string;
+  createdByName?: string;
 }
 
 export async function createHarvestSettlement(params: CreateHarvestSettlementParams) {
   const tenantId = params.tenantId || 'shop';
   const cleanKey = params.idempotencyKey ? String(params.idempotencyKey).trim() : undefined;
   const settlementType: 'partial' | 'final' = params.settlementType === 'final' ? 'final' : 'partial';
-  const shopAuthorized = params.shopAuthorizedToHandleProceeds !== false;
+  const isPhase2Flow = Boolean(params.buyerId || params.requireRegisteredBuyer || params.requireExplicitProceedsAuth);
+  const shopAuthorized = isPhase2Flow
+    ? params.shopAuthorizedToHandleProceeds === true
+    : params.shopAuthorizedToHandleProceeds !== false;
 
   if (!params.farmerId || !params.weightKg || Number(params.weightKg) <= 0) {
     throw new ErpError(400, 'INVALID_SETTLEMENT', 'farmerId and positive weightKg are required.');
+  }
+
+  if (params.requireCultureId && !params.cultureId) {
+    throw new ErpError(400, 'CULTURE_REQUIRED', 'Every new harvest must link to a valid farmer culture cycle.');
+  }
+
+  if (params.requireRegisteredBuyer && !params.buyerId) {
+    throw new ErpError(400, 'BUYER_REQUIRED', 'Active registered buyer selection is required for new harvests.');
+  }
+
+  if (params.buyerId && !mongoose.Types.ObjectId.isValid(params.buyerId)) {
+    throw new ErpError(400, 'INVALID_BUYER_ID', 'Invalid registered buyer ID format.');
   }
 
   const ratePerKgPaise =
@@ -70,10 +93,24 @@ export async function createHarvestSettlement(params: CreateHarvestSettlementPar
 
     let culture: any = null;
     if (params.cultureId) {
+      if (!mongoose.Types.ObjectId.isValid(params.cultureId)) {
+        throw new ErpError(400, 'INVALID_CULTURE_ID', 'Invalid cultureId format.');
+      }
       culture = await ShopCulture.findById(params.cultureId).session(session);
       if (!culture) throw new ErpError(404, 'CULTURE_NOT_FOUND', 'Shop culture cycle not found.');
       if (String(culture.farmerId) !== String(farmer._id)) {
         throw new ErpError(400, 'CULTURE_FARMER_MISMATCH', 'Culture cycle does not belong to selected farmer.');
+      }
+    }
+
+    let buyer: any = null;
+    if (params.buyerId) {
+      buyer = await Buyer.findById(params.buyerId).session(session);
+      if (!buyer) {
+        throw new ErpError(404, 'BUYER_NOT_FOUND', 'Registered buyer not found.');
+      }
+      if (buyer.isActive === false) {
+        throw new ErpError(422, 'BUYER_INACTIVE', `Buyer "${buyer.buyerName}" (${buyer.buyerCode}) is inactive and cannot be selected for new harvests.`);
       }
     }
 
@@ -127,16 +164,96 @@ export async function createHarvestSettlement(params: CreateHarvestSettlementPar
       .filter((r) => r.refundStatus !== 'rejected')
       .reduce((s, r) => s + Number(r.totalRefundPaise ?? toPaise(r.totalRefund || 0)), 0);
 
-    // Commission & authorized expenses
-    const commissionPct = Math.max(0, Math.min(100, Number(params.commissionPercent ?? 0)));
+    // Resolve default & overridden commission authoritatively on server
+    let defaultCommissionPctSnapshot: number | undefined;
+    let appliedCommissionPct = 0;
+    let commissionOverridden = false;
+    let cleanOverrideReason: string | undefined;
+    let commissionAuthorizedBy: string | undefined;
+    let commissionAuthorizedByName: string | undefined;
+    let commissionOverriddenAt: Date | undefined;
+
+    if (buyer) {
+      defaultCommissionPctSnapshot =
+        buyer.defaultCommissionPercent != null ? Math.round(Number(buyer.defaultCommissionPercent) * 100) / 100 : 0;
+
+      const hasExplicitPct =
+        params.commissionPercent !== undefined &&
+        params.commissionPercent !== null &&
+        String(params.commissionPercent).trim() !== '';
+
+      if (hasExplicitPct) {
+        const requestedPct = Math.round(Number(params.commissionPercent) * 100) / 100;
+        if (!Number.isFinite(requestedPct) || requestedPct < 0 || requestedPct > 100) {
+          throw new ErpError(400, 'INVALID_COMMISSION_PERCENT', 'Commission percentage must be between 0 and 100.');
+        }
+
+        if (requestedPct !== defaultCommissionPctSnapshot) {
+          if (params.allowCommissionOverride === false) {
+            throw new ErpError(
+              403,
+              'COMMISSION_OVERRIDE_FORBIDDEN',
+              'Only authorized Admin or Finance users can override buyer default commission.'
+            );
+          }
+          const reasonTrimmed = params.commissionOverrideReason ? String(params.commissionOverrideReason).trim() : '';
+          if (!reasonTrimmed) {
+            throw new ErpError(
+              400,
+              'COMMISSION_OVERRIDE_REASON_REQUIRED',
+              'Override reason is required when modifying buyer default commission percentage.'
+            );
+          }
+          appliedCommissionPct = requestedPct;
+          commissionOverridden = true;
+          cleanOverrideReason = reasonTrimmed;
+          commissionAuthorizedBy = params.createdBy;
+          commissionAuthorizedByName = params.createdByName || params.createdBy;
+          commissionOverriddenAt = new Date();
+        } else {
+          appliedCommissionPct = defaultCommissionPctSnapshot;
+        }
+      } else {
+        if (params.allowCommissionOverride === false && (params.commissionOverrideReason || params.commissionAmountPaise != null || params.commissionAmount != null)) {
+          throw new ErpError(
+            403,
+            'COMMISSION_OVERRIDE_FORBIDDEN',
+            'Only authorized Admin or Finance users can modify commission.'
+          );
+        }
+        appliedCommissionPct = defaultCommissionPctSnapshot;
+      }
+    } else {
+      appliedCommissionPct = Math.max(0, Math.min(100, Number(params.commissionPercent ?? 0)));
+    }
+
+    const commissionPct = appliedCommissionPct;
     const commissionPaise =
-      params.commissionAmountPaise != null
+      !buyer && params.commissionAmountPaise != null
         ? Math.max(0, Math.round(Number(params.commissionAmountPaise)))
-        : params.commissionAmount != null
+        : !buyer && params.commissionAmount != null
           ? toPaise(params.commissionAmount)
           : commissionPct > 0
             ? Math.round((grossValuePaise * commissionPct) / 100)
             : 0;
+
+    // Phase 2 Financial Safety & Buyer-Paid Commission Conflict Guard
+    if (isPhase2Flow && params.settleImmediately) {
+      if (!shopAuthorized) {
+        throw new ErpError(
+          422,
+          'PROCEEDS_HANDLING_NOT_AUTHORIZED',
+          'Explicit proceeds handling authorization is required before posting any financial settlement.'
+        );
+      }
+      if (commissionPaise > 0) {
+        throw new ErpError(
+          409,
+          'BUYER_COMMISSION_SETTLEMENT_BLOCKED',
+          `Financial settlement blocked: legacy settlement calculation deducts ${commissionPct}% commission (₹${fromPaise(commissionPaise)}) from farmer proceeds, conflicting with buyer-paid commission requirements. Save as Draft (Settle Immediately unchecked) until owner approves the corrected calculation.`
+        );
+      }
+    }
 
     const normalizedExpenses = (params.authorizedExpenses || []).map((e) => {
       const amtP = e.amountPaise != null ? Math.round(Number(e.amountPaise)) : toPaise(e.amount ?? 0);
@@ -161,7 +278,7 @@ export async function createHarvestSettlement(params: CreateHarvestSettlementPar
       throw new ErpError(400, 'INVALID_DEDUCTION', 'creditDeducted cannot be negative.');
     }
 
-    if (!shopAuthorized && (commissionPaise > 0 || totalExpensesPaise > 0 || requestedDeductionPaise > 0)) {
+    if (!shopAuthorized && (totalExpensesPaise > 0 || requestedDeductionPaise > 0 || (!buyer && commissionPaise > 0))) {
       throw new ErpError(
         422,
         'PROCEEDS_HANDLING_NOT_AUTHORIZED',
@@ -169,7 +286,7 @@ export async function createHarvestSettlement(params: CreateHarvestSettlementPar
       );
     }
 
-    const totalChargesPaise = commissionPaise + totalExpensesPaise;
+    const totalChargesPaise = (shopAuthorized ? commissionPaise : 0) + totalExpensesPaise;
     if (totalChargesPaise > grossValuePaise) {
       throw new ErpError(
         400,
@@ -179,7 +296,7 @@ export async function createHarvestSettlement(params: CreateHarvestSettlementPar
     }
 
     const netProceedsAfterChargesPaise = grossValuePaise - totalChargesPaise;
-    const maxDeductible = Math.min(netProceedsAfterChargesPaise, currentFarmerCreditPaise);
+    const maxDeductible = shopAuthorized ? Math.min(netProceedsAfterChargesPaise, currentFarmerCreditPaise) : 0;
     if (requestedDeductionPaise > maxDeductible) {
       throw new ErpError(
         400,
@@ -232,6 +349,13 @@ export async function createHarvestSettlement(params: CreateHarvestSettlementPar
           approvedReturnsPaise,
           commissionPercent: commissionPct,
           commissionAmountPaise: commissionPaise,
+          defaultCommissionPercentSnapshot: defaultCommissionPctSnapshot,
+          appliedCommissionPercent: buyer ? appliedCommissionPct : undefined,
+          commissionOverridden,
+          commissionOverrideReason: cleanOverrideReason,
+          commissionAuthorizedBy,
+          commissionAuthorizedByName,
+          commissionOverriddenAt,
           authorizedExpenses: normalizedExpenses,
           totalExpensesPaise,
           netProceedsAfterChargesPaise,
@@ -243,9 +367,15 @@ export async function createHarvestSettlement(params: CreateHarvestSettlementPar
           payoutMethod: paymentMethodResolved,
           settlementPaymentStatus,
           payoutReference: params.payoutReference,
-          buyerName: params.buyerName,
-          buyerPhone: params.buyerPhone,
+          // Resolve buyer snapshots authoritatively from Buyer Master on server when buyerId present
+          buyerId: buyer?._id,
+          buyerCodeSnapshot: buyer?.buyerCode,
+          buyerCompanyNameSnapshot: buyer?.companyName,
+          buyerName: buyer ? buyer.buyerName : params.buyerName,
+          buyerPhone: buyer ? buyer.mobileNumber : params.buyerPhone,
+          buyerLocationSnapshot: buyer?.location,
           buyerReference: params.buyerReference,
+          paymentDueDaysSnapshot: buyer ? Number(buyer.paymentDueDays ?? 0) : undefined,
           status,
           notes: params.notes,
           ...(cleanKey ? { idempotencyKey: cleanKey } : {}),
@@ -389,6 +519,7 @@ export async function approveAndSettleHarvest(params: {
   settlementId: string;
   payoutMethod?: 'Cash' | 'UPI' | 'Bank' | 'Credit Adjustment';
   payoutReference?: string;
+  shopAuthorizedToHandleProceeds?: boolean;
   closeCulture?: boolean;
   approvedBy: string;
 }) {
@@ -404,11 +535,33 @@ export async function approveAndSettleHarvest(params: {
       throw new ErpError(400, 'SETTLEMENT_CANCELLED', 'Cancelled settlement cannot be approved.');
     }
 
+    const commissionPaise = Number(settlement.commissionAmountPaise || 0);
+    const appliedPct = Number(settlement.appliedCommissionPercent ?? settlement.commissionPercent ?? 0);
+    if (settlement.buyerId && (commissionPaise > 0 || appliedPct > 0)) {
+      throw new ErpError(
+        409,
+        'BUYER_COMMISSION_SETTLEMENT_BLOCKED',
+        `Financial settlement blocked: legacy settlement calculation deducts ${appliedPct}% commission (₹${fromPaise(commissionPaise)}) from farmer proceeds, conflicting with buyer-paid commission requirements pending owner approval.`
+      );
+    }
+
+    const authorizedNow =
+      settlement.shopAuthorizedToHandleProceeds === true ||
+      params.shopAuthorizedToHandleProceeds === true;
+    if (!authorizedNow) {
+      throw new ErpError(
+        422,
+        'PROCEEDS_HANDLING_NOT_AUTHORIZED',
+        'Explicit shop proceeds handling authorization is required before posting settlement.'
+      );
+    }
+
     const before = settlement.toObject();
     const farmer = await requireShopFarmer(String(settlement.farmerId), session);
     const culture = settlement.cultureId ? await ShopCulture.findById(settlement.cultureId).session(session) : null;
     const draft = settlement.harvestDraftId ? await HarvestDraft.findById(settlement.harvestDraftId).session(session) : null;
 
+    settlement.shopAuthorizedToHandleProceeds = true;
     settlement.status = 'settled';
     settlement.settlementPaymentStatus =
       (settlement.netPayableToFarmerPaise || 0) === 0 ? 'credit_adjusted' : 'paid';

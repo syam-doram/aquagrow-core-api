@@ -48,9 +48,21 @@ const HarvestSettlementSchema = new mongoose.Schema(
     payoutMethod:                   { type: String, enum: ['Cash', 'UPI', 'Bank', 'Credit Adjustment', 'Pending'], default: 'Pending' },
     settlementPaymentStatus:        { type: String, enum: ['pending', 'partial', 'paid', 'credit_adjusted'], default: 'paid' },
     payoutReference:                { type: String, trim: true },
+    buyerId:                        { type: mongoose.Schema.Types.ObjectId, ref: 'Buyer', index: true },
+    buyerCodeSnapshot:              { type: String, trim: true, uppercase: true },
+    buyerCompanyNameSnapshot:       { type: String, trim: true },
     buyerName:                      { type: String, trim: true },
     buyerPhone:                     { type: String, trim: true },
+    buyerLocationSnapshot:          { type: String, trim: true },
     buyerReference:                 { type: String, trim: true },
+    paymentDueDaysSnapshot:         { type: Number, min: 0, max: 3650 },
+    defaultCommissionPercentSnapshot: { type: Number, min: 0, max: 100 },
+    appliedCommissionPercent:       { type: Number, min: 0, max: 100 },
+    commissionOverridden:           { type: Boolean, default: false },
+    commissionOverrideReason:       { type: String, trim: true },
+    commissionAuthorizedBy:         { type: String },
+    commissionAuthorizedByName:     { type: String, trim: true },
+    commissionOverriddenAt:         { type: Date },
     status:                  { type: String, enum: ['draft', 'approved', 'settled', 'cancelled'], default: 'draft' },
     notes:                   { type: String, trim: true },
     idempotencyKey:          { type: String, sparse: true, unique: true },
@@ -65,6 +77,8 @@ const HarvestSettlementSchema = new mongoose.Schema(
 
 HarvestSettlementSchema.index({ farmerId: 1, harvestDate: -1 });
 HarvestSettlementSchema.index({ status: 1, createdAt: -1 });
+HarvestSettlementSchema.index({ buyerId: 1, harvestDate: -1 });
+HarvestSettlementSchema.index({ settlementType: 1, harvestDate: -1 });
 
 export const HarvestSettlement =
   mongoose.models['HarvestSettlement'] ?? mongoose.model('HarvestSettlement', HarvestSettlementSchema);

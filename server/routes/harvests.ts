@@ -4,67 +4,94 @@
  * Pond-level tracking (`pondId`) is optional for Shop ERP (Req 13).
  */
 import express from 'express';
+import mongoose from 'mongoose';
 import { HarvestDraft } from '../db.js';
+import { Buyer } from '../models/buyer.js';
+import { ShopCulture } from '../models/culture.js';
 import { HarvestSettlement } from '../models/harvestSettlement.js';
 import { authenticate, requireAnyAdmin, requirePermission } from '../middleware/auth.js';
 import { requireShopFarmer } from '../services/farmerCreditService.js';
 import { approveAndSettleHarvest, createHarvestSettlement } from '../services/harvestSettlementService.js';
 import { sendErpError } from '../services/erpErrors.js';
+import {
+  isFinancialAuthorized,
+  serializeHarvestSettlement,
+  serializeHarvestSettlements,
+} from '../utils/serializer.js';
 
 const router = express.Router();
 router.use(authenticate);
 
 // ── Harvest Settlement Subroutes (MUST precede /:id) ──────────────────────────
-router.get('/settlements', requireAnyAdmin, requirePermission('harvests:review'), async (req, res) => {
+router.get('/settlements', requireAnyAdmin, requirePermission('harvests:review'), async (req: any, res) => {
   try {
     const filter: any = {};
     if (req.query.farmerId) filter.farmerId = req.query.farmerId;
     if (req.query.cultureId) filter.cultureId = req.query.cultureId;
     if (req.query.status) filter.status = req.query.status;
+    if (req.query.buyerId) {
+      if (!mongoose.Types.ObjectId.isValid(String(req.query.buyerId))) {
+        return res.status(400).json({ error: 'Invalid buyerId filter', code: 'INVALID_BUYER_ID' });
+      }
+      filter.buyerId = req.query.buyerId;
+    }
+    if (req.query.settlementType && ['partial', 'final'].includes(String(req.query.settlementType))) {
+      filter.settlementType = req.query.settlementType;
+    }
     const rows = await HarvestSettlement.find(filter)
-      .populate('farmerId', 'name phoneNumber village')
-      .populate('cultureId', 'cultureId status')
+      .populate('farmerId', 'name farmerCode phoneNumber village')
+      .populate('cultureId', 'cultureId cropType status')
+      .populate('buyerId', 'buyerCode buyerName companyName mobileNumber location isActive')
       .sort({ harvestDate: -1, createdAt: -1 });
-    res.json(rows);
+    res.json(serializeHarvestSettlements(rows, req.user?.role));
   } catch (err) {
     sendErpError(res, err, '[harvests/settlements GET]');
   }
 });
 
-router.get('/settlements/:id', requireAnyAdmin, requirePermission('harvests:review'), async (req, res) => {
+router.get('/settlements/:id', requireAnyAdmin, requirePermission('harvests:review'), async (req: any, res) => {
   try {
     const doc = await HarvestSettlement.findById(req.params.id)
       .populate('farmerId', 'name farmerCode phoneNumber village address')
-      .populate('cultureId', 'cultureId status startDate expectedHarvestDate actualCompletionDate');
+      .populate('cultureId', 'cultureId cropType status startDate expectedHarvestDate actualCompletionDate')
+      .populate('buyerId', 'buyerCode buyerName companyName mobileNumber location isActive');
     if (!doc) return res.status(404).json({ error: 'Harvest settlement not found' });
-    res.json(doc);
+    res.json(serializeHarvestSettlement(doc, req.user?.role));
   } catch (err) {
     sendErpError(res, err, '[harvests/settlements GET/:id]');
   }
 });
 
 // ── GET /settlements/:id/statement — printable harvest settlement statement ───
-router.get('/settlements/:id/statement', requireAnyAdmin, requirePermission('harvests:review'), async (req, res) => {
+router.get('/settlements/:id/statement', requireAnyAdmin, requirePermission('harvests:review'), async (req: any, res) => {
   try {
     const doc: any = await HarvestSettlement.findById(req.params.id)
       .populate('farmerId', 'name farmerCode phoneNumber village address creditDueDays')
       .populate('cultureId', 'cultureId cropType status startDate expectedHarvestDate actualCompletionDate')
+      .populate('buyerId', 'buyerCode buyerName companyName mobileNumber location isActive')
       .lean();
     if (!doc) return res.status(404).json({ error: 'Harvest settlement not found' });
+
+    const financial = isFinancialAuthorized(req.user?.role);
 
     res.json({
       documentType: 'HARVEST_SETTLEMENT_STATEMENT',
       generatedAt: new Date().toISOString(),
       settlementNumber: doc.settlementNumber,
       settlementType: doc.settlementType || 'partial',
+      harvestTypeLabel: doc.settlementType === 'final' ? 'Final Harvest' : 'Parcel Harvest',
       status: doc.status,
       harvestDate: doc.harvestDate,
       shopAuthorizedToHandleProceeds: doc.shopAuthorizedToHandleProceeds !== false,
       farmer: doc.farmerId,
       culture: doc.cultureId || null,
       buyer: {
-        buyerName: doc.buyerName,
-        buyerPhone: doc.buyerPhone,
+        buyerId: doc.buyerId?._id ? String(doc.buyerId._id) : doc.buyerId ? String(doc.buyerId) : undefined,
+        buyerCode: doc.buyerCodeSnapshot || doc.buyerId?.buyerCode,
+        companyName: doc.buyerCompanyNameSnapshot || doc.buyerId?.companyName,
+        buyerName: doc.buyerName || doc.buyerId?.buyerName,
+        buyerPhone: doc.buyerPhone || doc.buyerId?.mobileNumber,
+        location: doc.buyerLocationSnapshot || doc.buyerId?.location,
         buyerReference: doc.buyerReference,
       },
       produce: {
@@ -83,8 +110,16 @@ router.get('/settlements/:id/statement', requireAnyAdmin, requirePermission('har
         approvedReturnsPaise: doc.approvedReturnsPaise || 0,
       },
       deductions: {
-        commissionPercent: doc.commissionPercent || 0,
-        commissionAmountPaise: doc.commissionAmountPaise || 0,
+        ...(financial
+          ? {
+              commissionPercent: doc.commissionPercent || 0,
+              appliedCommissionPercent: doc.appliedCommissionPercent ?? doc.commissionPercent ?? 0,
+              defaultCommissionPercentSnapshot: doc.defaultCommissionPercentSnapshot,
+              commissionOverridden: Boolean(doc.commissionOverridden),
+              commissionOverrideReason: doc.commissionOverrideReason,
+              commissionAmountPaise: doc.commissionAmountPaise || 0,
+            }
+          : { commissionRestricted: true }),
         authorizedExpenses: doc.authorizedExpenses || [],
         totalExpensesPaise: doc.totalExpensesPaise || 0,
         creditDeductedPaise: doc.creditDeductedPaise || 0,
@@ -105,13 +140,24 @@ router.get('/settlements/:id/statement', requireAnyAdmin, requirePermission('har
 
 router.post('/settlements', requireAnyAdmin, requirePermission('harvests:review'), async (req: any, res) => {
   try {
+    if (req.body?.closeCulture === true && !req.userPermissions?.has('cultures:manage')) {
+      return res.status(403).json({
+        error: 'Access denied. Closing a culture cycle requires cultures:manage permission.',
+        code: 'CULTURE_CLOSE_FORBIDDEN',
+      });
+    }
     const result = await createHarvestSettlement({
       tenantId: req.user.tenantId || 'shop',
       ...req.body,
+      allowCommissionOverride: isFinancialAuthorized(req.user?.role),
+      requireRegisteredBuyer: true,
+      requireCultureId: true,
+      requireExplicitProceedsAuth: true,
       idempotencyKey: req.body?.idempotencyKey || req.headers['idempotency-key'],
       createdBy: req.user.id,
+      createdByName: req.user?.name || req.user?.email || req.user?.id,
     });
-    res.status(result._idempotent ? 200 : 201).json(result.settlement);
+    res.status(result._idempotent ? 200 : 201).json(serializeHarvestSettlement(result.settlement, req.user?.role));
   } catch (err) {
     sendErpError(res, err, '[harvests/settlements POST]');
   }
@@ -119,24 +165,31 @@ router.post('/settlements', requireAnyAdmin, requirePermission('harvests:review'
 
 router.put('/settlements/:id/approve', requireAnyAdmin, requirePermission('harvests:review'), async (req: any, res) => {
   try {
+    if (req.body?.closeCulture === true && !req.userPermissions?.has('cultures:manage')) {
+      return res.status(403).json({
+        error: 'Access denied. Closing a culture cycle requires cultures:manage permission.',
+        code: 'CULTURE_CLOSE_FORBIDDEN',
+      });
+    }
     const result = await approveAndSettleHarvest({
       tenantId: req.user.tenantId || 'shop',
       settlementId: req.params.id,
       payoutMethod: req.body?.payoutMethod,
       payoutReference: req.body?.payoutReference,
+      shopAuthorizedToHandleProceeds: req.body?.shopAuthorizedToHandleProceeds,
       closeCulture: Boolean(req.body?.closeCulture),
       approvedBy: req.user.id,
     });
-    res.json(result.settlement);
+    res.json(serializeHarvestSettlement(result.settlement, req.user?.role));
   } catch (err) {
     sendErpError(res, err, '[harvests/settlements approve]');
   }
 });
 
-// ── POST / — staff submits harvest draft (pondId OPTIONAL) ───────────────────
+// ── POST / — staff submits harvest draft (pondId & optional buyer/culture) ────
 router.post('/', requirePermission('harvests:submit'), async (req: any, res) => {
   try {
-    const { farmerId, farmerName, pondId, cultureId, weightKg, date, notes } = req.body;
+    const { farmerId, farmerName, pondId, cultureId, buyerId, settlementType, weightKg, date, notes } = req.body;
 
     if (!farmerId) return res.status(400).json({ error: 'farmerId is required' });
     if (weightKg == null || Number(weightKg) <= 0) {
@@ -145,12 +198,49 @@ router.post('/', requirePermission('harvests:submit'), async (req: any, res) => 
 
     const farmer = await requireShopFarmer(farmerId);
 
+    if (cultureId) {
+      if (!mongoose.Types.ObjectId.isValid(String(cultureId))) {
+        return res.status(400).json({ error: 'Invalid cultureId format', code: 'INVALID_CULTURE_ID' });
+      }
+      const culture: any = await ShopCulture.findById(cultureId).select('_id farmerId').lean();
+      if (!culture) {
+        return res.status(404).json({ error: 'Shop culture cycle not found', code: 'CULTURE_NOT_FOUND' });
+      }
+      if (String(culture.farmerId) !== String(farmer._id)) {
+        return res.status(400).json({ error: 'Selected culture cycle does not belong to farmer', code: 'CULTURE_FARMER_MISMATCH' });
+      }
+    }
+
+    let buyerDoc: any = null;
+    if (buyerId) {
+      if (!mongoose.Types.ObjectId.isValid(String(buyerId))) {
+        return res.status(400).json({ error: 'Invalid buyerId format', code: 'INVALID_BUYER_ID' });
+      }
+      buyerDoc = await Buyer.findById(buyerId).select('_id buyerCode buyerName mobileNumber location isActive').lean();
+      if (!buyerDoc) {
+        return res.status(404).json({ error: 'Registered buyer not found', code: 'BUYER_NOT_FOUND' });
+      }
+      if (buyerDoc.isActive === false) {
+        return res.status(422).json({ error: 'Inactive buyer cannot be selected for new harvest drafts', code: 'BUYER_INACTIVE' });
+      }
+    }
+
     const draft = await HarvestDraft.create({
       tenantId: req.user.tenantId || 'shop',
       farmerId: String(farmer._id),
       farmerName: farmerName ?? farmer.name ?? '',
       ...(pondId ? { pondId: String(pondId).trim() } : {}),
       ...(cultureId ? { cultureId } : {}),
+      settlementType: settlementType === 'final' ? 'final' : 'partial',
+      ...(buyerDoc
+        ? {
+            buyerId: buyerDoc._id,
+            buyerCodeSnapshot: buyerDoc.buyerCode,
+            buyerName: buyerDoc.buyerName,
+            buyerPhone: buyerDoc.mobileNumber,
+            buyerLocationSnapshot: buyerDoc.location,
+          }
+        : {}),
       weightKg: Number(weightKg),
       date: date ? new Date(date) : new Date(),
       notes: notes ?? '',
