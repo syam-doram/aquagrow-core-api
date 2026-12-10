@@ -48,6 +48,11 @@ export const ALL_SYSTEM_PERMISSIONS = [
   'dayclose:approve',
   'harvests:submit',
   'harvests:review',
+  // Buyers / Buyer Master
+  'buyers:view',
+  'buyers:create',
+  'buyers:edit',
+  'buyers:finance:manage',
   // Finance, Expenses & Reports
   'finance:ledger:view',
   'finance:reports:view',
@@ -78,6 +83,7 @@ export const DEFAULT_ROLE_PERMISSIONS: Record<string, string[]> = {
     'purchases:view', 'purchases:rates:view', 'purchases:expenses',
     'farmers:view', 'farmers:credit:manage', 'cultures:manage',
     'orders:view', 'dayclose:approve', 'harvests:review',
+    'buyers:view', 'buyers:edit', 'buyers:finance:manage',
     'finance:ledger:view', 'finance:reports:view', 'finance:profit:view', 'finance:expenses:manage',
     'attendance:view', 'payroll:view', 'payroll:manage',
     'audit:view',
@@ -86,6 +92,7 @@ export const DEFAULT_ROLE_PERMISSIONS: Record<string, string[]> = {
     'products:view', 'products:create', 'products:edit', 'products:pricing:manage',
     'purchases:view', 'purchases:create', 'purchases:receive', 'purchases:logistics:manage',
     'farmers:view', 'orders:view', 'orders:manage',
+    'buyers:view',
     'dayclose:submit', 'dayclose:approve', 'harvests:review',
   ],
   [ROLES.SALES_ADMIN]: [
@@ -93,6 +100,7 @@ export const DEFAULT_ROLE_PERMISSIONS: Record<string, string[]> = {
     'sales:view', 'sales:create', 'sales:discount:override', 'sales:return', 'sales:cancel',
     'farmers:view', 'farmers:create', 'farmers:edit', 'farmers:credit:manage', 'cultures:manage',
     'orders:view', 'orders:manage', 'dayclose:approve', 'harvests:review',
+    'buyers:view', 'buyers:create', 'buyers:edit',
     'finance:ledger:view', 'finance:reports:view',
     'whatsapp:manage',
   ],
@@ -103,6 +111,7 @@ export const DEFAULT_ROLE_PERMISSIONS: Record<string, string[]> = {
     'farmers:view', 'farmers:create', 'farmers:edit', 'farmers:credit:manage', 'cultures:manage',
     'orders:view', 'orders:manage', 'dayclose:submit', 'dayclose:approve',
     'harvests:submit', 'harvests:review',
+    'buyers:view', 'buyers:create', 'buyers:edit',
     'finance:ledger:view', 'finance:reports:view',
     'staff:manage', 'attendance:view', 'attendance:manage', 'whatsapp:manage',
   ],
@@ -112,6 +121,7 @@ export const DEFAULT_ROLE_PERMISSIONS: Record<string, string[]> = {
     'purchases:view', 'purchases:receive', 'purchases:logistics:manage',
     'farmers:view', 'farmers:create', 'farmers:edit', 'farmers:credit:manage', 'cultures:manage',
     'orders:view', 'orders:manage', 'dayclose:submit', 'harvests:submit',
+    'buyers:view',
     'finance:ledger:view', 'attendance:view',
   ],
   [ROLES.BILLING_STAFF]: [
@@ -119,6 +129,7 @@ export const DEFAULT_ROLE_PERMISSIONS: Record<string, string[]> = {
     'sales:view', 'sales:create',
     'farmers:view', 'farmers:create', 'farmers:credit:manage', 'cultures:manage',
     'orders:view', 'dayclose:submit',
+    'buyers:view',
     'finance:ledger:view',
   ],
   [ROLES.STOCK_STAFF]: [
@@ -128,8 +139,9 @@ export const DEFAULT_ROLE_PERMISSIONS: Record<string, string[]> = {
     'purchases:logistics:manage',
     'dayclose:submit',
     'orders:view',
+    'buyers:view',
   ],
-  [ROLES.SUPPORT_ADMIN]: ['farmers:view', 'orders:view'],
+  [ROLES.SUPPORT_ADMIN]: ['farmers:view', 'buyers:view', 'orders:view'],
   [ROLES.HR_ADMIN]: ['staff:manage', 'attendance:view', 'attendance:manage'],
   [ROLES.TECHNICAL_ADMIN]: ['audit:view'],
 };

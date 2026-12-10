@@ -45,6 +45,7 @@ import shopExpensesRoutes from './routes/shopExpenses.js';
 import shopAttendanceRoutes from './routes/shopAttendance.js';
 import shopPayrollRoutes from './routes/shopPayroll.js';
 import shopDiscountsRoutes from './routes/discounts.js';
+import buyersRoutes from './routes/buyers.js';
 
 const app = express();
 app.set('trust proxy', 1);
@@ -158,6 +159,7 @@ app.use(['/api/shop/expenses', '/api/v1/shop/expenses'], shopExpensesRoutes);
 app.use(['/api/shop/attendance', '/api/v1/shop/attendance'], shopAttendanceRoutes);
 app.use(['/api/shop/payroll', '/api/v1/shop/payroll'], shopPayrollRoutes);
 app.use(['/api/shop/discounts', '/api/discounts', '/api/v1/shop/discounts'], shopDiscountsRoutes);
+app.use(['/api/shop/buyers', '/api/buyers', '/api/v1/shop/buyers'], buyersRoutes);
 
 app.use('/api/admin', adminApi);
 app.use('/api/shop', shopOrders);
