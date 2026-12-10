@@ -387,6 +387,52 @@ export function serializeSuppliers(suppliers: any[], userRole?: string): any[] {
 }
 
 /**
+ * Serialize Buyer Master document with strict API-level confidentiality enforcement.
+ * - Non-financial roles (including sales/operations admins & all shop staff) NEVER receive
+ *   bankDetails, defaultCommissionPercent, or paymentDueDays.
+ * - Non-admin Staff roles receive only permitted general operational buyer fields.
+ */
+export function serializeBuyer(buyer: any, userRole?: string, allowFinance = true): any {
+  if (!buyer) return null;
+  const doc = toPlainObject(buyer);
+  delete doc.normalizedMobile;
+  delete doc.normalizedAlternateMobile;
+
+  const isFinancial = isFinancialAuthorized(userRole) && allowFinance;
+  const isAdminViewer = Boolean(userRole && ADMIN_ROLES.has(userRole));
+
+  if (!isFinancial) {
+    delete doc.defaultCommissionPercent;
+    delete doc.paymentDueDays;
+    delete doc.bankDetails;
+    doc.financeRestricted = true;
+  } else if (doc.bankDetails && doc.bankDetails.accountNumber) {
+    const rawAcct = String(doc.bankDetails.accountNumber);
+    doc.bankDetails = {
+      ...doc.bankDetails,
+      accountNumberMasked: rawAcct.length >= 4 ? `••••${rawAcct.slice(-4)}` : '••••',
+    };
+  }
+
+  if (!isAdminViewer) {
+    delete doc.gstin;
+    delete doc.agreementDocuments;
+    delete doc.notes;
+    delete doc.statusReason;
+    delete doc.deactivatedAt;
+    delete doc.deactivatedBy;
+    delete doc.createdBy;
+    delete doc.updatedBy;
+  }
+
+  return doc;
+}
+
+export function serializeBuyers(buyers: any[], userRole?: string, allowFinance = true): any[] {
+  return buyers.map((b) => serializeBuyer(b, userRole, allowFinance));
+}
+
+/**
  * Strip confidential profit margins and batch purchase cost snapshots from Invoice docs
  * when viewed by non-financial staff.
  */
