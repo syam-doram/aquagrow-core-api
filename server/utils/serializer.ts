@@ -695,3 +695,46 @@ export function serializeSupplierPurchaseInvoice(invoice: any, userRole?: string
 export function serializeSupplierPurchaseInvoices(invoices: any[], userRole?: string): any[] {
   return invoices.map((inv) => serializeSupplierPurchaseInvoice(inv, userRole));
 }
+
+/**
+ * Serialize HarvestSettlement with strict API confidentiality for Buyer commission & financial terms.
+ * Non-financial roles never receive commission percentages, commission amounts, override audit,
+ * or paymentDueDaysSnapshot, while operational buyer snapshots remain intact.
+ */
+export function serializeHarvestSettlement(settlement: any, userRole?: string): any {
+  if (!settlement) return null;
+  const doc = toPlainObject(settlement);
+  const financial = isFinancialAuthorized(userRole);
+
+  if (doc.buyerId && typeof doc.buyerId === 'object') {
+    const cleanBuyer: any = { ...doc.buyerId };
+    delete cleanBuyer.normalizedMobile;
+    delete cleanBuyer.normalizedAlternateMobile;
+    if (!financial) {
+      delete cleanBuyer.defaultCommissionPercent;
+      delete cleanBuyer.paymentDueDays;
+      delete cleanBuyer.bankDetails;
+    }
+    doc.buyerId = cleanBuyer;
+  }
+
+  if (!financial) {
+    delete doc.defaultCommissionPercentSnapshot;
+    delete doc.appliedCommissionPercent;
+    delete doc.commissionPercent;
+    delete doc.commissionAmountPaise;
+    delete doc.commissionOverridden;
+    delete doc.commissionOverrideReason;
+    delete doc.commissionAuthorizedBy;
+    delete doc.commissionAuthorizedByName;
+    delete doc.commissionOverriddenAt;
+    delete doc.paymentDueDaysSnapshot;
+    doc.commissionRestricted = true;
+  }
+
+  return doc;
+}
+
+export function serializeHarvestSettlements(settlements: any[], userRole?: string): any[] {
+  return settlements.map((s) => serializeHarvestSettlement(s, userRole));
+}

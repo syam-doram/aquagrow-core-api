@@ -19,7 +19,11 @@ import {
   requireFinancialAccess,
   requirePermission,
 } from '../middleware/auth.js';
-import { isFinancialAuthorized, serializePurchaseOrders } from '../utils/serializer.js';
+import {
+  isFinancialAuthorized,
+  serializeHarvestSettlements,
+  serializePurchaseOrders,
+} from '../utils/serializer.js';
 import { fromPaise, multiplyRatePaiseByQty, toPaise } from '../utils/money.js';
 import { CompanyMaster } from '../models/companyMaster.js';
 import { buildDiscountHistoryReport } from '../services/discountService.js';
@@ -683,13 +687,17 @@ router.get('/harvest-settlements', requirePermission('finance:reports:view'), as
     const rows: any[] = await HarvestSettlement.find(filter)
       .populate('farmerId', 'name farmerCode phoneNumber')
       .populate('cultureId', 'cultureId status')
+      .populate('buyerId', 'buyerCode buyerName companyName mobileNumber location isActive')
       .sort({ harvestDate: -1 })
       .lean();
 
+    const financial = isFinancialAuthorized(req.user?.role);
     const totals = rows.reduce(
       (acc, r) => {
         acc.grossValuePaise += Number(r.grossValuePaise || 0);
-        acc.commissionAmountPaise += Number(r.commissionAmountPaise || 0);
+        if (financial) {
+          acc.commissionAmountPaise += Number(r.commissionAmountPaise || 0);
+        }
         acc.totalExpensesPaise += Number(r.totalExpensesPaise || 0);
         acc.creditDeductedPaise += Number(r.creditDeductedPaise || 0);
         acc.netPayableToFarmerPaise += Number(r.netPayableToFarmerPaise || 0);
@@ -697,8 +705,12 @@ router.get('/harvest-settlements', requirePermission('finance:reports:view'), as
       },
       { grossValuePaise: 0, commissionAmountPaise: 0, totalExpensesPaise: 0, creditDeductedPaise: 0, netPayableToFarmerPaise: 0 }
     );
+    if (!financial) {
+      delete (totals as any).commissionAmountPaise;
+    }
 
-    const paged = paginateRows(rows, req.query);
+    const serializedRows = serializeHarvestSettlements(rows, req.user?.role);
+    const paged = paginateRows(serializedRows, req.query);
     res.setHeader('X-Total-Count', String(paged.total));
     res.json({ from: fromStr, to: toStr, totals, exportReady: true, ...paged });
   } catch (err) {

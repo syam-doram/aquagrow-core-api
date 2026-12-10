@@ -11,7 +11,7 @@ import { HarvestSettlement } from '../models/harvestSettlement.js';
 import { authenticate, requireAnyAdmin, requirePermission } from '../middleware/auth.js';
 import { logAudit } from '../utils/auditLog.js';
 import { fromPaise, toPaise } from '../utils/money.js';
-import { serializeInvoices } from '../utils/serializer.js';
+import { serializeHarvestSettlements, serializeInvoices } from '../utils/serializer.js';
 import { withTransaction } from '../utils/transaction.js';
 import { requireShopFarmer } from '../services/farmerCreditService.js';
 import { nextSequenceNumber } from '../services/sequenceService.js';
@@ -303,7 +303,7 @@ router.get('/:id/summary', requirePermission('cultures:manage'), async (req: any
       outstandingCultureCredit: fromPaise(outstandingCultureCreditPaise),
       invoices: serializeInvoices(invoices, req.user?.role),
       payments,
-      settlements,
+      settlements: serializeHarvestSettlements(settlements, req.user?.role),
     });
   } catch (err) {
     sendErpError(res, err, '[shopCultures summary GET]');

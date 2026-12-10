@@ -8,6 +8,7 @@
 import express from 'express';
 import mongoose from 'mongoose';
 import { Buyer } from '../models/buyer.js';
+import { HarvestSettlement } from '../models/harvestSettlement.js';
 import { AuditLog, logAudit } from '../utils/auditLog.js';
 import {
   authenticate,
@@ -16,7 +17,12 @@ import {
   requireFinancialAccess,
   requirePermission,
 } from '../middleware/auth.js';
-import { isFinancialAuthorized, serializeBuyer, serializeBuyers } from '../utils/serializer.js';
+import {
+  isFinancialAuthorized,
+  serializeBuyer,
+  serializeBuyers,
+  serializeHarvestSettlements,
+} from '../utils/serializer.js';
 import {
   allocateUniqueBuyerCode,
   detectBuyerDuplicates,
@@ -157,6 +163,42 @@ router.get('/:id', requirePermission('buyers:view'), async (req: any, res) => {
     sendErpError(res, err, '[buyers GET/:id]');
   }
 });
+
+// ── GET /:id/harvests — Read-only linked harvest records for Buyer Profile ───
+router.get(
+  '/:id/harvests',
+  requirePermission('buyers:view'),
+  async (req: any, res) => {
+    try {
+      if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
+        return res.status(400).json({ error: 'Invalid buyer ID format', code: 'INVALID_BUYER_ID' });
+      }
+      const buyer: any = await Buyer.findById(req.params.id).select('_id buyerCode buyerName').lean();
+      if (!buyer) {
+        return res.status(404).json({ error: 'Buyer not found', code: 'BUYER_NOT_FOUND' });
+      }
+
+      const rows = await HarvestSettlement.find({ buyerId: buyer._id })
+        .populate('farmerId', 'name farmerCode phoneNumber')
+        .populate('cultureId', 'cultureId cropType status')
+        .sort({ harvestDate: -1, createdAt: -1 })
+        .limit(Math.min(500, Math.max(1, Number(req.query.limit) || 200)))
+        .lean();
+
+      const items = serializeHarvestSettlements(rows, req.user?.role);
+
+      res.json({
+        buyerId: String(buyer._id),
+        buyerCode: buyer.buyerCode,
+        buyerName: buyer.buyerName,
+        total: items.length,
+        items,
+      });
+    } catch (err) {
+      sendErpError(res, err, '[buyers harvests GET]');
+    }
+  }
+);
 
 // ── GET /:id/audit-history — chronological buyer modification trail ───────────
 router.get(

@@ -1024,6 +1024,12 @@ const HarvestDraftSchema = new mongoose.Schema({
   reviewedBy: { type: String },  // owner admin id
   reviewNotes: { type: String },
   cultureId: { type: mongoose.Schema.Types.ObjectId, ref: 'ShopCulture' }, // optional linkage
+  settlementType: { type: String, enum: ['partial', 'final'], default: 'partial' },
+  buyerId: { type: mongoose.Schema.Types.ObjectId, ref: 'Buyer', index: true },
+  buyerCodeSnapshot: { type: String, trim: true, uppercase: true },
+  buyerName: { type: String, trim: true },
+  buyerPhone: { type: String, trim: true },
+  buyerLocationSnapshot: { type: String, trim: true },
   settlementId: { type: mongoose.Schema.Types.ObjectId, ref: 'HarvestSettlement' },
 }, { timestamps: true });
 HarvestDraftSchema.index({ farmerId: 1, date: -1 });
