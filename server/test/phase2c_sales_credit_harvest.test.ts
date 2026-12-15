@@ -924,8 +924,8 @@ test('Harvest settlements enforce proceeds authorization, prevent double-countin
     /not authorized to handle harvest proceeds/i
   );
 
-  // Partial harvest #1: 10kg * ₹300 = ₹3,000 gross; 2% comm = ₹60; ₹140 icing = ₹200 charges -> ₹2,800 net proceeds
-  // Deduct ₹1,500 credit -> net payable ₹1,300; remaining credit ₹2,500; culture MUST stay active!
+  // Partial harvest #1: 10kg * ₹300 = ₹3,000 gross; 2% buyer-paid comm = ₹60 (NOT deducted from farmer); ₹140 icing -> ₹2,860 net proceeds
+  // Deduct ₹1,500 credit -> net payable ₹1,360; remaining credit ₹2,500; culture MUST stay active!
   const part1 = await createHarvestSettlement({
     farmerId: String(fId),
     cultureId: String(cId),
@@ -943,9 +943,10 @@ test('Harvest settlements enforce proceeds authorization, prevent double-countin
   });
   assert.equal(part1.settlement.grossValuePaise, 300000);
   assert.equal(part1.settlement.commissionAmountPaise, 6000);
+  assert.equal(part1.settlement.totalBuyerObligationPaise, 306000);
   assert.equal(part1.settlement.totalExpensesPaise, 14000);
-  assert.equal(part1.settlement.netProceedsAfterChargesPaise, 280000);
-  assert.equal(part1.settlement.netPayableToFarmerPaise, 130000);
+  assert.equal(part1.settlement.netProceedsAfterChargesPaise, 286000);
+  assert.equal(part1.settlement.netPayableToFarmerPaise, 136000);
   assert.equal(part1.settlement.remainingRecoverableCreditPaise, 250000);
   assert.equal(part1.settlement.previousRepaymentsPaise, 100000);
   assert.equal(store.farmers.get(String(fId)).totalCreditPaise, 250000);

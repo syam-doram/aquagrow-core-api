@@ -1025,11 +1025,19 @@ const HarvestDraftSchema = new mongoose.Schema({
   reviewNotes: { type: String },
   cultureId: { type: mongoose.Schema.Types.ObjectId, ref: 'ShopCulture' }, // optional linkage
   settlementType: { type: String, enum: ['partial', 'final'], default: 'partial' },
+  harvestArrangementType: { type: String, enum: ['KAKATIYA_ARRANGED', 'FARMER_ARRANGED'] },
+  buyerSource: { type: String, enum: ['registered_master', 'external_farmer_buyer', 'legacy_manual'] },
   buyerId: { type: mongoose.Schema.Types.ObjectId, ref: 'Buyer', index: true },
   buyerCodeSnapshot: { type: String, trim: true, uppercase: true },
   buyerName: { type: String, trim: true },
   buyerPhone: { type: String, trim: true },
+  buyerCompanyNameSnapshot: { type: String, trim: true },
   buyerLocationSnapshot: { type: String, trim: true },
+  externalBuyerName: { type: String, trim: true },
+  externalBuyerMobile: { type: String, trim: true },
+  externalBuyerCompany: { type: String, trim: true },
+  externalBuyerLocation: { type: String, trim: true },
+  paymentArrangement: { type: String, enum: ['FULL_VIA_KAKATIYA', 'CREDIT_RECOVERY_ONLY', 'DIRECT_TO_FARMER'] },
   settlementId: { type: mongoose.Schema.Types.ObjectId, ref: 'HarvestSettlement' },
 }, { timestamps: true });
 HarvestDraftSchema.index({ farmerId: 1, date: -1 });
