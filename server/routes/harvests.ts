@@ -11,7 +11,11 @@ import { ShopCulture } from '../models/culture.js';
 import { HarvestSettlement } from '../models/harvestSettlement.js';
 import { authenticate, requireAnyAdmin, requirePermission } from '../middleware/auth.js';
 import { requireShopFarmer } from '../services/farmerCreditService.js';
-import { approveAndSettleHarvest, createHarvestSettlement } from '../services/harvestSettlementService.js';
+import {
+  approveAndSettleHarvest,
+  createHarvestSettlement,
+  recalculateHarvestDraft,
+} from '../services/harvestSettlementService.js';
 import { sendErpError } from '../services/erpErrors.js';
 import {
   isFinancialAuthorized,
@@ -37,6 +41,20 @@ router.get('/settlements', requireAnyAdmin, requirePermission('harvests:review')
     }
     if (req.query.settlementType && ['partial', 'final'].includes(String(req.query.settlementType))) {
       filter.settlementType = req.query.settlementType;
+    }
+    if (
+      req.query.harvestArrangementType &&
+      ['KAKATIYA_ARRANGED', 'FARMER_ARRANGED'].includes(String(req.query.harvestArrangementType))
+    ) {
+      filter.harvestArrangementType = req.query.harvestArrangementType;
+    }
+    if (
+      req.query.paymentArrangement &&
+      ['FULL_VIA_KAKATIYA', 'CREDIT_RECOVERY_ONLY', 'DIRECT_TO_FARMER'].includes(
+        String(req.query.paymentArrangement)
+      )
+    ) {
+      filter.paymentArrangement = req.query.paymentArrangement;
     }
     const rows = await HarvestSettlement.find(filter)
       .populate('farmerId', 'name farmerCode phoneNumber village')
@@ -80,6 +98,9 @@ router.get('/settlements/:id/statement', requireAnyAdmin, requirePermission('har
       settlementNumber: doc.settlementNumber,
       settlementType: doc.settlementType || 'partial',
       harvestTypeLabel: doc.settlementType === 'final' ? 'Final Harvest' : 'Parcel Harvest',
+      harvestArrangementType: doc.harvestArrangementType,
+      paymentArrangement: doc.paymentArrangement,
+      buyerSource: doc.buyerSource,
       status: doc.status,
       harvestDate: doc.harvestDate,
       shopAuthorizedToHandleProceeds: doc.shopAuthorizedToHandleProceeds !== false,
@@ -87,11 +108,12 @@ router.get('/settlements/:id/statement', requireAnyAdmin, requirePermission('har
       culture: doc.cultureId || null,
       buyer: {
         buyerId: doc.buyerId?._id ? String(doc.buyerId._id) : doc.buyerId ? String(doc.buyerId) : undefined,
+        buyerSource: doc.buyerSource || (doc.buyerId ? 'registered_master' : 'legacy_manual'),
         buyerCode: doc.buyerCodeSnapshot || doc.buyerId?.buyerCode,
-        companyName: doc.buyerCompanyNameSnapshot || doc.buyerId?.companyName,
-        buyerName: doc.buyerName || doc.buyerId?.buyerName,
-        buyerPhone: doc.buyerPhone || doc.buyerId?.mobileNumber,
-        location: doc.buyerLocationSnapshot || doc.buyerId?.location,
+        companyName: doc.buyerCompanyNameSnapshot || doc.buyerId?.companyName || doc.externalBuyerCompany,
+        buyerName: doc.buyerName || doc.buyerId?.buyerName || doc.externalBuyerName,
+        buyerPhone: doc.buyerPhone || doc.buyerId?.mobileNumber || doc.externalBuyerMobile,
+        location: doc.buyerLocationSnapshot || doc.buyerId?.location || doc.externalBuyerLocation,
         buyerReference: doc.buyerReference,
       },
       produce: {
@@ -102,6 +124,7 @@ router.get('/settlements/:id/statement', requireAnyAdmin, requirePermission('har
         grossValuePaise: doc.grossValuePaise,
       },
       creditContext: {
+        farmerCreditOutstandingPaise: doc.farmerCreditOutstandingPaise ?? 0,
         medicineTotalPaise: doc.medicineTotalPaise || 0,
         feedTotalPaise: doc.feedTotalPaise || 0,
         otherCategoryTotalPaise: doc.otherCategoryTotalPaise || 0,
@@ -109,9 +132,25 @@ router.get('/settlements/:id/statement', requireAnyAdmin, requirePermission('har
         previousRepaymentsPaise: doc.previousRepaymentsPaise || 0,
         approvedReturnsPaise: doc.approvedReturnsPaise || 0,
       },
+      financialSeparation: {
+        grossValuePaise: doc.grossValuePaise || 0,
+        farmerCreditOutstandingPaise: doc.farmerCreditOutstandingPaise ?? 0,
+        proposedCreditRecoveryPaise: doc.proposedCreditRecoveryPaise ?? doc.creditDeductedPaise ?? 0,
+        expectedBuyerPaymentToFarmerPaise: doc.expectedBuyerPaymentToFarmerPaise ?? 0,
+        expectedKakatiyaPayoutToFarmerPaise: doc.expectedKakatiyaPayoutToFarmerPaise ?? doc.netPayableToFarmerPaise ?? 0,
+        ...(financial
+          ? {
+              buyerCommissionPaise: doc.buyerCommissionPaise ?? doc.commissionAmountPaise ?? 0,
+              totalBuyerObligationPaise: doc.totalBuyerObligationPaise ?? doc.grossValuePaise ?? 0,
+              expectedBuyerPaymentToKakatiyaPaise: doc.expectedBuyerPaymentToKakatiyaPaise ?? 0,
+            }
+          : { commissionRestricted: true }),
+      },
       deductions: {
         ...(financial
           ? {
+              commissionApplicable: Boolean(doc.commissionApplicable),
+              commissionWaived: Boolean(doc.commissionWaived),
               commissionPercent: doc.commissionPercent || 0,
               appliedCommissionPercent: doc.appliedCommissionPercent ?? doc.commissionPercent ?? 0,
               defaultCommissionPercentSnapshot: doc.defaultCommissionPercentSnapshot,
@@ -129,7 +168,7 @@ router.get('/settlements/:id/statement', requireAnyAdmin, requirePermission('har
         netPayableToFarmerPaise: doc.netPayableToFarmerPaise,
         remainingRecoverableCreditPaise: doc.remainingRecoverableCreditPaise || 0,
         payoutMethod: doc.payoutMethod,
-        settlementPaymentStatus: doc.settlementPaymentStatus || 'paid',
+        settlementPaymentStatus: doc.settlementPaymentStatus || 'pending',
         payoutReference: doc.payoutReference,
       },
     });
@@ -153,6 +192,7 @@ router.post('/settlements', requireAnyAdmin, requirePermission('harvests:review'
       requireRegisteredBuyer: true,
       requireCultureId: true,
       requireExplicitProceedsAuth: true,
+      requirePhase2APostingLock: true,
       idempotencyKey: req.body?.idempotencyKey || req.headers['idempotency-key'],
       createdBy: req.user.id,
       createdByName: req.user?.name || req.user?.email || req.user?.id,
@@ -160,6 +200,23 @@ router.post('/settlements', requireAnyAdmin, requirePermission('harvests:review'
     res.status(result._idempotent ? 200 : 201).json(serializeHarvestSettlement(result.settlement, req.user?.role));
   } catch (err) {
     sendErpError(res, err, '[harvests/settlements POST]');
+  }
+});
+
+// ── PUT /settlements/:id — safe recalculation of unposted draft harvests only ──
+router.put('/settlements/:id', requireAnyAdmin, requirePermission('harvests:review'), async (req: any, res) => {
+  try {
+    const result = await recalculateHarvestDraft({
+      tenantId: req.user.tenantId || 'shop',
+      ...req.body,
+      settlementId: req.params.id,
+      allowCommissionOverride: isFinancialAuthorized(req.user?.role),
+      updatedBy: req.user.id,
+      updatedByName: req.user?.name || req.user?.email || req.user?.id,
+    });
+    res.json(serializeHarvestSettlement(result.settlement, req.user?.role));
+  } catch (err) {
+    sendErpError(res, err, '[harvests/settlements PUT/:id]');
   }
 });
 
@@ -186,14 +243,71 @@ router.put('/settlements/:id/approve', requireAnyAdmin, requirePermission('harve
   }
 });
 
-// ── POST / — staff submits harvest draft (pondId & optional buyer/culture) ────
+// ── POST / — staff submits harvest draft (pondId & optional external/registered buyer) ────
 router.post('/', requirePermission('harvests:submit'), async (req: any, res) => {
   try {
-    const { farmerId, farmerName, pondId, cultureId, buyerId, settlementType, weightKg, date, notes } = req.body;
+    const {
+      farmerId,
+      farmerName,
+      pondId,
+      cultureId,
+      buyerId,
+      harvestArrangementType,
+      externalBuyerName,
+      externalBuyerMobile,
+      externalBuyerCompany,
+      externalBuyerLocation,
+      paymentArrangement,
+      settlementType,
+      weightKg,
+      date,
+      notes,
+    } = req.body;
 
     if (!farmerId) return res.status(400).json({ error: 'farmerId is required' });
     if (weightKg == null || Number(weightKg) <= 0) {
       return res.status(400).json({ error: 'weightKg must be a positive number' });
+    }
+
+    if (
+      harvestArrangementType &&
+      !['KAKATIYA_ARRANGED', 'FARMER_ARRANGED'].includes(String(harvestArrangementType))
+    ) {
+      return res.status(400).json({
+        error: 'harvestArrangementType must be KAKATIYA_ARRANGED or FARMER_ARRANGED',
+        code: 'INVALID_HARVEST_ARRANGEMENT',
+      });
+    }
+    if (
+      paymentArrangement &&
+      !['FULL_VIA_KAKATIYA', 'CREDIT_RECOVERY_ONLY', 'DIRECT_TO_FARMER'].includes(String(paymentArrangement))
+    ) {
+      return res.status(400).json({
+        error: 'Invalid paymentArrangement value',
+        code: 'INVALID_PAYMENT_ARRANGEMENT',
+      });
+    }
+
+    const arrangement: 'KAKATIYA_ARRANGED' | 'FARMER_ARRANGED' | undefined =
+      harvestArrangementType === 'KAKATIYA_ARRANGED' || harvestArrangementType === 'FARMER_ARRANGED'
+        ? harvestArrangementType
+        : buyerId
+          ? 'KAKATIYA_ARRANGED'
+          : externalBuyerName
+            ? 'FARMER_ARRANGED'
+            : undefined;
+
+    if (arrangement === 'KAKATIYA_ARRANGED' && !buyerId) {
+      return res.status(400).json({
+        error: 'Registered buyer selection is required for Kakatiya-arranged harvests.',
+        code: 'BUYER_REQUIRED',
+      });
+    }
+    if (arrangement === 'FARMER_ARRANGED' && !buyerId && !String(externalBuyerName || '').trim()) {
+      return res.status(400).json({
+        error: 'Select a registered buyer or enter the external buyer name.',
+        code: 'EXTERNAL_BUYER_REQUIRED',
+      });
     }
 
     const farmer = await requireShopFarmer(farmerId);
@@ -216,7 +330,7 @@ router.post('/', requirePermission('harvests:submit'), async (req: any, res) => 
       if (!mongoose.Types.ObjectId.isValid(String(buyerId))) {
         return res.status(400).json({ error: 'Invalid buyerId format', code: 'INVALID_BUYER_ID' });
       }
-      buyerDoc = await Buyer.findById(buyerId).select('_id buyerCode buyerName mobileNumber location isActive').lean();
+      buyerDoc = await Buyer.findById(buyerId).select('_id buyerCode buyerName companyName mobileNumber location isActive').lean();
       if (!buyerDoc) {
         return res.status(404).json({ error: 'Registered buyer not found', code: 'BUYER_NOT_FOUND' });
       }
@@ -225,6 +339,11 @@ router.post('/', requirePermission('harvests:submit'), async (req: any, res) => 
       }
     }
 
+    const cleanExtName = !buyerDoc && externalBuyerName ? String(externalBuyerName).trim() : undefined;
+    const cleanExtMobile = !buyerDoc && externalBuyerMobile ? String(externalBuyerMobile).trim() : undefined;
+    const cleanExtCompany = !buyerDoc && externalBuyerCompany ? String(externalBuyerCompany).trim() : undefined;
+    const cleanExtLocation = !buyerDoc && externalBuyerLocation ? String(externalBuyerLocation).trim() : undefined;
+
     const draft = await HarvestDraft.create({
       tenantId: req.user.tenantId || 'shop',
       farmerId: String(farmer._id),
@@ -232,15 +351,27 @@ router.post('/', requirePermission('harvests:submit'), async (req: any, res) => 
       ...(pondId ? { pondId: String(pondId).trim() } : {}),
       ...(cultureId ? { cultureId } : {}),
       settlementType: settlementType === 'final' ? 'final' : 'partial',
+      ...(arrangement ? { harvestArrangementType: arrangement } : {}),
+      ...(paymentArrangement ? { paymentArrangement } : {}),
+      buyerSource: buyerDoc ? 'registered_master' : cleanExtName ? 'external_farmer_buyer' : 'legacy_manual',
       ...(buyerDoc
         ? {
             buyerId: buyerDoc._id,
             buyerCodeSnapshot: buyerDoc.buyerCode,
             buyerName: buyerDoc.buyerName,
             buyerPhone: buyerDoc.mobileNumber,
+            buyerCompanyNameSnapshot: buyerDoc.companyName,
             buyerLocationSnapshot: buyerDoc.location,
           }
-        : {}),
+        : cleanExtName
+          ? {
+              externalBuyerName: cleanExtName,
+              buyerName: cleanExtName,
+              ...(cleanExtMobile ? { externalBuyerMobile: cleanExtMobile, buyerPhone: cleanExtMobile } : {}),
+              ...(cleanExtCompany ? { externalBuyerCompany: cleanExtCompany, buyerCompanyNameSnapshot: cleanExtCompany } : {}),
+              ...(cleanExtLocation ? { externalBuyerLocation: cleanExtLocation, buyerLocationSnapshot: cleanExtLocation } : {}),
+            }
+          : {}),
       weightKg: Number(weightKg),
       date: date ? new Date(date) : new Date(),
       notes: notes ?? '',

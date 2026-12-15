@@ -382,7 +382,7 @@ test('Phase 2 Buyer-Harvest Integration: active/inactive, snapshots, commission 
   assert.equal(inactiveRes.status, 422);
   assert.equal(inactiveRes.data.code, 'BUYER_INACTIVE');
 
-  // 3. Commission > 0% settlement blocked when trying to settle immediately OR approve
+  // 3. Direct settlement posting locked in Phase 2A until Phase 3 verified payment processing
   const commBlockedImmediate = await apiCall(ownerToken, 'POST', '/api/harvests/settlements', {
     farmerId: String(f1Id),
     cultureId: String(c1Id),
@@ -394,7 +394,7 @@ test('Phase 2 Buyer-Harvest Integration: active/inactive, snapshots, commission 
     ratePerKg: 300,
   });
   assert.equal(commBlockedImmediate.status, 409);
-  assert.equal(commBlockedImmediate.data.code, 'BUYER_COMMISSION_SETTLEMENT_BLOCKED');
+  assert.equal(commBlockedImmediate.data.code, 'HARVEST_FINANCIAL_POSTING_LOCKED');
   assert.equal(ledgerStore.length, 0);
 
   // 4. Server ignores forged client buyerName / commissionPercent & saves Parcel Harvest #1 Draft (Buyer A, default 2.5%)
@@ -421,13 +421,13 @@ test('Phase 2 Buyer-Harvest Integration: active/inactive, snapshots, commission 
   assert.equal(parcel1.data.paymentDueDaysSnapshot, 15);
   assert.equal(culturesStore.find((c) => String(c._id) === String(c1Id))?.status, 'active');
 
-  // Trying to approve Draft #1 with 2.5% commission also blocked safely!
+  // Trying to approve Draft #1 in Phase 2A is locked until Phase 3 payment verification
   const approveBlocked = await apiCall(ownerToken, 'PUT', `/api/harvests/settlements/${parcel1.data._id}/approve`, {
     payoutMethod: 'Bank',
     shopAuthorizedToHandleProceeds: true,
   });
   assert.equal(approveBlocked.status, 409);
-  assert.equal(approveBlocked.data.code, 'BUYER_COMMISSION_SETTLEMENT_BLOCKED');
+  assert.equal(approveBlocked.data.code, 'HARVEST_FINANCIAL_POSTING_LOCKED');
 
   // 5. Commission override requires reason and records audit snapshot; unauthorized role cannot override
   const noReasonOverride = await apiCall(ownerToken, 'POST', '/api/harvests/settlements', {
@@ -472,8 +472,8 @@ test('Phase 2 Buyer-Harvest Integration: active/inactive, snapshots, commission 
   assert.equal(parcel2.data.commissionOverrideReason, 'Export premium grade agreement');
   assert.equal(parcel2.data.commissionAuthorizedBy, 'u_owner');
 
-  // 6. Multiple Final Harvest entries on same culture with different buyers WITHOUT closing culture
-  const final1 = await apiCall(ownerToken, 'POST', '/api/harvests/settlements', {
+  // 6. Multiple Final Harvest entries on same culture with different buyers WITHOUT closing culture or reducing farmer debt yet
+  const settleLockedImmediate = await apiCall(ownerToken, 'POST', '/api/harvests/settlements', {
     farmerId: String(f1Id),
     cultureId: String(c1Id),
     buyerId: String(buyerZeroCommId),
@@ -482,13 +482,31 @@ test('Phase 2 Buyer-Harvest Integration: active/inactive, snapshots, commission 
     ratePerKg: 350,
     shopAuthorizedToHandleProceeds: true,
     settleImmediately: true,
-    closeCulture: false, // Final Harvest must NOT auto-close culture
+    closeCulture: false,
     creditDeducted: 2000,
     payoutMethod: 'Bank',
   });
+  assert.equal(settleLockedImmediate.status, 409);
+  assert.equal(settleLockedImmediate.data.code, 'HARVEST_FINANCIAL_POSTING_LOCKED');
+
+  const final1 = await apiCall(ownerToken, 'POST', '/api/harvests/settlements', {
+    farmerId: String(f1Id),
+    cultureId: String(c1Id),
+    buyerId: String(buyerZeroCommId),
+    settlementType: 'final',
+    weightKg: 300,
+    ratePerKg: 350,
+    shopAuthorizedToHandleProceeds: true,
+    settleImmediately: false,
+    closeCulture: false, // Final Harvest must NOT auto-close culture
+    creditDeducted: 2000,
+    payoutMethod: 'Pending',
+  });
   assert.equal(final1.status, 201);
-  assert.equal(final1.data.status, 'settled');
-  assert.equal(final1.data.creditDeductedPaise, 200000);
+  assert.equal(final1.data.status, 'draft');
+  assert.equal(final1.data.proposedCreditRecoveryPaise, 200000);
+  assert.equal(farmersStore.find((f) => String(f._id) === String(f1Id))?.totalCreditPaise, 500000);
+  assert.equal(ledgerStore.length, 0);
   assert.equal(culturesStore.find((c) => String(c._id) === String(c1Id))?.status, 'active');
 
   const final2 = await apiCall(salesAdminToken, 'POST', '/api/harvests/settlements', {

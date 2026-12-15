@@ -719,10 +719,17 @@ export function serializeHarvestSettlement(settlement: any, userRole?: string): 
   }
 
   if (!financial) {
+    delete doc.commissionApplicable;
+    delete doc.commissionWaived;
     delete doc.defaultCommissionPercentSnapshot;
     delete doc.appliedCommissionPercent;
     delete doc.commissionPercent;
     delete doc.commissionAmountPaise;
+    delete doc.buyerCommissionPaise;
+    delete doc.buyerCommission;
+    delete doc.totalBuyerObligationPaise;
+    delete doc.totalBuyerObligation;
+    delete doc.expectedBuyerPaymentToKakatiyaPaise;
     delete doc.commissionOverridden;
     delete doc.commissionOverrideReason;
     delete doc.commissionAuthorizedBy;
