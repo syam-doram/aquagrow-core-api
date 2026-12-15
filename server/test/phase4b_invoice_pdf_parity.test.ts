@@ -107,11 +107,39 @@ function decodeUtf16Hex(hex: string): string {
 
 function extractPdfRenderedText(pdfBuf: Buffer): string {
   const raw = pdfBuf.toString('latin1');
-  const objRe = /(\d+)\s+0\s+obj\b([\s\S]*?)endobj/g;
   const objs = new Map<string, { body: string; streamText: string | null }>();
+  const objHeaderRe = /(\d+)\s+0\s+obj\b/g;
   let m: RegExpExecArray | null;
-  while ((m = objRe.exec(raw))) {
-    const body = m[2];
+  while ((m = objHeaderRe.exec(raw))) {
+    const objId = m[1];
+    const startIdx = m.index + m[0].length;
+    const probeSlice = raw.slice(startIdx, startIdx + 2048);
+    const streamKwMatch = />>\s*stream\r?\n/.exec(probeSlice);
+    const firstEndObjOffset = raw.indexOf('endobj', startIdx);
+
+    if (streamKwMatch && (firstEndObjOffset < 0 || startIdx + streamKwMatch.index < firstEndObjOffset)) {
+      const dictPart = probeSlice.slice(0, streamKwMatch.index + 2);
+      const lenMatch = /\/Length\s+(\d+)/.exec(dictPart);
+      if (lenMatch) {
+        const streamStart = startIdx + streamKwMatch.index + streamKwMatch[0].length;
+        const streamLen = Number(lenMatch[1]);
+        const streamSlice = pdfBuf.subarray(streamStart, streamStart + streamLen);
+        let streamText: string | null = null;
+        try {
+          streamText = zlib.inflateSync(streamSlice).toString('latin1');
+        } catch {
+          streamText = streamSlice.toString('latin1');
+        }
+        const afterStream = raw.indexOf('endobj', streamStart + streamLen);
+        const body = raw.slice(startIdx, afterStream >= 0 ? afterStream : streamStart + streamLen);
+        objs.set(objId, { body, streamText });
+        if (afterStream >= 0) objHeaderRe.lastIndex = afterStream + 6;
+        continue;
+      }
+    }
+
+    const endObjIdx = firstEndObjOffset >= 0 ? firstEndObjOffset : raw.length;
+    const body = raw.slice(startIdx, endObjIdx);
     const sm = /stream\r?\n([\s\S]*?)\r?\nendstream/.exec(body);
     let streamText: string | null = null;
     if (sm) {
@@ -121,7 +149,8 @@ function extractPdfRenderedText(pdfBuf: Buffer): string {
         streamText = sm[1];
       }
     }
-    objs.set(m[1], { body, streamText });
+    objs.set(objId, { body, streamText });
+    if (firstEndObjOffset >= 0) objHeaderRe.lastIndex = firstEndObjOffset + 6;
   }
 
   const fontMaps = new Map<string, Map<string, string>>();

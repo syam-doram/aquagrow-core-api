@@ -5,7 +5,7 @@
  */
 import express from 'express';
 import { ShopCulture } from '../models/culture.js';
-import { Invoice, Payment } from '../db.js';
+import { HarvestDraft, Invoice, LedgerEntry, Payment } from '../db.js';
 import { SaleReturn } from '../models/saleReturn.js';
 import { HarvestSettlement } from '../models/harvestSettlement.js';
 import { authenticate, requireAnyAdmin, requirePermission } from '../middleware/auth.js';
@@ -13,6 +13,12 @@ import { logAudit } from '../utils/auditLog.js';
 import { fromPaise, toPaise } from '../utils/money.js';
 import { serializeHarvestSettlements, serializeInvoices } from '../utils/serializer.js';
 import { withTransaction } from '../utils/transaction.js';
+import {
+  completeCultureSafely,
+  computeCultureFinancialSnapshot,
+  getCultureDetailsFull,
+  listEnrichedCultures,
+} from '../services/cultureLifecycleService.js';
 import { requireShopFarmer } from '../services/farmerCreditService.js';
 import { nextSequenceNumber } from '../services/sequenceService.js';
 import { sendErpError } from '../services/erpErrors.js';
@@ -102,32 +108,38 @@ router.post('/', requirePermission('cultures:manage'), async (req: any, res) => 
   }
 });
 
-// ── GET / — list cultures (filter & optional pagination) ───────────────────────
-router.get('/', requirePermission('cultures:manage'), async (req, res) => {
+// ── GET / — list enriched cultures (filter, search & optional pagination) ───────
+router.get('/', requirePermission('cultures:manage'), async (req: any, res) => {
   try {
-    const filter: any = {};
-    if (req.query.farmerId) filter.farmerId = req.query.farmerId;
-    if (req.query.status) filter.status = req.query.status;
-
     const paginate = req.query.paginate === 'true' || req.query.page !== undefined;
-    const page = Math.max(1, Number(req.query.page) || 1);
-    const limit = Math.min(500, Math.max(1, Number(req.query.limit) || (paginate ? 50 : 200)));
-
-    const [cultures, total] = await Promise.all([
-      ShopCulture.find(filter)
-        .populate('farmerId', 'name farmerCode phoneNumber village')
-        .sort({ startDate: -1 })
-        .skip(paginate ? (page - 1) * limit : 0)
-        .limit(limit),
-      ShopCulture.countDocuments(filter),
-    ]);
-    res.setHeader('X-Total-Count', String(total));
+    const result = await listEnrichedCultures({
+      farmerId: req.query.farmerId ? String(req.query.farmerId) : undefined,
+      status: req.query.status ? String(req.query.status) : undefined,
+      q: req.query.q ? String(req.query.q) : undefined,
+      from: req.query.from ? String(req.query.from) : undefined,
+      to: req.query.to ? String(req.query.to) : undefined,
+      paginate,
+      page: Number(req.query.page) || 1,
+      limit: req.query.limit ? Number(req.query.limit) : undefined,
+      userRole: req.user?.role,
+    });
+    res.setHeader('X-Total-Count', String(result.total));
     if (paginate) {
-      return res.json({ items: cultures, total, page, limit, totalPages: Math.max(1, Math.ceil(total / limit)) });
+      return res.json(result);
     }
-    res.json(cultures);
+    res.json(result.items);
   } catch (err) {
     sendErpError(res, err, '[shopCultures GET]');
+  }
+});
+
+// ── GET /:id/details — full 6-tab Culture Details & Closure Readiness ─────────
+router.get('/:id/details', requirePermission('cultures:manage'), async (req: any, res) => {
+  try {
+    const details = await getCultureDetailsFull(req.params.id, req.user?.role);
+    res.json(details);
+  } catch (err) {
+    sendErpError(res, err, '[shopCultures GET/:id/details]');
   }
 });
 
@@ -177,41 +189,18 @@ router.put('/:id', requireAnyAdmin, requirePermission('cultures:manage'), async 
 
 const completeOrCloseCultureHandler = async (req: any, res: any) => {
   try {
-    const updated = await withTransaction(async (session) => {
-      const culture: any = await ShopCulture.findById(req.params.id).session(session);
-      if (!culture) return null;
-      if (['closed', 'completed', 'cancelled'].includes(culture.status)) {
-        throw Object.assign(new Error(`Culture is already ${culture.status}`), { statusCode: 400 });
-      }
-
-      const { endDate, actualCompletionDate, notes } = req.body;
-      const before = culture.toObject();
-      const completionDt = actualCompletionDate || endDate ? new Date(actualCompletionDate || endDate) : new Date();
-
-      culture.status = 'completed';
-      culture.actualCompletionDate = completionDt;
-      culture.endDate = completionDt;
-      if (notes) culture.notes = (culture.notes ? culture.notes + ' | ' : '') + notes;
-      await culture.save({ session });
-
-      await logAudit({
-        tenantId: req.user.tenantId || 'shop',
-        action: 'CULTURE_COMPLETE',
-        userId: req.user.id,
-        collection: 'shopculturecycles',
-        documentId: culture._id,
-        before,
-        after: culture.toObject(),
-        session,
-      });
-
-      return culture;
+    const { endDate, actualCompletionDate, completionNotes, notes } = req.body || {};
+    const updated = await completeCultureSafely({
+      tenantId: req.user.tenantId || 'shop',
+      cultureId: req.params.id,
+      actualCompletionDate: actualCompletionDate || endDate,
+      completionNotes,
+      notes,
+      actorId: req.user.id,
+      actorName: req.user?.name || req.user?.email || req.user?.id,
     });
-
-    if (!updated) return res.status(404).json({ error: 'Culture not found' });
     res.json(updated);
   } catch (err: any) {
-    if (err?.statusCode === 400) return res.status(400).json({ error: err.message });
     sendErpError(res, err, '[shopCultures complete]');
   }
 };
@@ -268,39 +257,51 @@ router.get('/:id/summary', requirePermission('cultures:manage'), async (req: any
     const culture: any = await ShopCulture.findById(req.params.id).populate('farmerId', 'name farmerCode phoneNumber');
     if (!culture) return res.status(404).json({ error: 'Culture not found' });
 
-    const [invoices, payments, returns, settlements] = await Promise.all([
+    const [invoices, payments, returns, settlements, drafts, ledgerEntries] = await Promise.all([
       Invoice.find({ cultureId: culture._id, status: { $ne: 'cancelled' } })
         .populate('items.productId', 'name code category baseStockUnit')
         .sort({ createdAt: 1 }),
       Payment.find({ cultureId: culture._id }).sort({ createdAt: 1 }),
       SaleReturn.find({ cultureId: culture._id }),
-      HarvestSettlement.find({ cultureId: culture._id, status: 'settled' }),
+      HarvestSettlement.find({ cultureId: culture._id }),
+      HarvestDraft.find({ cultureId: culture._id }),
+      LedgerEntry.find({ cultureId: culture._id }),
     ]);
 
-    const totalPurchasedPaise = invoices.reduce((s, inv: any) => s + (inv.totalAmountPaise ?? toPaise(inv.totalAmount || 0)), 0);
-    const totalRepaidPaise = payments.reduce((s, p: any) => s + (p.amountPaise ?? toPaise(p.amount || 0)), 0);
-    const totalReturnsCreditPaise = returns
-      .filter((r: any) => r.refundMethod === 'Credit Adjustment' && r.refundStatus !== 'rejected')
-      .reduce((s, r: any) => s + (r.totalRefundPaise ?? toPaise(r.totalRefund || 0)), 0);
-    const totalHarvestCreditDeductedPaise = settlements.reduce((s, h: any) => s + (h.creditDeductedPaise || 0), 0);
-    const outstandingCultureCreditPaise = invoices.reduce(
-      (s, inv: any) => s + (inv.creditAmountPaise ?? Math.max(0, (inv.totalAmountPaise ?? 0) - (inv.paidAmountPaise ?? 0))),
-      0
-    );
+    const snapshot = computeCultureFinancialSnapshot({
+      culture,
+      invoices: invoices as any[],
+      payments: payments as any[],
+      returns: returns as any[],
+      settlements: settlements as any[],
+      drafts: drafts as any[],
+      ledgerEntries: ledgerEntries as any[],
+      userRole: req.user?.role,
+    });
 
     res.json({
       culture,
-      billCount: invoices.length,
-      totalPurchasedPaise,
-      totalPurchased: fromPaise(totalPurchasedPaise),
-      totalRepaidPaise,
-      totalRepaid: fromPaise(totalRepaidPaise),
-      totalReturnsCreditPaise,
-      totalReturnsCredit: fromPaise(totalReturnsCreditPaise),
-      totalHarvestCreditDeductedPaise,
-      totalHarvestCreditDeducted: fromPaise(totalHarvestCreditDeductedPaise),
-      outstandingCultureCreditPaise,
-      outstandingCultureCredit: fromPaise(outstandingCultureCreditPaise),
+      billCount: snapshot.billCount,
+      totalPurchasedPaise: snapshot.totalPurchasesPaise,
+      totalPurchased: fromPaise(snapshot.totalPurchasesPaise),
+      cashPurchasesPaise: snapshot.cashPurchasesPaise,
+      creditPurchasesPaise: snapshot.creditPurchasesPaise,
+      totalRepaidPaise: snapshot.totalAllPaymentsPaise,
+      totalRepaid: fromPaise(snapshot.totalAllPaymentsPaise),
+      confirmedRepaymentsPaise: snapshot.confirmedRepaymentsPaise,
+      totalReturnsCreditPaise: snapshot.totalReturnsCreditPaise,
+      totalReturnsCredit: fromPaise(snapshot.totalReturnsCreditPaise),
+      totalHarvestCreditDeductedPaise: snapshot.confirmedHarvestRecoveryPaise,
+      totalHarvestCreditDeducted: fromPaise(snapshot.confirmedHarvestRecoveryPaise),
+      proposedHarvestRecoveryPaise: snapshot.proposedHarvestRecoveryPaise,
+      outstandingCultureCreditPaise: snapshot.outstandingCreditPaise,
+      outstandingCultureCredit: fromPaise(snapshot.outstandingCreditPaise),
+      closureReadiness: {
+        closureReady: snapshot.closureReady,
+        closureBlockers: snapshot.closureBlockers,
+        incompleteOperationalDraftsCount: snapshot.incompleteOperationalDraftsCount,
+        pendingHarvestReviewsCount: snapshot.pendingHarvestReviewsCount,
+      },
       invoices: serializeInvoices(invoices, req.user?.role),
       payments,
       settlements: serializeHarvestSettlements(settlements, req.user?.role),

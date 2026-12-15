@@ -7,8 +7,9 @@ import { ShopFarmer } from '../models/shopFarmer.js';
 import { SequenceCounter } from '../models/sequenceCounter.js';
 import { ShopCulture } from '../models/culture.js';
 import { CompanyMaster } from '../models/companyMaster.js';
+import { HarvestSettlement } from '../models/harvestSettlement.js';
 import { SaleReturn } from '../models/saleReturn.js';
-import { LedgerEntry, Invoice, Payment } from '../db.js';
+import { HarvestDraft, LedgerEntry, Invoice, Payment } from '../db.js';
 import { AuditLog } from '../utils/auditLog.js';
 import {
   authenticate,
@@ -18,7 +19,14 @@ import {
   requirePermission,
   resolveRolePermissions,
 } from '../middleware/auth.js';
-import { isFinancialAuthorized, serializeInvoices, serializeShopFarmer, serializeShopFarmers } from '../utils/serializer.js';
+import {
+  isFinancialAuthorized,
+  serializeHarvestSettlements,
+  serializeInvoices,
+  serializeShopFarmer,
+  serializeShopFarmers,
+} from '../utils/serializer.js';
+import { isModelQueryable } from '../services/cultureLifecycleService.js';
 import { logAudit } from '../utils/auditLog.js';
 import { fromPaise, toPaise, toPaiseOptional } from '../utils/money.js';
 import {
@@ -90,12 +98,39 @@ router.get('/', requirePermission('farmers:view'), async (req: any, res) => {
       req.userPermissions?.has('finance:ledger:view')
     );
     const serialized = serializeShopFarmers(farmers, req.user?.role, allowCredit);
+
+    // Enrich with real active and completed culture counts from ShopCulture without fabricating totals
+    const farmerIds = serialized.map((f: any) => f._id).filter(Boolean);
+    const countMap = new Map<string, { active: number; completed: number; total: number }>();
+    if (farmerIds.length > 0 && isModelQueryable(ShopCulture)) {
+      const cRows: any[] = await ShopCulture.find({ farmerId: { $in: farmerIds } })
+        .select('farmerId status')
+        .lean();
+      for (const c of cRows) {
+        const k = String(c.farmerId);
+        const rec = countMap.get(k) || { active: 0, completed: 0, total: 0 };
+        rec.total += 1;
+        if (c.status === 'active') rec.active += 1;
+        else if (c.status === 'completed' || c.status === 'closed') rec.completed += 1;
+        countMap.set(k, rec);
+      }
+    }
+    const enriched = serialized.map((f: any) => {
+      const counts = countMap.get(String(f._id)) || { active: 0, completed: 0, total: 0 };
+      return {
+        ...f,
+        activeCultureCount: counts.active,
+        completedCultureCount: counts.completed,
+        totalCultureCount: counts.total,
+      };
+    });
+
     res.setHeader('X-Total-Count', String(total));
 
     if (paginate) {
-      return res.json({ items: serialized, total, page, limit, totalPages: Math.max(1, Math.ceil(total / limit)) });
+      return res.json({ items: enriched, total, page, limit, totalPages: Math.max(1, Math.ceil(total / limit)) });
     }
-    res.json(serialized);
+    res.json(enriched);
   } catch (err) {
     sendErpError(res, err, '[shopFarmers GET]');
   }
@@ -861,6 +896,72 @@ router.get('/:id/purchases/statement', requirePermission('farmers:view'), async 
   }
 });
 
+// ── GET /:id/harvests — real linked harvest settlements & operational drafts ────
+router.get('/:id/harvests', requirePermission('farmers:view'), async (req: any, res) => {
+  try {
+    const farmer: any = await ShopFarmer.findById(req.params.id).select('_id name farmerCode').lean();
+    if (!farmer) return res.status(404).json({ error: 'Farmer not found' });
+
+    const [settlements, drafts] = await Promise.all([
+      HarvestSettlement.find({ farmerId: farmer._id })
+        .populate('cultureId', 'cultureId cropType status')
+        .populate('buyerId', 'buyerCode buyerName companyName mobileNumber location isActive')
+        .sort({ harvestDate: -1, createdAt: -1 })
+        .lean(),
+      HarvestDraft.find({
+        farmerId: String(farmer._id),
+        settlementId: { $exists: false },
+        status: { $ne: 'settled' },
+      })
+        .populate('cultureId', 'cultureId cropType status')
+        .sort({ date: -1, createdAt: -1 })
+        .lean(),
+    ]);
+
+    const safeSettlements = serializeHarvestSettlements(settlements as any[], req.user?.role);
+    let confirmedCount = 0;
+    let draftCount = (drafts as any[]).filter((d) => d.status !== 'cancelled').length;
+    let confirmedValuePaise = 0;
+    let draftValuePaise = 0;
+    let confirmedRecoveryPaise = 0;
+    let proposedRecoveryPaise = 0;
+
+    for (const s of safeSettlements) {
+      if (s.status === 'cancelled') continue;
+      const g = Number(s.grossValuePaise ?? toPaise(s.grossValue || 0));
+      if (s.status === 'settled') {
+        confirmedCount += 1;
+        confirmedValuePaise += g;
+        confirmedRecoveryPaise += Number(s.creditDeductedPaise || 0);
+      } else {
+        draftCount += 1;
+        draftValuePaise += g;
+        proposedRecoveryPaise += Number(s.proposedCreditRecoveryPaise ?? s.creditDeductedPaise ?? 0);
+      }
+    }
+
+    res.json({
+      farmerId: String(farmer._id),
+      farmerCode: (farmer as any).farmerCode,
+      farmerName: (farmer as any).name,
+      settlements: safeSettlements,
+      drafts,
+      summary: {
+        totalCount: safeSettlements.filter((s) => s.status !== 'cancelled').length + (drafts as any[]).filter((d) => d.status !== 'cancelled').length,
+        confirmedCount,
+        draftCount,
+        confirmedValuePaise,
+        draftValuePaise,
+        totalValuePaise: confirmedValuePaise + draftValuePaise,
+        confirmedRecoveryPaise,
+        proposedRecoveryPaise,
+      },
+    });
+  } catch (err) {
+    sendErpError(res, err, '[shopFarmers harvests GET]');
+  }
+});
+
 // ── POST /:id/opening-balance & /:id/adjustments (Admin + Financial only) ─────
 router.post(
   '/:id/opening-balance',
@@ -983,12 +1084,33 @@ router.post('/:id/agreements', requireAnyAdmin, requirePermission('farmers:edit'
 router.get('/:id/ledger', requirePermission('finance:ledger:view'), async (req, res) => {
   try {
     const { cultureId, from, to } = req.query as Record<string, string>;
-    const statement = await buildFarmerLedgerAndCreditStatement({
-      farmerId: req.params.id,
-      cultureId,
-      from,
-      to,
-    });
+    const [statement, payments, returns] = await Promise.all([
+      buildFarmerLedgerAndCreditStatement({
+        farmerId: req.params.id,
+        cultureId,
+        from,
+        to,
+      }),
+      isModelQueryable(Payment)
+        ? Payment.find({
+            farmerId: String(req.params.id),
+            ...(cultureId ? { cultureId } : {}),
+          })
+            .populate('cultureId', 'cultureId cropType')
+            .sort({ createdAt: -1 })
+            .limit(200)
+            .lean()
+        : Promise.resolve([]),
+      isModelQueryable(SaleReturn)
+        ? SaleReturn.find({
+            farmerId: String(req.params.id),
+            ...(cultureId ? { cultureId } : {}),
+          })
+            .sort({ createdAt: -1 })
+            .limit(200)
+            .lean()
+        : Promise.resolve([]),
+    ]);
 
     res.json({
       farmerId: statement.farmer._id,
@@ -996,6 +1118,8 @@ router.get('/:id/ledger', requirePermission('finance:ledger:view'), async (req, 
       farmerName: statement.farmer.name,
       phoneNumber: statement.farmer.phoneNumber,
       ledger: statement.entries,
+      payments,
+      returns,
       openingBalancePaise: statement.openingBalancePaise,
       openingBalance: statement.openingBalance,
       totalDebit: statement.totalDebit,

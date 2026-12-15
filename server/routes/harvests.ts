@@ -316,12 +316,18 @@ router.post('/', requirePermission('harvests:submit'), async (req: any, res) => 
       if (!mongoose.Types.ObjectId.isValid(String(cultureId))) {
         return res.status(400).json({ error: 'Invalid cultureId format', code: 'INVALID_CULTURE_ID' });
       }
-      const culture: any = await ShopCulture.findById(cultureId).select('_id farmerId').lean();
+      const culture: any = await ShopCulture.findById(cultureId).select('_id farmerId cultureId status').lean();
       if (!culture) {
         return res.status(404).json({ error: 'Shop culture cycle not found', code: 'CULTURE_NOT_FOUND' });
       }
       if (String(culture.farmerId) !== String(farmer._id)) {
         return res.status(400).json({ error: 'Selected culture cycle does not belong to farmer', code: 'CULTURE_FARMER_MISMATCH' });
+      }
+      if (['closed', 'completed', 'cancelled'].includes(culture.status)) {
+        return res.status(409).json({
+          error: `Culture cycle ${culture.cultureId} is ${culture.status} and cannot accept new harvest entries.`,
+          code: 'CULTURE_CLOSED',
+        });
       }
     }
 
@@ -419,7 +425,7 @@ router.get('/:id', requireAnyAdmin, requirePermission('harvests:review'), async 
 router.put('/:id/review', requireAnyAdmin, requirePermission('harvests:review'), async (req: any, res) => {
   try {
     const { reviewNotes, status, cultureId } = req.body;
-    const allowedStatus = ['draft', 'reviewed', 'settled'];
+    const allowedStatus = ['draft', 'reviewed', 'settled', 'cancelled'];
     const newStatus = allowedStatus.includes(status) ? status : 'reviewed';
 
     const draft = await HarvestDraft.findByIdAndUpdate(

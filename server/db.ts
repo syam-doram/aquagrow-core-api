@@ -1018,7 +1018,7 @@ const HarvestDraftSchema = new mongoose.Schema({
   weightKg: { type: Number, required: true, min: 0 },
   date: { type: Date, default: Date.now },
   notes: { type: String },
-  status: { type: String, enum: ['draft', 'reviewed', 'settled'], default: 'draft' },
+  status: { type: String, enum: ['draft', 'reviewed', 'settled', 'cancelled'], default: 'draft' },
   submittedBy: { type: String },  // staff user id
   submittedByName: { type: String },
   reviewedBy: { type: String },  // owner admin id
