@@ -480,6 +480,13 @@ export async function createHarvestSettlement(params: CreateHarvestSettlementPar
       if (String(culture.farmerId) !== String(farmer._id)) {
         throw new ErpError(400, 'CULTURE_FARMER_MISMATCH', 'Culture cycle does not belong to selected farmer.');
       }
+      if (['closed', 'completed', 'cancelled'].includes(culture.status)) {
+        throw new ErpError(
+          409,
+          'CULTURE_CLOSED',
+          `Culture cycle ${culture.cultureId} is ${culture.status} and cannot accept new harvest entries. Existing drafts/settlements can still be reviewed or corrected.`
+        );
+      }
     }
 
     let buyer: any = null;
