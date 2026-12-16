@@ -732,7 +732,9 @@ export function serializeHarvestSettlement(settlement: any, userRole?: string): 
     delete doc.combinedBuyerObligationPaise;
     delete doc.combinedBuyerObligation;
     delete doc.kakatiyaEarningsPaise;
+    delete doc.verifiedCommissionPaidPaise;
     delete doc.expectedBuyerPaymentToKakatiyaPaise;
+    delete doc.pendingKakatiyaReceivablePaise;
     delete doc.commissionOverridden;
     delete doc.commissionOverrideReason;
     delete doc.commissionAuthorizedBy;
@@ -772,6 +774,9 @@ export function serializeHarvestSettlement(settlement: any, userRole?: string): 
         delete a.buyerCommission;
         delete a.totalBuyerObligationPaise;
         delete a.totalBuyerObligation;
+        delete a.verifiedCommissionPaidPaise;
+        delete a.pendingTotalObligationPaise;
+        delete a.pendingKakatiyaReceivablePaise;
         delete a.expectedBuyerPaymentToKakatiyaPaise;
         a.commissionRestricted = true;
       }
@@ -780,6 +785,55 @@ export function serializeHarvestSettlement(settlement: any, userRole?: string): 
   }
 
   return doc;
+}
+
+/**
+ * Serialize BuyerPayment with confidentiality for buyer commission allocations & bank credentials.
+ * Staff and non-financial roles never receive buyer bank details, commission percentages, or
+ * internal commission allocation breakdowns while retaining operational verification & tracking info.
+ */
+export function serializeBuyerPayment(payment: any, userRole?: string): any {
+  if (!payment) return null;
+  const doc = toPlainObject(payment);
+  const financial = isFinancialAuthorized(userRole);
+
+  if (doc.buyerId && typeof doc.buyerId === 'object') {
+    const cleanB: any = { ...doc.buyerId };
+    delete cleanB.normalizedMobile;
+    delete cleanB.normalizedAlternateMobile;
+    if (!financial) {
+      delete cleanB.defaultCommissionPercent;
+      delete cleanB.paymentDueDays;
+      delete cleanB.bankDetails;
+    }
+    doc.buyerId = cleanB;
+  }
+
+  if (!financial) {
+    delete doc.payerAccountRef;
+    delete doc.receivingAccountRef;
+    if (Array.isArray(doc.allocations)) {
+      doc.allocations = doc.allocations.map((a: any) => {
+        if (a?.purpose === 'BUYER_COMMISSION') {
+          return {
+            ...a,
+            purpose: 'APPROVED_FEE',
+            commissionRestricted: true,
+          };
+        }
+        return a;
+      });
+    }
+    if (Array.isArray(doc.requestedAllocations)) {
+      doc.requestedAllocations = doc.requestedAllocations.filter((a: any) => a?.purpose !== 'BUYER_COMMISSION');
+    }
+    doc.commissionRestricted = true;
+  }
+  return doc;
+}
+
+export function serializeBuyerPayments(payments: any[], userRole?: string): any[] {
+  return payments.map((p) => serializeBuyerPayment(p, userRole));
 }
 
 export function serializeHarvestSettlements(settlements: any[], userRole?: string): any[] {

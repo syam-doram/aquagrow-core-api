@@ -288,6 +288,7 @@ export async function resolveAndNormalizeBuyerAllocations(params: {
   allowCommissionEdit: boolean;
   farmerCreditOutstandingPaise: number;
   existingAllocations?: any[];
+  harvestBaseDate?: Date | string;
   actorId: string;
   actorName?: string;
   session?: any;
@@ -472,6 +473,42 @@ export async function resolveAndNormalizeBuyerAllocations(params: {
         ? 'external_farmer_buyer'
         : 'legacy_manual';
 
+    const paymentDueDaysSnapshot =
+      prev?.paymentDueDaysSnapshot != null
+        ? Number(prev.paymentDueDaysSnapshot)
+        : buyerDoc?.paymentDueDays != null
+          ? Number(buyerDoc.paymentDueDays)
+          : raw.paymentDueDaysSnapshot != null
+            ? Number(raw.paymentDueDaysSnapshot)
+            : undefined;
+    const baseAnchorMs = params.harvestBaseDate && !Number.isNaN(new Date(params.harvestBaseDate).getTime())
+      ? new Date(params.harvestBaseDate).getTime()
+      : Date.now();
+    const dueDate =
+      raw.dueDate
+        ? new Date(raw.dueDate)
+        : prev?.dueDate
+          ? new Date(prev.dueDate)
+          : paymentDueDaysSnapshot != null
+            ? new Date(baseAnchorMs + Math.max(0, paymentDueDaysSnapshot) * 86_400_000)
+            : undefined;
+
+    const verifiedPaidToKakatiyaPaise = Number(prev?.verifiedPaidToKakatiyaPaise ?? 0);
+    const verifiedPaidDirectToFarmerPaise = Number(prev?.verifiedPaidDirectToFarmerPaise ?? 0);
+    const verifiedCommissionPaidPaise = Number(prev?.verifiedCommissionPaidPaise ?? 0);
+    const verifiedRecoveryEarmarkedPaise = Number(prev?.verifiedRecoveryEarmarkedPaise ?? 0);
+    const verifiedTotalPaidPaise = Number(prev?.verifiedTotalPaidPaise ?? 0);
+    const pendingVerificationPaise = Number(prev?.pendingVerificationPaise ?? 0);
+    const pendingKakatiyaReceivablePaise = Math.max(0, expBuyerToKakatiya - verifiedPaidToKakatiyaPaise);
+    const pendingDirectFarmerPaise = Math.max(0, expBuyerToFarmer - verifiedPaidDirectToFarmerPaise);
+    const pendingTotalObligationPaise = Math.max(0, totalBuyerObligationPaise - verifiedTotalPaidPaise);
+    const buyerPaymentStatus: 'UNPAID' | 'PARTIALLY_PAID' | 'PAID' =
+      verifiedTotalPaidPaise >= totalBuyerObligationPaise && totalBuyerObligationPaise > 0
+        ? 'PAID'
+        : verifiedTotalPaidPaise > 0
+          ? 'PARTIALLY_PAID'
+          : 'UNPAID';
+
     const allocObj = {
       allocationId: allocId,
       harvestArrangementType: arrangement,
@@ -502,7 +539,8 @@ export async function resolveAndNormalizeBuyerAllocations(params: {
       ...(commissionAuthorizedBy ? { commissionAuthorizedBy } : {}),
       ...(commissionAuthorizedByName ? { commissionAuthorizedByName } : {}),
       ...(commissionOverriddenAt ? { commissionOverriddenAt } : {}),
-      ...(buyerDoc?.paymentDueDays != null ? { paymentDueDaysSnapshot: buyerDoc.paymentDueDays } : {}),
+      ...(paymentDueDaysSnapshot != null ? { paymentDueDaysSnapshot } : {}),
+      ...(dueDate && !Number.isNaN(dueDate.getTime()) ? { dueDate } : {}),
       buyerCommissionPaise,
       buyerCommission: fromPaise(buyerCommissionPaise),
       totalBuyerObligationPaise,
@@ -512,6 +550,17 @@ export async function resolveAndNormalizeBuyerAllocations(params: {
       expectedBuyerPaymentToKakatiyaPaise: expBuyerToKakatiya,
       expectedBuyerPaymentToFarmerPaise: expBuyerToFarmer,
       expectedKakatiyaPayoutToFarmerPaise: expKakatiyaPayout,
+      verifiedPaidToKakatiyaPaise,
+      verifiedPaidDirectToFarmerPaise,
+      verifiedCommissionPaidPaise,
+      verifiedRecoveryEarmarkedPaise,
+      verifiedTotalPaidPaise,
+      pendingVerificationPaise,
+      pendingKakatiyaReceivablePaise,
+      pendingDirectFarmerPaise,
+      pendingTotalObligationPaise,
+      buyerPaymentStatus,
+      ...(prev?.lastPaymentVerifiedAt ? { lastPaymentVerifiedAt: prev.lastPaymentVerifiedAt } : {}),
       assignedVehicleIds: Array.isArray(raw.assignedVehicleIds) ? raw.assignedVehicleIds.map(String) : [],
       supportingDocuments: Array.isArray(raw.supportingDocuments) ? raw.supportingDocuments : [],
       ...(cleanText(raw.notes) ? { notes: cleanText(raw.notes) } : {}),
@@ -973,6 +1022,26 @@ export function projectHarvestForBuyer(record: any, targetBuyerId: string, userR
     }
     const buyerAvgCount = weightKg > 0 && wCountSum > 0 ? roundCount(wCountSum / weightKg) : record.countPerKg;
 
+    const verifiedPaidToKakatiya = matching.reduce((s, m) => s + Number(m.verifiedPaidToKakatiyaPaise || 0), 0);
+    const verifiedPaidDirect = matching.reduce((s, m) => s + Number(m.verifiedPaidDirectToFarmerPaise || 0), 0);
+    const verifiedCommPaid = matching.reduce((s, m) => s + Number(m.verifiedCommissionPaidPaise || 0), 0);
+    const verifiedRecEarmarked = matching.reduce((s, m) => s + Number(m.verifiedRecoveryEarmarkedPaise || 0), 0);
+    const verifiedTotalPaid = matching.reduce((s, m) => s + Number(m.verifiedTotalPaidPaise || 0), 0);
+    const pendingVerif = matching.reduce((s, m) => s + Number(m.pendingVerificationPaise || 0), 0);
+    const pendingKakatiya = Math.max(0, expToKakatiya - verifiedPaidToKakatiya);
+    const pendingDirect = Math.max(0, expToFarmer - verifiedPaidDirect);
+    const pendingObl = Math.max(0, oblPaise - verifiedTotalPaid);
+    const sliceDueDates = matching
+      .map((m) => (m.dueDate ? new Date(m.dueDate) : null))
+      .filter((d): d is Date => Boolean(d && !Number.isNaN(d.getTime())))
+      .sort((a, b) => a.getTime() - b.getTime());
+    const slicePaymentStatus: 'UNPAID' | 'PARTIALLY_PAID' | 'PAID' =
+      oblPaise > 0 && verifiedTotalPaid >= oblPaise
+        ? 'PAID'
+        : verifiedTotalPaid > 0
+          ? 'PARTIALLY_PAID'
+          : 'UNPAID';
+
     const projected: any = {
       ...record,
       isMultiBuyerHarvest: allocs.length > 1,
@@ -989,6 +1058,14 @@ export function projectHarvestForBuyer(record: any, targetBuyerId: string, userR
       grossValue: fromPaise(grossPaise),
       proposedCreditRecoveryPaise: propRecPaise,
       expectedBuyerPaymentToFarmerPaise: expToFarmer,
+      verifiedPaidToKakatiyaPaise: verifiedPaidToKakatiya,
+      verifiedPaidDirectToFarmerPaise: verifiedPaidDirect,
+      verifiedRecoveryEarmarkedPaise: verifiedRecEarmarked,
+      verifiedTotalPaidPaise: verifiedTotalPaid,
+      pendingVerificationPaise: pendingVerif,
+      pendingDirectFarmerPaise: pendingDirect,
+      buyerPaymentStatus: slicePaymentStatus,
+      ...(sliceDueDates[0] ? { paymentDueDate: sliceDueDates[0] } : {}),
       buyerAllocations: matching,
       buyerSpecificAllocations:
         serializeHarvestSettlement({ buyerAllocations: matching }, userRole)?.buyerAllocations || [],
@@ -1003,6 +1080,9 @@ export function projectHarvestForBuyer(record: any, targetBuyerId: string, userR
             totalBuyerObligationPaise: oblPaise,
             totalBuyerObligation: fromPaise(oblPaise),
             expectedBuyerPaymentToKakatiyaPaise: expToKakatiya,
+            verifiedCommissionPaidPaise: verifiedCommPaid,
+            pendingKakatiyaReceivablePaise: pendingKakatiya,
+            pendingTotalObligationPaise: pendingObl,
           }
         : {}),
     };

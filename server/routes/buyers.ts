@@ -15,6 +15,7 @@ import {
   projectHarvestForBuyer,
   summarizeCanonicalHarvestRecords,
 } from '../services/harvestMultiAllocationEngine.js';
+import { getBuyerPaymentProfileSummary } from '../services/buyerPaymentService.js';
 import { AuditLog, logAudit } from '../utils/auditLog.js';
 import {
   authenticate,
@@ -226,6 +227,32 @@ router.get(
       });
     } catch (err) {
       sendErpError(res, err, '[buyers harvests GET]');
+    }
+  }
+);
+
+// ── GET /:id/payments — buyer payment summary, harvest receivables & transactions ─
+router.get(
+  '/:id/payments',
+  requirePermission('buyers:view'),
+  async (req: any, res) => {
+    try {
+      if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
+        return res.status(400).json({ error: 'Invalid buyer ID format', code: 'INVALID_BUYER_ID' });
+      }
+      const buyer: any = await Buyer.findById(req.params.id).select('_id buyerCode buyerName').lean();
+      if (!buyer) {
+        return res.status(404).json({ error: 'Buyer not found', code: 'BUYER_NOT_FOUND' });
+      }
+      const profilePayments = await getBuyerPaymentProfileSummary(req.params.id, req.user?.role);
+      res.json({
+        buyerId: String(buyer._id),
+        buyerCode: buyer.buyerCode,
+        buyerName: buyer.buyerName,
+        ...profilePayments,
+      });
+    } catch (err) {
+      sendErpError(res, err, '[buyers payments GET]');
     }
   }
 );

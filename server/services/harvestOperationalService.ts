@@ -400,8 +400,22 @@ export function mergeCanonicalHarvestRecords(params: {
         ...(linkedDraft ? { harvestDraftId: String(linkedDraft._id) } : {}),
         operationalStatus: opStatus,
         financialSettlementStatus: s.status || 'draft',
-        buyerPaymentStatus: s.settlementPaymentStatus || 'pending',
+        settlementPaymentStatus: s.settlementPaymentStatus || 'pending',
+        buyerPaymentStatus:
+          s.buyerPaymentStatus ||
+          linkedDraft?.buyerPaymentStatus ||
+          (s.settlementPaymentStatus === 'paid' ? 'PAID' : 'UNPAID'),
         farmerSettlementStatus: s.status === 'settled' ? 'settled' : 'pending',
+        verifiedPaidToKakatiyaPaise: s.verifiedPaidToKakatiyaPaise ?? linkedDraft?.verifiedPaidToKakatiyaPaise ?? 0,
+        verifiedPaidDirectToFarmerPaise: s.verifiedPaidDirectToFarmerPaise ?? linkedDraft?.verifiedPaidDirectToFarmerPaise ?? 0,
+        verifiedCommissionPaidPaise: s.verifiedCommissionPaidPaise ?? linkedDraft?.verifiedCommissionPaidPaise ?? 0,
+        verifiedRecoveryEarmarkedPaise: s.verifiedRecoveryEarmarkedPaise ?? linkedDraft?.verifiedRecoveryEarmarkedPaise ?? 0,
+        verifiedTotalPaidPaise: s.verifiedTotalPaidPaise ?? linkedDraft?.verifiedTotalPaidPaise ?? 0,
+        pendingVerificationPaise: s.pendingVerificationPaise ?? linkedDraft?.pendingVerificationPaise ?? 0,
+        pendingKakatiyaReceivablePaise: s.pendingKakatiyaReceivablePaise ?? linkedDraft?.pendingKakatiyaReceivablePaise ?? s.expectedBuyerPaymentToKakatiyaPaise ?? 0,
+        pendingDirectFarmerPaise: s.pendingDirectFarmerPaise ?? linkedDraft?.pendingDirectFarmerPaise ?? s.expectedBuyerPaymentToFarmerPaise ?? 0,
+        ...(s.paymentDueDate || linkedDraft?.paymentDueDate ? { paymentDueDate: s.paymentDueDate || linkedDraft?.paymentDueDate } : {}),
+        ...(s.lastPaymentVerifiedAt || linkedDraft?.lastPaymentVerifiedAt ? { lastPaymentVerifiedAt: s.lastPaymentVerifiedAt || linkedDraft?.lastPaymentVerifiedAt } : {}),
         plannedHarvestDate: linkedDraft?.plannedHarvestDate || s.plannedHarvestDate || linkedDraft?.date,
         actualHarvestDate: s.actualHarvestDate || s.harvestDate || linkedDraft?.actualHarvestDate,
         harvestLocation: s.harvestLocation || linkedDraft?.harvestLocation,
@@ -991,6 +1005,7 @@ async function applyOperationalDetailsUpdate(params: {
     allowCommissionEdit,
     farmerCreditOutstandingPaise,
     existingAllocations: draft.buyerAllocations,
+    harvestBaseDate: payload.actualHarvestDate || draft.actualHarvestDate || draft.date,
     actorId,
     actorName,
     session,
@@ -1569,6 +1584,7 @@ export async function approveOperationalHarvest(params: {
       allowCommissionEdit: allowCommEdit,
       farmerCreditOutstandingPaise: currentCreditPaise,
       existingAllocations: existingAllocs,
+      harvestBaseDate: draft.actualHarvestDate || draft.date,
       actorId: params.actorId,
       actorName: params.actorName,
       session,
@@ -1702,6 +1718,29 @@ export async function approveOperationalHarvest(params: {
       creditDeducted: 0,
       status: 'draft', // Financial status stays DRAFT until verified payment receipt
       settlementPaymentStatus: 'pending',
+      verifiedPaidToKakatiyaPaise: allocRes.buyerAllocations.reduce((s, a) => s + Number((a as any).verifiedPaidToKakatiyaPaise || 0), 0),
+      verifiedPaidDirectToFarmerPaise: allocRes.buyerAllocations.reduce((s, a) => s + Number((a as any).verifiedPaidDirectToFarmerPaise || 0), 0),
+      verifiedCommissionPaidPaise: allocRes.buyerAllocations.reduce((s, a) => s + Number((a as any).verifiedCommissionPaidPaise || 0), 0),
+      verifiedRecoveryEarmarkedPaise: allocRes.buyerAllocations.reduce((s, a) => s + Number((a as any).verifiedRecoveryEarmarkedPaise || 0), 0),
+      verifiedTotalPaidPaise: allocRes.buyerAllocations.reduce((s, a) => s + Number((a as any).verifiedTotalPaidPaise || 0), 0),
+      pendingVerificationPaise: allocRes.buyerAllocations.reduce((s, a) => s + Number((a as any).pendingVerificationPaise || 0), 0),
+      pendingKakatiyaReceivablePaise: allocRes.buyerAllocations.reduce((s, a) => s + Number((a as any).pendingKakatiyaReceivablePaise ?? a.expectedBuyerPaymentToKakatiyaPaise ?? 0), 0),
+      pendingDirectFarmerPaise: allocRes.buyerAllocations.reduce((s, a) => s + Number((a as any).pendingDirectFarmerPaise ?? a.expectedBuyerPaymentToFarmerPaise ?? 0), 0),
+      buyerPaymentStatus: (() => {
+        const totPaid = allocRes.buyerAllocations.reduce((s, a) => s + Number((a as any).verifiedTotalPaidPaise || 0), 0);
+        return allocRes.combinedBuyerObligationPaise > 0 && totPaid >= allocRes.combinedBuyerObligationPaise
+          ? 'PAID'
+          : totPaid > 0
+            ? 'PARTIALLY_PAID'
+            : 'UNPAID';
+      })(),
+      ...(() => {
+        const dds = allocRes.buyerAllocations
+          .map((a: any) => (a.dueDate ? new Date(a.dueDate) : null))
+          .filter((d): d is Date => Boolean(d && !Number.isNaN(d.getTime())))
+          .sort((a, b) => a.getTime() - b.getTime());
+        return dds[0] ? { paymentDueDate: dds[0] } : {};
+      })(),
       assignedStaffId: draft.assignedStaffId,
       assignedStaffName: draft.assignedStaffName,
       createdByName: draft.createdByName || draft.submittedByName,
@@ -1735,6 +1774,16 @@ export async function approveOperationalHarvest(params: {
     draft.combinedBuyerObligationPaise = allocRes.combinedBuyerObligationPaise;
     draft.combinedBuyerObligation = fromPaise(allocRes.combinedBuyerObligationPaise);
     draft.kakatiyaEarningsPaise = allocRes.totalBuyerCommissionPaise;
+    draft.verifiedPaidToKakatiyaPaise = commonSettleFields.verifiedPaidToKakatiyaPaise;
+    draft.verifiedPaidDirectToFarmerPaise = commonSettleFields.verifiedPaidDirectToFarmerPaise;
+    draft.verifiedCommissionPaidPaise = commonSettleFields.verifiedCommissionPaidPaise;
+    draft.verifiedRecoveryEarmarkedPaise = commonSettleFields.verifiedRecoveryEarmarkedPaise;
+    draft.verifiedTotalPaidPaise = commonSettleFields.verifiedTotalPaidPaise;
+    draft.pendingVerificationPaise = commonSettleFields.pendingVerificationPaise;
+    draft.pendingKakatiyaReceivablePaise = commonSettleFields.pendingKakatiyaReceivablePaise;
+    draft.pendingDirectFarmerPaise = commonSettleFields.pendingDirectFarmerPaise;
+    draft.buyerPaymentStatus = commonSettleFields.buyerPaymentStatus;
+    if (commonSettleFields.paymentDueDate) draft.paymentDueDate = commonSettleFields.paymentDueDate;
     draft.operationalExpenses = expRes.list;
     draft.totalOperationalExpensesPaise = expRes.totalOperationalExpensesPaise;
     draft.expenseBreakdown = expRes.expenseBreakdown;
