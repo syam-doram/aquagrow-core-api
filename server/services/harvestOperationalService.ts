@@ -17,6 +17,12 @@ import { isFinancialAuthorized, serializeOperationalHarvest, serializeHarvestSet
 import { withTransaction } from '../utils/transaction.js';
 import { ErpError } from './erpErrors.js';
 import { getFarmerOutstandingPaise, requireShopFarmer } from './farmerCreditService.js';
+import {
+  normalizeCountLinesList,
+  normalizeMultiLevelExpenses,
+  normalizeVehicleAllocationsAndReconcile,
+  resolveAndNormalizeBuyerAllocations,
+} from './harvestMultiAllocationEngine.js';
 import { nextSequenceNumber } from './sequenceService.js';
 
 export type OperationalHarvestStatus =
@@ -91,7 +97,10 @@ function roundCount(n: number): number {
 }
 
 function isModelQueryable(Model: any): boolean {
-  return mongoose.connection.readyState === 1 || Boolean(Model?.find?.mock || Model?.findOne?.mock);
+  return (
+    mongoose.connection.readyState === 1 ||
+    Boolean(Model?.find?.mock || Model?.findOne?.mock || Model?.findById?.mock)
+  );
 }
 
 async function createDocTransactional(Model: any, doc: any, session: any): Promise<any> {
@@ -158,122 +167,23 @@ export function normalizeCountLinesAndTotals(params: {
   ratePerKgPaise?: number;
   requirePositiveForSubmission?: boolean;
 }) {
-  const rawLines = Array.isArray(params.countLines)
-    ? params.requirePositiveForSubmission
-      ? params.countLines
-      : params.countLines.filter(
-          (row) => row && (Number(row.countPerKg || 0) !== 0 || Number(row.acceptedWeightKg ?? row.weightKg ?? 0) !== 0)
-        )
-    : [];
-  const hasLines = rawLines.length > 0;
-  if (hasLines) {
-    let totalWeight = 0;
-    let grossPaise = 0;
-    let weightedCountSum = 0;
-
-    const normalizedLines = rawLines.map((row, idx) => {
-      const count = Number(row.countPerKg || 0);
-      const wt = Number(row.acceptedWeightKg ?? row.weightKg ?? 0);
-      if (!Number.isFinite(count) || count < 0 || (params.requirePositiveForSubmission && count <= 0)) {
-        throw new ErpError(400, 'INVALID_COUNT_ROW', `Count row ${idx + 1}: Count per KG must be greater than 0.`);
-      }
-      if (!Number.isFinite(wt) || wt < 0 || (params.requirePositiveForSubmission && wt <= 0)) {
-        throw new ErpError(400, 'INVALID_COUNT_ROW', `Count row ${idx + 1}: Accepted weight (kg) must be greater than 0.`);
-      }
-      const ratePaise =
-        row.ratePerKgPaise != null ? Math.round(Number(row.ratePerKgPaise)) : toPaise(row.ratePerKg ?? 0);
-      if (!Number.isFinite(ratePaise) || ratePaise < 0) {
-        throw new ErpError(400, 'INVALID_COUNT_ROW', `Count row ${idx + 1}: Rate per KG cannot be negative.`);
-      }
-      if (params.requirePositiveForSubmission && ratePaise <= 0) {
-        throw new ErpError(400, 'INVALID_COUNT_ROW', `Count row ${idx + 1}: Confirmed rate per KG must be greater than 0.`);
-      }
-      const lineValuePaise = multiplyRatePaiseByQty(ratePaise, wt);
-      totalWeight += wt;
-      grossPaise += lineValuePaise;
-      if (count > 0 && wt > 0) weightedCountSum += count * wt;
-
-      return {
-        countPerKg: count > 0 ? roundCount(count) : 0,
-        acceptedWeightKg: roundWeight(wt),
-        ratePerKgPaise: ratePaise,
-        ratePerKg: fromPaise(ratePaise),
-        lineValuePaise,
-        lineValue: fromPaise(lineValuePaise),
-        ...(row.buyerId && mongoose.Types.ObjectId.isValid(String(row.buyerId))
-          ? { buyerId: new mongoose.Types.ObjectId(String(row.buyerId)) }
-          : {}),
-        ...(cleanText(row.notes) ? { notes: cleanText(row.notes) } : {}),
-      };
-    });
-
-    const actualWeightKg = roundWeight(totalWeight);
-    const avgRatePaise = actualWeightKg > 0 ? Math.round(grossPaise / actualWeightKg) : 0;
-    const avgCount = actualWeightKg > 0 && weightedCountSum > 0 ? roundCount(weightedCountSum / actualWeightKg) : 0;
-
-    return {
-      countLines: normalizedLines,
-      actualWeightKg,
-      countPerKg: avgCount > 0 ? avgCount : undefined,
-      confirmedRatePerKgPaise: avgRatePaise,
-      confirmedRatePerKg: fromPaise(avgRatePaise),
-      grossValuePaise: grossPaise,
-      grossValue: fromPaise(grossPaise),
-    };
-  }
-
-  const rawWeight = params.acceptedWeightKg ?? params.actualWeightKg ?? params.weightKg;
-  const wt = rawWeight != null && rawWeight !== ('' as any) ? Number(rawWeight) : 0;
-  if (!Number.isFinite(wt) || wt < 0) {
-    throw new ErpError(400, 'INVALID_WEIGHT', 'Weight cannot be negative.');
-  }
-  const ratePaise =
-    params.ratePerKgPaise != null
-      ? Math.round(Number(params.ratePerKgPaise))
-      : params.ratePerKg != null && params.ratePerKg !== ('' as any)
-        ? toPaise(params.ratePerKg)
-        : 0;
-  if (!Number.isFinite(ratePaise) || ratePaise < 0) {
-    throw new ErpError(400, 'INVALID_RATE', 'Rate per KG cannot be negative.');
-  }
-
-  if (params.requirePositiveForSubmission) {
-    if (wt <= 0) {
-      throw new ErpError(400, 'ACTUAL_WEIGHT_REQUIRED', 'Actual accepted weight (kg) must be greater than 0 before submission.');
-    }
-    if (ratePaise <= 0) {
-      throw new ErpError(400, 'CONFIRMED_RATE_REQUIRED', 'Confirmed rate per KG must be greater than 0 before submission.');
-    }
-  }
-
-  const count = params.countPerKg != null && params.countPerKg !== ('' as any) ? Number(params.countPerKg) : undefined;
-  if (count !== undefined && (!Number.isFinite(count) || count < 0)) {
-    throw new ErpError(400, 'INVALID_COUNT', 'Count per KG cannot be negative.');
-  }
-
-  const grossValuePaise = wt > 0 && ratePaise > 0 ? multiplyRatePaiseByQty(ratePaise, wt) : 0;
-  const synthesizedLines =
-    wt > 0 && count && count > 0
-      ? [
-          {
-            countPerKg: roundCount(count),
-            acceptedWeightKg: roundWeight(wt),
-            ratePerKgPaise: ratePaise,
-            ratePerKg: fromPaise(ratePaise),
-            lineValuePaise: grossValuePaise,
-            lineValue: fromPaise(grossValuePaise),
-          },
-        ]
-      : [];
-
+  const res = normalizeCountLinesList({
+    countLines: params.countLines,
+    acceptedWeightKg: params.acceptedWeightKg ?? params.actualWeightKg ?? params.weightKg,
+    countPerKg: params.countPerKg,
+    ratePerKg: params.ratePerKg,
+    ratePerKgPaise: params.ratePerKgPaise,
+    requirePositiveForSubmission: params.requirePositiveForSubmission,
+  });
   return {
-    countLines: synthesizedLines,
-    actualWeightKg: roundWeight(wt),
-    countPerKg: count != null ? roundCount(count) : undefined,
-    confirmedRatePerKgPaise: ratePaise,
-    confirmedRatePerKg: fromPaise(ratePaise),
-    grossValuePaise,
-    grossValue: fromPaise(grossValuePaise),
+    countLines: res.countLines,
+    actualWeightKg: res.acceptedWeightKg,
+    rejectedWeightKg: res.rejectedWeightKg,
+    countPerKg: res.countPerKg,
+    confirmedRatePerKgPaise: res.confirmedRatePerKgPaise,
+    confirmedRatePerKg: res.confirmedRatePerKg,
+    grossValuePaise: res.grossValuePaise,
+    grossValue: res.grossValue,
   };
 }
 
@@ -497,6 +407,24 @@ export function mergeCanonicalHarvestRecords(params: {
         harvestLocation: s.harvestLocation || linkedDraft?.harvestLocation,
         acceptedWeightKg: Number(s.weightKg ?? linkedDraft?.actualWeightKg ?? linkedDraft?.weightKg ?? 0),
         expectedWeightKg: linkedDraft?.expectedWeightKg,
+        buyerAllocations: Array.isArray(s.buyerAllocations) && s.buyerAllocations.length > 0
+          ? s.buyerAllocations
+          : linkedDraft?.buyerAllocations || [],
+        vehicleAllocations: Array.isArray(s.vehicleAllocations) && s.vehicleAllocations.length > 0
+          ? s.vehicleAllocations
+          : linkedDraft?.vehicleAllocations || [],
+        weightReconciliation: s.weightReconciliation || linkedDraft?.weightReconciliation,
+        expenseBreakdown: s.expenseBreakdown || linkedDraft?.expenseBreakdown,
+        buyerCount: Array.isArray(s.buyerAllocations) && s.buyerAllocations.length > 0
+          ? s.buyerAllocations.length
+          : Array.isArray(linkedDraft?.buyerAllocations) && linkedDraft.buyerAllocations.length > 0
+            ? linkedDraft.buyerAllocations.length
+            : 1,
+        vehicleCount: Array.isArray(s.vehicleAllocations) && s.vehicleAllocations.length > 0
+          ? s.vehicleAllocations.length
+          : Array.isArray(linkedDraft?.vehicleAllocations)
+            ? linkedDraft.vehicleAllocations.length
+            : (s.vehicleDetails?.vehicleNumber || linkedDraft?.vehicleDetails?.vehicleNumber ? 1 : 0),
         isEstimated: opStatus !== 'APPROVED',
         isLegacy: !linkedDraft && !s.operationalStatus,
         assignedStaffId: s.assignedStaffId || linkedDraft?.assignedStaffId || s.createdBy,
@@ -542,6 +470,12 @@ export function mergeCanonicalHarvestRecords(params: {
         ratePerKg: d.confirmedRatePerKg ?? 0,
         grossValuePaise: grossPaise,
         grossValue: d.grossValue ?? fromPaise(grossPaise),
+        buyerAllocations: Array.isArray(d.buyerAllocations) ? d.buyerAllocations : [],
+        vehicleAllocations: Array.isArray(d.vehicleAllocations) ? d.vehicleAllocations : [],
+        weightReconciliation: d.weightReconciliation,
+        expenseBreakdown: d.expenseBreakdown,
+        buyerCount: Array.isArray(d.buyerAllocations) && d.buyerAllocations.length > 0 ? d.buyerAllocations.length : (d.buyerId || d.externalBuyerName ? 1 : 0),
+        vehicleCount: Array.isArray(d.vehicleAllocations) ? d.vehicleAllocations.length : (d.vehicleDetails?.vehicleNumber ? 1 : 0),
         isEstimated: true,
         status: legacyStatusFromOperational(opStatus),
       },
@@ -922,7 +856,7 @@ export async function startOperationalHarvest(params: {
 }
 
 /**
- * Applies Stage 2 operational detail fields cleanly (shared between Save Progress and Submit for Review).
+ * Applies Stage 2 + Phase 3B operational detail fields cleanly (single-buyer & multi-buyer/multi-vehicle unified).
  */
 async function applyOperationalDetailsUpdate(params: {
   draft: any;
@@ -930,91 +864,251 @@ async function applyOperationalDetailsUpdate(params: {
   requireCompleteForSubmission: boolean;
   actorId: string;
   actorName?: string;
+  actorRole?: string;
   session: any;
 }) {
-  const { draft, payload, requireCompleteForSubmission, actorId, actorName, session } = params;
+  const { draft, payload, requireCompleteForSubmission, actorId, actorName, actorRole, session } = params;
 
-  const nextArrangement =
-    payload.harvestArrangementType === 'KAKATIYA_ARRANGED' || payload.harvestArrangementType === 'FARMER_ARRANGED'
-      ? payload.harvestArrangementType
-      : draft.harvestArrangementType;
+  const hasExplicitMultiBuyers = Array.isArray(payload.buyerAllocations);
+  if (!hasExplicitMultiBuyers && Array.isArray(draft.buyerAllocations) && draft.buyerAllocations.length > 1) {
+    const touchesFlatBuyerOrQty =
+      payload.acceptedWeightKg !== undefined ||
+      payload.actualWeightKg !== undefined ||
+      payload.weightKg !== undefined ||
+      payload.countLines !== undefined ||
+      payload.buyerId !== undefined ||
+      payload.externalBuyerName !== undefined;
+    if (touchesFlatBuyerOrQty) {
+      throw new ErpError(
+        400,
+        'MULTI_BUYER_ALLOCATIONS_REQUIRED',
+        'This harvest has multiple buyer allocations; submit updated buyerAllocations[] rather than flat single-buyer fields.'
+      );
+    }
+  }
 
-  const incomingBuyerId = payload.buyerId !== undefined ? payload.buyerId : draft.buyerId ? String(draft.buyerId) : undefined;
-  const incomingExtName =
-    payload.externalBuyerName !== undefined
-      ? payload.externalBuyerName
-      : !incomingBuyerId
-        ? draft.externalBuyerName || draft.buyerName
-        : undefined;
+  let farmerCreditOutstandingPaise = Number(draft.farmerCreditOutstandingPaise ?? 0);
+  try {
+    if (isModelQueryable(mongoose.models['ShopFarmer'])) {
+      const f = await requireShopFarmer(String(draft.farmerId), session);
+      farmerCreditOutstandingPaise = getFarmerOutstandingPaise(f);
+    }
+  } catch {
+    // retain snapshot in unit tests when farmer mock not seeded
+  }
 
-  const buyerResolved = await resolveBuyerSelection({
-    arrangement: nextArrangement,
-    buyerId: incomingBuyerId,
-    externalBuyerName: incomingExtName,
-    externalBuyerMobile:
-      payload.externalBuyerMobile !== undefined ? payload.externalBuyerMobile : draft.externalBuyerMobile,
-    externalBuyerCompany:
-      payload.externalBuyerCompany !== undefined ? payload.externalBuyerCompany : draft.externalBuyerCompany,
-    externalBuyerLocation:
-      payload.externalBuyerLocation !== undefined ? payload.externalBuyerLocation : draft.externalBuyerLocation,
-    requireBuyerForSubmission: requireCompleteForSubmission,
-    existingBuyerId: draft.buyerId ? String(draft.buyerId) : undefined,
-    session,
-  });
+  let rawAllocations: any[];
+  if (hasExplicitMultiBuyers) {
+    if (payload.buyerAllocations.length === 0 && requireCompleteForSubmission) {
+      throw new ErpError(400, 'BUYER_ALLOCATIONS_REQUIRED', 'At least one buyer allocation is required before submission.');
+    }
+    rawAllocations = payload.buyerAllocations;
+  } else if (
+    Array.isArray(draft.buyerAllocations) &&
+    draft.buyerAllocations.length > 0 &&
+    payload.weightKg === undefined &&
+    payload.actualWeightKg === undefined &&
+    payload.acceptedWeightKg === undefined &&
+    payload.ratePerKg === undefined &&
+    payload.ratePerKgPaise === undefined &&
+    payload.countPerKg === undefined &&
+    payload.countLines === undefined &&
+    payload.buyerId === undefined &&
+    payload.externalBuyerName === undefined &&
+    payload.harvestArrangementType === undefined
+  ) {
+    rawAllocations = draft.buyerAllocations;
+  } else {
+    const nextArrangement =
+      payload.harvestArrangementType === 'KAKATIYA_ARRANGED' || payload.harvestArrangementType === 'FARMER_ARRANGED'
+        ? payload.harvestArrangementType
+        : draft.harvestArrangementType || (draft.buyerId ? 'KAKATIYA_ARRANGED' : 'FARMER_ARRANGED');
 
-  if (nextArrangement) draft.harvestArrangementType = nextArrangement;
-  if (payload.paymentArrangement) draft.paymentArrangement = payload.paymentArrangement;
+    const incomingBuyerId = payload.buyerId !== undefined ? payload.buyerId : draft.buyerId ? String(draft.buyerId) : undefined;
+    const incomingExtName =
+      payload.externalBuyerName !== undefined
+        ? payload.externalBuyerName
+        : !incomingBuyerId
+          ? draft.externalBuyerName || draft.buyerName
+          : undefined;
+
+    const hasScalarQuantityOverride =
+      payload.acceptedWeightKg !== undefined ||
+      payload.actualWeightKg !== undefined ||
+      payload.weightKg !== undefined ||
+      payload.ratePerKg !== undefined ||
+      payload.ratePerKgPaise !== undefined ||
+      payload.countPerKg !== undefined;
+
+    if (payload.countLines === undefined && hasScalarQuantityOverride && Array.isArray(draft.countLines) && draft.countLines.length > 1) {
+      throw new ErpError(
+        400,
+        'COUNT_LINES_REQUIRED',
+        'This harvest has multiple count-wise rows; submit updated countLines[] rather than a single weight/rate.'
+      );
+    }
+
+    const effectiveCountLines =
+      payload.countLines !== undefined
+        ? payload.countLines
+        : hasScalarQuantityOverride
+          ? undefined
+          : draft.countLines;
+
+    rawAllocations = [
+      {
+        allocationId: draft.buyerAllocations?.[0]?.allocationId || 'BAL-01',
+        harvestArrangementType: nextArrangement,
+        buyerId: incomingBuyerId,
+        externalBuyerName: incomingExtName,
+        externalBuyerMobile: payload.externalBuyerMobile !== undefined ? payload.externalBuyerMobile : draft.externalBuyerMobile,
+        externalBuyerCompany: payload.externalBuyerCompany !== undefined ? payload.externalBuyerCompany : draft.externalBuyerCompany,
+        externalBuyerLocation: payload.externalBuyerLocation !== undefined ? payload.externalBuyerLocation : draft.externalBuyerLocation,
+        paymentArrangement: payload.paymentArrangement || draft.paymentArrangement,
+        countLines: effectiveCountLines,
+        acceptedWeightKg:
+          payload.acceptedWeightKg ?? payload.actualWeightKg ?? payload.weightKg ?? draft.actualWeightKg ?? (draft.weightKg && draft.actualWeightKg ? draft.weightKg : undefined),
+        countPerKg: payload.countPerKg !== undefined ? payload.countPerKg : draft.countPerKg,
+        ratePerKg: payload.ratePerKg !== undefined ? payload.ratePerKg : draft.confirmedRatePerKg,
+        ratePerKgPaise: payload.ratePerKgPaise !== undefined ? payload.ratePerKgPaise : draft.confirmedRatePerKgPaise,
+        appliedCommissionPercent: draft.buyerAllocations?.[0]?.appliedCommissionPercent,
+        commissionApplicable: draft.buyerAllocations?.[0]?.commissionApplicable,
+        commissionWaived: draft.buyerAllocations?.[0]?.commissionWaived,
+        commissionOverrideReason: draft.buyerAllocations?.[0]?.commissionOverrideReason,
+        proposedCreditRecoveryPaise: draft.buyerAllocations?.[0]?.proposedCreditRecoveryPaise,
+      },
+    ];
+  }
+
   if (payload.settlementType && ['partial', 'final'].includes(payload.settlementType)) {
     draft.settlementType = payload.settlementType;
   }
-  if (buyerResolved.fields) {
-    Object.assign(draft, buyerResolved.fields);
-  }
 
-  const hasScalarQuantityOverride =
-    payload.acceptedWeightKg !== undefined ||
-    payload.actualWeightKg !== undefined ||
-    payload.weightKg !== undefined ||
-    payload.ratePerKg !== undefined ||
-    payload.ratePerKgPaise !== undefined ||
-    payload.countPerKg !== undefined;
-
-  if (payload.countLines === undefined && hasScalarQuantityOverride && Array.isArray(draft.countLines) && draft.countLines.length > 1) {
-    throw new ErpError(
-      400,
-      'COUNT_LINES_REQUIRED',
-      'This harvest has multiple count-wise rows; submit updated countLines[] rather than a single weight/rate.'
-    );
-  }
-
-  const effectiveCountLines =
-    payload.countLines !== undefined
-      ? payload.countLines
-      : hasScalarQuantityOverride
-        ? undefined
-        : draft.countLines;
-
-  const normalized = normalizeCountLinesAndTotals({
-    countLines: effectiveCountLines,
-    acceptedWeightKg:
-      payload.acceptedWeightKg ?? payload.actualWeightKg ?? payload.weightKg ?? draft.actualWeightKg ?? draft.weightKg,
-    countPerKg: payload.countPerKg !== undefined ? payload.countPerKg : draft.countPerKg,
-    ratePerKg: payload.ratePerKg !== undefined ? payload.ratePerKg : draft.confirmedRatePerKg,
-    ratePerKgPaise:
-      payload.ratePerKgPaise !== undefined ? payload.ratePerKgPaise : draft.confirmedRatePerKgPaise,
-    requirePositiveForSubmission: requireCompleteForSubmission,
+  const allowCommissionEdit = isFinancialAuthorized(actorRole);
+  const allocRes = await resolveAndNormalizeBuyerAllocations({
+    rawAllocations,
+    requireCompleteForSubmission,
+    allowCommissionEdit,
+    farmerCreditOutstandingPaise,
+    existingAllocations: draft.buyerAllocations,
+    actorId,
+    actorName,
+    session,
   });
 
-  draft.countLines = normalized.countLines;
-  draft.actualWeightKg = normalized.actualWeightKg;
-  if (normalized.actualWeightKg > 0 || !draft.weightKg) {
-    draft.weightKg = normalized.actualWeightKg;
+  const hasExplicitVehicles = Array.isArray(payload.vehicleAllocations);
+  let rawVehicles: any[] = [];
+  if (hasExplicitVehicles) {
+    rawVehicles = payload.vehicleAllocations;
+  } else if (
+    payload.vehicleDetails &&
+    typeof payload.vehicleDetails === 'object' &&
+    (cleanText(payload.vehicleDetails.vehicleNumber) || cleanText(payload.vehicleDetails.driverName))
+  ) {
+    const vd = payload.vehicleDetails;
+    rawVehicles = [
+      {
+        vehicleAllocationId: draft.vehicleAllocations?.[0]?.vehicleAllocationId || 'VEH-01',
+        vehicleNumber: vd.vehicleNumber || 'UNSPECIFIED',
+        driverName: vd.driverName,
+        driverPhone: vd.driverPhone,
+        transporterName: vd.transporterName,
+        deliveryDestination: vd.deliveryDestination,
+        loadingLocation: payload.harvestLocation ?? draft.harvestLocation,
+        dispatchTime: vd.dispatchTime,
+        buyerAllocations:
+          allocRes.buyerAllocations.length === 1 && allocRes.totalAcceptedWeightKg > 0
+            ? [{ allocationId: allocRes.buyerAllocations[0].allocationId, allocatedWeightKg: allocRes.totalAcceptedWeightKg }]
+            : [],
+      },
+    ];
+  } else if (payload.vehicleNumber !== undefined || payload.driverName !== undefined || payload.deliveryDestination !== undefined) {
+    const cur = draft.vehicleDetails || {};
+    const vNo = payload.vehicleNumber !== undefined ? payload.vehicleNumber : cur.vehicleNumber;
+    if (cleanText(vNo)) {
+      rawVehicles = [
+        {
+          vehicleAllocationId: draft.vehicleAllocations?.[0]?.vehicleAllocationId || 'VEH-01',
+          vehicleNumber: vNo,
+          driverName: payload.driverName !== undefined ? payload.driverName : cur.driverName,
+          driverPhone: payload.driverPhone !== undefined ? payload.driverPhone : cur.driverPhone,
+          deliveryDestination: payload.deliveryDestination !== undefined ? payload.deliveryDestination : cur.deliveryDestination,
+          loadingLocation: payload.harvestLocation ?? draft.harvestLocation,
+          buyerAllocations:
+            allocRes.buyerAllocations.length === 1 && allocRes.totalAcceptedWeightKg > 0
+              ? [{ allocationId: allocRes.buyerAllocations[0].allocationId, allocatedWeightKg: allocRes.totalAcceptedWeightKg }]
+              : [],
+        },
+      ];
+    }
+  } else if (Array.isArray(draft.vehicleAllocations) && draft.vehicleAllocations.length > 0) {
+    rawVehicles = draft.vehicleAllocations;
   }
-  if (normalized.countPerKg !== undefined) draft.countPerKg = normalized.countPerKg;
-  draft.confirmedRatePerKgPaise = normalized.confirmedRatePerKgPaise;
-  draft.confirmedRatePerKg = normalized.confirmedRatePerKg;
-  draft.grossValuePaise = normalized.grossValuePaise;
-  draft.grossValue = normalized.grossValue;
+
+  const vehRes = normalizeVehicleAllocationsAndReconcile({
+    rawVehicles,
+    buyerAllocations: allocRes.buyerAllocations,
+    totalAcceptedWeightKg: allocRes.totalAcceptedWeightKg,
+    totalRejectedWeightKg: allocRes.totalRejectedWeightKg,
+  });
+
+  draft.buyerAllocations = allocRes.buyerAllocations;
+  draft.vehicleAllocations = vehRes.vehicleAllocations;
+  draft.weightReconciliation = vehRes.weightReconciliation;
+  draft.countLines = allocRes.allCountLines;
+  draft.actualWeightKg = allocRes.totalAcceptedWeightKg;
+  draft.rejectedWeightKg = allocRes.totalRejectedWeightKg;
+  if (allocRes.totalAcceptedWeightKg > 0 || !draft.weightKg) {
+    draft.weightKg = allocRes.totalAcceptedWeightKg;
+  }
+  if (allocRes.avgCount !== undefined) draft.countPerKg = allocRes.avgCount;
+  draft.confirmedRatePerKgPaise = allocRes.avgRatePaise;
+  draft.confirmedRatePerKg = fromPaise(allocRes.avgRatePaise);
+  draft.grossValuePaise = allocRes.totalGrossValuePaise;
+  draft.grossValue = fromPaise(allocRes.totalGrossValuePaise);
+  draft.combinedBuyerObligationPaise = allocRes.combinedBuyerObligationPaise;
+  draft.combinedBuyerObligation = fromPaise(allocRes.combinedBuyerObligationPaise);
+  draft.kakatiyaEarningsPaise = allocRes.totalBuyerCommissionPaise;
+
+  if (allocRes.buyerAllocations.length === 1) {
+    const primary = allocRes.buyerAllocations[0];
+    draft.harvestArrangementType = primary.harvestArrangementType;
+    draft.paymentArrangement = primary.paymentArrangement;
+    draft.buyerSource = primary.buyerSource;
+    draft.buyerId = primary.buyerId;
+    draft.buyerCodeSnapshot = primary.buyerCodeSnapshot;
+    draft.buyerName = primary.buyerName;
+    draft.buyerPhone = primary.buyerPhone;
+    draft.buyerCompanyNameSnapshot = primary.buyerCompanyNameSnapshot;
+    draft.buyerLocationSnapshot = primary.buyerLocationSnapshot;
+    draft.externalBuyerName = primary.externalBuyerName;
+    draft.externalBuyerMobile = primary.externalBuyerMobile;
+    draft.externalBuyerCompany = primary.externalBuyerCompany;
+    draft.externalBuyerLocation = primary.externalBuyerLocation;
+  } else if (allocRes.buyerAllocations.length > 1) {
+    const firstReg = allocRes.buyerAllocations.find((a) => a.buyerId);
+    draft.buyerId = firstReg?.buyerId;
+    draft.buyerSource = firstReg ? 'registered_master' : 'external_farmer_buyer';
+    draft.buyerName = allocRes.buyerAllocations.map((a) => a.buyerName).filter(Boolean).join(' + ');
+    draft.harvestArrangementType = allocRes.buyerAllocations.some((a) => a.harvestArrangementType === 'KAKATIYA_ARRANGED')
+      ? 'KAKATIYA_ARRANGED'
+      : 'FARMER_ARRANGED';
+    draft.paymentArrangement = payload.paymentArrangement || allocRes.buyerAllocations[0].paymentArrangement;
+  }
+
+  if (vehRes.vehicleAllocations.length > 0) {
+    const v0 = vehRes.vehicleAllocations[0];
+    draft.vehicleDetails = {
+      vehicleNumber: v0.vehicleNumber,
+      ...(v0.driverName ? { driverName: v0.driverName } : {}),
+      ...(v0.driverPhone ? { driverPhone: v0.driverPhone } : {}),
+      ...(v0.transporterName ? { transporterName: v0.transporterName } : {}),
+      ...(v0.deliveryDestination ? { deliveryDestination: v0.deliveryDestination } : {}),
+      ...(v0.dispatchTime ? { dispatchTime: v0.dispatchTime } : {}),
+    };
+  } else if (hasExplicitVehicles) {
+    draft.vehicleDetails = undefined;
+  }
 
   if (payload.actualHarvestDate) {
     draft.actualHarvestDate = new Date(payload.actualHarvestDate);
@@ -1036,39 +1130,21 @@ async function applyOperationalDetailsUpdate(params: {
     draft.contactPhone = cleanOptionalMobile(payload.contactPhone, 'Contact phone');
   }
 
-  if (payload.vehicleDetails && typeof payload.vehicleDetails === 'object') {
-    const vd = payload.vehicleDetails;
-    draft.vehicleDetails = {
-      ...(cleanText(vd.vehicleNumber) ? { vehicleNumber: cleanText(vd.vehicleNumber)!.toUpperCase() } : {}),
-      ...(cleanText(vd.driverName) ? { driverName: cleanText(vd.driverName) } : {}),
-      ...(vd.driverPhone !== undefined ? { driverPhone: cleanOptionalMobile(vd.driverPhone, 'Driver phone') } : {}),
-      ...(cleanText(vd.transporterName) ? { transporterName: cleanText(vd.transporterName) } : {}),
-      ...(cleanText(vd.deliveryDestination) ? { deliveryDestination: cleanText(vd.deliveryDestination) } : {}),
-      ...(vd.dispatchTime ? { dispatchTime: new Date(vd.dispatchTime) } : {}),
-    };
-  } else if (
-    payload.vehicleNumber !== undefined ||
-    payload.driverName !== undefined ||
-    payload.deliveryDestination !== undefined
-  ) {
-    const cur = draft.vehicleDetails || {};
-    draft.vehicleDetails = {
-      ...cur,
-      ...(payload.vehicleNumber !== undefined ? { vehicleNumber: cleanText(payload.vehicleNumber)?.toUpperCase() } : {}),
-      ...(payload.driverName !== undefined ? { driverName: cleanText(payload.driverName) } : {}),
-      ...(payload.driverPhone !== undefined ? { driverPhone: cleanOptionalMobile(payload.driverPhone, 'Driver phone') } : {}),
-      ...(payload.deliveryDestination !== undefined ? { deliveryDestination: cleanText(payload.deliveryDestination) } : {}),
-    };
-  }
-
   if (payload.supportingDocuments !== undefined) {
     draft.supportingDocuments = normalizeSupportingDocs(payload.supportingDocuments, actorId, actorName);
   }
 
-  if (payload.operationalExpenses !== undefined) {
-    const exp = normalizeExpenses(payload.operationalExpenses, actorId);
-    draft.operationalExpenses = exp.list;
-    draft.totalOperationalExpensesPaise = exp.totalPaise;
+  if (payload.operationalExpenses !== undefined || hasExplicitVehicles) {
+    const rawExp = payload.operationalExpenses !== undefined ? payload.operationalExpenses : draft.operationalExpenses;
+    const expRes = normalizeMultiLevelExpenses({
+      rawExpenses: rawExp,
+      vehicleAllocations: draft.vehicleAllocations || [],
+      buyerAllocations: draft.buyerAllocations || [],
+      actorId,
+    });
+    draft.operationalExpenses = expRes.list;
+    draft.totalOperationalExpensesPaise = expRes.totalOperationalExpensesPaise;
+    draft.expenseBreakdown = expRes.expenseBreakdown;
   }
 
   if (payload.assignedStaffId) {
@@ -1132,6 +1208,7 @@ export async function saveOperationalHarvestProgress(params: {
       requireCompleteForSubmission: false,
       actorId: params.actorId,
       actorName: params.actorName,
+      actorRole: params.actorRole,
       session,
     });
 
@@ -1291,6 +1368,7 @@ export async function submitOperationalHarvestForReview(params: {
       requireCompleteForSubmission: true,
       actorId: params.actorId,
       actorName: params.actorName,
+      actorRole: params.actorRole,
       session,
     });
 
@@ -1420,6 +1498,7 @@ export async function approveOperationalHarvest(params: {
   proposedCreditRecovery?: number;
   proposedCreditRecoveryPaise?: number;
   paymentArrangement?: 'FULL_VIA_KAKATIYA' | 'CREDIT_RECOVERY_ONLY' | 'DIRECT_TO_FARMER';
+  buyerAllocations?: any[];
   actorId: string;
   actorName?: string;
   actorRole?: string;
@@ -1445,8 +1524,58 @@ export async function approveOperationalHarvest(params: {
       );
     }
 
-    const actualWt = Number(draft.actualWeightKg ?? draft.weightKg ?? 0);
-    const grossPaise = Number(draft.grossValuePaise ?? 0);
+    const farmer = await requireShopFarmer(String(draft.farmerId), session);
+    const currentCreditPaise = getFarmerOutstandingPaise(farmer);
+    const allowCommEdit = isFinancialAuthorized(params.actorRole);
+
+    const existingAllocs: any[] = Array.isArray(draft.buyerAllocations) && draft.buyerAllocations.length > 0
+      ? draft.buyerAllocations.map((a: any) => (a?.toObject ? a.toObject() : { ...a }))
+      : [
+          {
+            allocationId: 'BAL-01',
+            harvestArrangementType: draft.harvestArrangementType === 'FARMER_ARRANGED' ? 'FARMER_ARRANGED' : 'KAKATIYA_ARRANGED',
+            buyerId: draft.buyerId ? String(draft.buyerId) : undefined,
+            externalBuyerName: draft.externalBuyerName || draft.buyerName,
+            externalBuyerMobile: draft.externalBuyerMobile || draft.buyerPhone,
+            externalBuyerCompany: draft.externalBuyerCompany || draft.buyerCompanyNameSnapshot,
+            externalBuyerLocation: draft.externalBuyerLocation || draft.buyerLocationSnapshot,
+            countLines: draft.countLines,
+            acceptedWeightKg: draft.actualWeightKg ?? draft.weightKg,
+            countPerKg: draft.countPerKg,
+            ratePerKgPaise: draft.confirmedRatePerKgPaise,
+            paymentArrangement: params.paymentArrangement || draft.paymentArrangement,
+          },
+        ];
+
+    const inputAllocs = Array.isArray(params.buyerAllocations) && params.buyerAllocations.length > 0
+      ? params.buyerAllocations
+      : existingAllocs.map((a, idx) =>
+          idx === 0 && existingAllocs.length === 1
+            ? {
+                ...a,
+                ...(params.paymentArrangement ? { paymentArrangement: params.paymentArrangement } : {}),
+                ...(params.proposedCreditRecoveryPaise != null
+                  ? { proposedCreditRecoveryPaise: params.proposedCreditRecoveryPaise }
+                  : params.proposedCreditRecovery != null
+                    ? { proposedCreditRecovery: params.proposedCreditRecovery }
+                    : {}),
+              }
+            : a
+        );
+
+    const allocRes = await resolveAndNormalizeBuyerAllocations({
+      rawAllocations: inputAllocs,
+      requireCompleteForSubmission: true,
+      allowCommissionEdit: allowCommEdit,
+      farmerCreditOutstandingPaise: currentCreditPaise,
+      existingAllocations: existingAllocs,
+      actorId: params.actorId,
+      actorName: params.actorName,
+      session,
+    });
+
+    const actualWt = allocRes.totalAcceptedWeightKg;
+    const grossPaise = allocRes.totalGrossValuePaise;
     if (actualWt <= 0 || grossPaise <= 0) {
       throw new ErpError(
         400,
@@ -1454,61 +1583,27 @@ export async function approveOperationalHarvest(params: {
         'Actual accepted weight and confirmed rate must be entered and computed before operational approval.'
       );
     }
-    const ratePaise =
-      Number(draft.confirmedRatePerKgPaise ?? 0) > 0
-        ? Number(draft.confirmedRatePerKgPaise)
-        : Math.round(grossPaise / actualWt);
+    const ratePaise = allocRes.avgRatePaise || Math.round(grossPaise / actualWt);
 
-    const farmer = await requireShopFarmer(String(draft.farmerId), session);
-    const currentCreditPaise = getFarmerOutstandingPaise(farmer);
+    const vehRes = normalizeVehicleAllocationsAndReconcile({
+      rawVehicles: Array.isArray(draft.vehicleAllocations) ? draft.vehicleAllocations : [],
+      buyerAllocations: allocRes.buyerAllocations,
+      totalAcceptedWeightKg: allocRes.totalAcceptedWeightKg,
+      totalRejectedWeightKg: allocRes.totalRejectedWeightKg,
+    });
+    const expRes = normalizeMultiLevelExpenses({
+      rawExpenses: draft.operationalExpenses || [],
+      vehicleAllocations: vehRes.vehicleAllocations,
+      buyerAllocations: allocRes.buyerAllocations,
+      actorId: params.actorId,
+    });
 
-    let buyerDoc: any = null;
-    if (draft.buyerId) {
-      buyerDoc = await Buyer.findById(draft.buyerId).session(session);
-    }
-
+    const primary = allocRes.buyerAllocations[0];
+    const firstReg = allocRes.buyerAllocations.find((a) => a.buyerId);
     const arr: 'KAKATIYA_ARRANGED' | 'FARMER_ARRANGED' =
-      draft.harvestArrangementType === 'FARMER_ARRANGED' ? 'FARMER_ARRANGED' : 'KAKATIYA_ARRANGED';
-
-    // Server resolves registered buyer default commission (never requires staff input & never deducts from farmer)
-    const defaultCommPct =
-      arr === 'KAKATIYA_ARRANGED' && buyerDoc && buyerDoc.defaultCommissionPercent != null
-        ? Math.round(Number(buyerDoc.defaultCommissionPercent) * 100) / 100
-        : 0;
-    const buyerCommissionPaise = defaultCommPct > 0 ? Math.round((grossPaise * defaultCommPct) / 100) : 0;
-    const totalBuyerObligationPaise = grossPaise + buyerCommissionPaise;
-
-    const paymentArrangement =
-      params.paymentArrangement ||
-      draft.paymentArrangement ||
-      (arr === 'FARMER_ARRANGED'
-        ? currentCreditPaise > 0
-          ? 'CREDIT_RECOVERY_ONLY'
-          : 'DIRECT_TO_FARMER'
-        : 'FULL_VIA_KAKATIYA');
-
-    const proposedRecoveryRaw =
-      params.proposedCreditRecoveryPaise != null
-        ? Math.round(Number(params.proposedCreditRecoveryPaise))
-        : params.proposedCreditRecovery != null
-          ? toPaise(params.proposedCreditRecovery)
-          : 0;
-    const maxRec = Math.min(grossPaise, currentCreditPaise);
-    const proposedRecoveryPaise = paymentArrangement === 'DIRECT_TO_FARMER' ? 0 : Math.min(Math.max(0, proposedRecoveryRaw), maxRec);
-
-    let expectedBuyerToKakatiyaPaise = 0;
-    let expectedBuyerToFarmerPaise = 0;
-    let expectedKakatiyaPayoutPaise = 0;
-    if (paymentArrangement === 'FULL_VIA_KAKATIYA') {
-      expectedBuyerToKakatiyaPaise = totalBuyerObligationPaise;
-      expectedKakatiyaPayoutPaise = Math.max(0, grossPaise - proposedRecoveryPaise);
-    } else if (paymentArrangement === 'CREDIT_RECOVERY_ONLY') {
-      expectedBuyerToKakatiyaPaise = proposedRecoveryPaise + buyerCommissionPaise;
-      expectedBuyerToFarmerPaise = Math.max(0, grossPaise - proposedRecoveryPaise);
-    } else {
-      expectedBuyerToKakatiyaPaise = buyerCommissionPaise;
-      expectedBuyerToFarmerPaise = grossPaise;
-    }
+      allocRes.buyerAllocations.some((a) => a.harvestArrangementType === 'KAKATIYA_ARRANGED')
+        ? 'KAKATIYA_ARRANGED'
+        : 'FARMER_ARRANGED';
 
     const beforeDraft = draft.toObject();
     const settlementNumber =
@@ -1522,7 +1617,15 @@ export async function approveOperationalHarvest(params: {
         ? await HarvestSettlement.findOne({ harvestDraftId: draft._id }).session(session)
         : null;
 
-    const commonSettleFields = {
+    const effCommPct = grossPaise > 0
+      ? Math.round((allocRes.totalBuyerCommissionPaise / grossPaise) * 10000) / 100
+      : 0;
+    const summaryBuyerName =
+      allocRes.buyerAllocations.length === 1
+        ? primary.buyerName
+        : allocRes.buyerAllocations.map((a) => a.buyerName).filter(Boolean).join(' + ');
+
+    const commonSettleFields: any = {
       tenantId: draft.tenantId || 'shop',
       settlementNumber,
       settlementType: draft.settlementType || 'partial',
@@ -1540,50 +1643,62 @@ export async function approveOperationalHarvest(params: {
       completedAt: draft.completedAt,
       completionNotes: draft.completionNotes,
       species: draft.species || 'Vannamei',
-      countPerKg: draft.countPerKg,
+      countPerKg: allocRes.avgCount ?? draft.countPerKg,
       weightKg: actualWt,
+      rejectedWeightKg: allocRes.totalRejectedWeightKg,
       ratePerKgPaise: ratePaise,
       ratePerKg: fromPaise(ratePaise),
       grossValuePaise: grossPaise,
       grossValue: fromPaise(grossPaise),
-      countLines: draft.countLines || [],
+      countLines: allocRes.allCountLines,
+      buyerAllocations: allocRes.buyerAllocations,
+      vehicleAllocations: vehRes.vehicleAllocations,
+      weightReconciliation: vehRes.weightReconciliation,
       vehicleDetails: draft.vehicleDetails,
       supportingDocuments: draft.supportingDocuments || [],
-      operationalExpenses: draft.operationalExpenses || [],
-      totalOperationalExpensesPaise: draft.totalOperationalExpensesPaise || 0,
+      operationalExpenses: expRes.list,
+      totalOperationalExpensesPaise: expRes.totalOperationalExpensesPaise,
+      expenseBreakdown: expRes.expenseBreakdown,
       harvestArrangementType: arr,
-      buyerSource: draft.buyerSource || (buyerDoc ? 'registered_master' : 'external_farmer_buyer'),
-      ...(buyerDoc ? { buyerId: buyerDoc._id } : {}),
-      buyerCodeSnapshot: draft.buyerCodeSnapshot || buyerDoc?.buyerCode,
-      buyerCompanyNameSnapshot: draft.buyerCompanyNameSnapshot || buyerDoc?.companyName,
-      buyerName: draft.buyerName || buyerDoc?.buyerName || draft.externalBuyerName,
-      buyerPhone: draft.buyerPhone || buyerDoc?.mobileNumber || draft.externalBuyerMobile,
-      buyerLocationSnapshot: draft.buyerLocationSnapshot || buyerDoc?.location,
-      externalBuyerName: draft.externalBuyerName,
-      externalBuyerMobile: draft.externalBuyerMobile,
-      externalBuyerCompany: draft.externalBuyerCompany,
-      externalBuyerLocation: draft.externalBuyerLocation,
-      ...(buyerDoc?.paymentDueDays != null ? { paymentDueDaysSnapshot: buyerDoc.paymentDueDays } : {}),
-      commissionApplicable: defaultCommPct > 0,
-      commissionWaived: false,
-      defaultCommissionPercentSnapshot: defaultCommPct,
-      appliedCommissionPercent: defaultCommPct,
-      commissionPercent: defaultCommPct,
-      commissionAmountPaise: buyerCommissionPaise,
-      buyerCommissionPaise,
-      buyerCommission: fromPaise(buyerCommissionPaise),
-      totalBuyerObligationPaise,
-      totalBuyerObligation: fromPaise(totalBuyerObligationPaise),
-      paymentArrangement,
+      buyerSource: allocRes.buyerAllocations.length === 1 ? primary.buyerSource : firstReg ? 'registered_master' : 'external_farmer_buyer',
+      ...(allocRes.buyerAllocations.length === 1 && primary.buyerId ? { buyerId: primary.buyerId } : firstReg?.buyerId ? { buyerId: firstReg.buyerId } : {}),
+      ...(allocRes.buyerAllocations.length === 1 && primary.buyerCodeSnapshot ? { buyerCodeSnapshot: primary.buyerCodeSnapshot } : {}),
+      ...(allocRes.buyerAllocations.length === 1 && primary.buyerCompanyNameSnapshot ? { buyerCompanyNameSnapshot: primary.buyerCompanyNameSnapshot } : {}),
+      buyerName: summaryBuyerName,
+      ...(allocRes.buyerAllocations.length === 1 ? {
+        buyerPhone: primary.buyerPhone,
+        buyerLocationSnapshot: primary.buyerLocationSnapshot,
+        externalBuyerName: primary.externalBuyerName,
+        externalBuyerMobile: primary.externalBuyerMobile,
+        externalBuyerCompany: primary.externalBuyerCompany,
+        externalBuyerLocation: primary.externalBuyerLocation,
+        ...(primary.paymentDueDaysSnapshot != null ? { paymentDueDaysSnapshot: primary.paymentDueDaysSnapshot } : {}),
+      } : {}),
+      commissionApplicable: allocRes.totalBuyerCommissionPaise > 0,
+      commissionWaived: allocRes.buyerAllocations.every((a) => a.commissionWaived),
+      defaultCommissionPercentSnapshot: primary.defaultCommissionPercentSnapshot ?? 0,
+      appliedCommissionPercent: allocRes.buyerAllocations.length === 1 ? primary.appliedCommissionPercent : effCommPct,
+      commissionPercent: allocRes.buyerAllocations.length === 1 ? primary.appliedCommissionPercent : effCommPct,
+      commissionOverridden: allocRes.buyerAllocations.some((a) => a.commissionOverridden),
+      commissionOverrideReason: allocRes.buyerAllocations.map((a) => a.commissionOverrideReason).filter(Boolean).join('; ') || undefined,
+      commissionAmountPaise: allocRes.totalBuyerCommissionPaise,
+      buyerCommissionPaise: allocRes.totalBuyerCommissionPaise,
+      buyerCommission: fromPaise(allocRes.totalBuyerCommissionPaise),
+      totalBuyerObligationPaise: allocRes.combinedBuyerObligationPaise,
+      totalBuyerObligation: fromPaise(allocRes.combinedBuyerObligationPaise),
+      combinedBuyerObligationPaise: allocRes.combinedBuyerObligationPaise,
+      combinedBuyerObligation: fromPaise(allocRes.combinedBuyerObligationPaise),
+      kakatiyaEarningsPaise: allocRes.totalBuyerCommissionPaise,
+      paymentArrangement: params.paymentArrangement || primary.paymentArrangement,
       farmerCreditOutstandingPaise: currentCreditPaise,
-      proposedCreditRecoveryPaise: proposedRecoveryPaise,
-      expectedBuyerPaymentToKakatiyaPaise: expectedBuyerToKakatiyaPaise,
-      expectedBuyerPaymentToFarmerPaise: expectedBuyerToFarmerPaise,
-      expectedKakatiyaPayoutToFarmerPaise: expectedKakatiyaPayoutPaise,
-      netPayableToFarmerPaise: expectedKakatiyaPayoutPaise,
-      netPayableToFarmer: fromPaise(expectedKakatiyaPayoutPaise),
-      remainingRecoverableCreditPaise: Math.max(0, currentCreditPaise - proposedRecoveryPaise),
-      creditDeductedPaise: 0, // Zero ledger deduction until Phase 3 verified payment settlement!
+      proposedCreditRecoveryPaise: allocRes.totalProposedCreditRecoveryPaise,
+      expectedBuyerPaymentToKakatiyaPaise: allocRes.totalExpectedBuyerToKakatiyaPaise,
+      expectedBuyerPaymentToFarmerPaise: allocRes.totalExpectedBuyerToFarmerPaise,
+      expectedKakatiyaPayoutToFarmerPaise: allocRes.totalExpectedKakatiyaPayoutPaise,
+      netPayableToFarmerPaise: allocRes.totalExpectedKakatiyaPayoutPaise,
+      netPayableToFarmer: fromPaise(allocRes.totalExpectedKakatiyaPayoutPaise),
+      remainingRecoverableCreditPaise: Math.max(0, currentCreditPaise - allocRes.totalProposedCreditRecoveryPaise),
+      creditDeductedPaise: 0, // Zero ledger deduction until verified payment receipt!
       creditDeducted: 0,
       status: 'draft', // Financial status stays DRAFT until verified payment receipt
       settlementPaymentStatus: 'pending',
@@ -1605,6 +1720,24 @@ export async function approveOperationalHarvest(params: {
       settlement = await createDocTransactional(HarvestSettlement, commonSettleFields, session);
     }
 
+    draft.buyerAllocations = allocRes.buyerAllocations;
+    draft.vehicleAllocations = vehRes.vehicleAllocations;
+    draft.weightReconciliation = vehRes.weightReconciliation;
+    draft.countLines = allocRes.allCountLines;
+    draft.actualWeightKg = actualWt;
+    draft.rejectedWeightKg = allocRes.totalRejectedWeightKg;
+    draft.weightKg = actualWt;
+    draft.countPerKg = allocRes.avgCount ?? draft.countPerKg;
+    draft.confirmedRatePerKgPaise = ratePaise;
+    draft.confirmedRatePerKg = fromPaise(ratePaise);
+    draft.grossValuePaise = grossPaise;
+    draft.grossValue = fromPaise(grossPaise);
+    draft.combinedBuyerObligationPaise = allocRes.combinedBuyerObligationPaise;
+    draft.combinedBuyerObligation = fromPaise(allocRes.combinedBuyerObligationPaise);
+    draft.kakatiyaEarningsPaise = allocRes.totalBuyerCommissionPaise;
+    draft.operationalExpenses = expRes.list;
+    draft.totalOperationalExpensesPaise = expRes.totalOperationalExpensesPaise;
+    draft.expenseBreakdown = expRes.expenseBreakdown;
     draft.harvestReference = settlementNumber;
     draft.operationalStatus = 'APPROVED';
     draft.status = 'reviewed';
@@ -1694,6 +1827,7 @@ export async function applyPostApprovalOperationalCorrection(params: {
       requireCompleteForSubmission: true,
       actorId: params.actorId,
       actorName: params.actorName,
+      actorRole: params.actorRole,
       session,
     });
 
@@ -1716,45 +1850,74 @@ export async function applyPostApprovalOperationalCorrection(params: {
       const actualWt = Number(draft.actualWeightKg ?? draft.weightKg ?? 0);
       const grossPaise = Number(draft.grossValuePaise ?? 0);
       const ratePaise = Number(draft.confirmedRatePerKgPaise ?? 0) || (actualWt > 0 ? Math.round(grossPaise / actualWt) : 0);
+      const allocs: any[] = Array.isArray(draft.buyerAllocations) ? draft.buyerAllocations : [];
+
       settlement.weightKg = actualWt;
+      settlement.rejectedWeightKg = Number(draft.rejectedWeightKg ?? 0);
       settlement.countPerKg = draft.countPerKg;
       settlement.ratePerKgPaise = ratePaise;
       settlement.ratePerKg = fromPaise(ratePaise);
       settlement.grossValuePaise = grossPaise;
       settlement.grossValue = fromPaise(grossPaise);
       settlement.countLines = draft.countLines;
+      settlement.buyerAllocations = allocs;
+      settlement.vehicleAllocations = draft.vehicleAllocations || [];
+      settlement.weightReconciliation = draft.weightReconciliation;
       settlement.vehicleDetails = draft.vehicleDetails;
       settlement.supportingDocuments = draft.supportingDocuments;
       settlement.operationalExpenses = draft.operationalExpenses;
       settlement.totalOperationalExpensesPaise = draft.totalOperationalExpensesPaise;
+      settlement.expenseBreakdown = draft.expenseBreakdown;
       settlement.harvestLocation = draft.harvestLocation;
       settlement.completionNotes = draft.completionNotes;
 
-      const commPct = Number(settlement.appliedCommissionPercent ?? settlement.commissionPercent ?? 0);
-      const commPaise = commPct > 0 ? Math.round((grossPaise * commPct) / 100) : 0;
-      settlement.commissionAmountPaise = commPaise;
-      settlement.buyerCommissionPaise = commPaise;
-      settlement.buyerCommission = fromPaise(commPaise);
-      settlement.totalBuyerObligationPaise = grossPaise + commPaise;
-      settlement.totalBuyerObligation = fromPaise(grossPaise + commPaise);
-
-      const propRec = Number(settlement.proposedCreditRecoveryPaise ?? 0);
-      const pa = settlement.paymentArrangement || 'FULL_VIA_KAKATIYA';
-      if (pa === 'FULL_VIA_KAKATIYA') {
-        settlement.expectedBuyerPaymentToKakatiyaPaise = grossPaise + commPaise;
-        settlement.expectedKakatiyaPayoutToFarmerPaise = Math.max(0, grossPaise - propRec);
-        settlement.expectedBuyerPaymentToFarmerPaise = 0;
-      } else if (pa === 'CREDIT_RECOVERY_ONLY') {
-        settlement.expectedBuyerPaymentToKakatiyaPaise = propRec + commPaise;
-        settlement.expectedBuyerPaymentToFarmerPaise = Math.max(0, grossPaise - propRec);
-        settlement.expectedKakatiyaPayoutToFarmerPaise = 0;
+      if (allocs.length > 0) {
+        const commPaise = allocs.reduce((s, a) => s + Number(a.buyerCommissionPaise || 0), 0);
+        const oblPaise = grossPaise + commPaise;
+        const propRec = allocs.reduce((s, a) => s + Number(a.proposedCreditRecoveryPaise || 0), 0);
+        settlement.commissionAmountPaise = commPaise;
+        settlement.buyerCommissionPaise = commPaise;
+        settlement.buyerCommission = fromPaise(commPaise);
+        settlement.totalBuyerObligationPaise = oblPaise;
+        settlement.totalBuyerObligation = fromPaise(oblPaise);
+        settlement.combinedBuyerObligationPaise = oblPaise;
+        settlement.combinedBuyerObligation = fromPaise(oblPaise);
+        settlement.kakatiyaEarningsPaise = commPaise;
+        settlement.proposedCreditRecoveryPaise = propRec;
+        settlement.expectedBuyerPaymentToKakatiyaPaise = allocs.reduce((s, a) => s + Number(a.expectedBuyerPaymentToKakatiyaPaise || 0), 0);
+        settlement.expectedBuyerPaymentToFarmerPaise = allocs.reduce((s, a) => s + Number(a.expectedBuyerPaymentToFarmerPaise || 0), 0);
+        settlement.expectedKakatiyaPayoutToFarmerPaise = allocs.reduce((s, a) => s + Number(a.expectedKakatiyaPayoutToFarmerPaise || 0), 0);
+        settlement.netPayableToFarmerPaise = settlement.expectedKakatiyaPayoutToFarmerPaise;
+        settlement.netPayableToFarmer = fromPaise(settlement.netPayableToFarmerPaise);
       } else {
-        settlement.expectedBuyerPaymentToKakatiyaPaise = commPaise;
-        settlement.expectedBuyerPaymentToFarmerPaise = grossPaise;
-        settlement.expectedKakatiyaPayoutToFarmerPaise = 0;
+        const commPct = Number(settlement.appliedCommissionPercent ?? settlement.commissionPercent ?? 0);
+        const commPaise = commPct > 0 ? Math.round((grossPaise * commPct) / 100) : 0;
+        settlement.commissionAmountPaise = commPaise;
+        settlement.buyerCommissionPaise = commPaise;
+        settlement.buyerCommission = fromPaise(commPaise);
+        settlement.totalBuyerObligationPaise = grossPaise + commPaise;
+        settlement.totalBuyerObligation = fromPaise(grossPaise + commPaise);
+        settlement.combinedBuyerObligationPaise = grossPaise + commPaise;
+        settlement.kakatiyaEarningsPaise = commPaise;
+
+        const propRec = Number(settlement.proposedCreditRecoveryPaise ?? 0);
+        const pa = settlement.paymentArrangement || 'FULL_VIA_KAKATIYA';
+        if (pa === 'FULL_VIA_KAKATIYA') {
+          settlement.expectedBuyerPaymentToKakatiyaPaise = grossPaise + commPaise;
+          settlement.expectedKakatiyaPayoutToFarmerPaise = Math.max(0, grossPaise - propRec);
+          settlement.expectedBuyerPaymentToFarmerPaise = 0;
+        } else if (pa === 'CREDIT_RECOVERY_ONLY') {
+          settlement.expectedBuyerPaymentToKakatiyaPaise = propRec + commPaise;
+          settlement.expectedBuyerPaymentToFarmerPaise = Math.max(0, grossPaise - propRec);
+          settlement.expectedKakatiyaPayoutToFarmerPaise = 0;
+        } else {
+          settlement.expectedBuyerPaymentToKakatiyaPaise = commPaise;
+          settlement.expectedBuyerPaymentToFarmerPaise = grossPaise;
+          settlement.expectedKakatiyaPayoutToFarmerPaise = 0;
+        }
+        settlement.netPayableToFarmerPaise = settlement.expectedKakatiyaPayoutToFarmerPaise;
+        settlement.netPayableToFarmer = fromPaise(settlement.netPayableToFarmerPaise);
       }
-      settlement.netPayableToFarmerPaise = settlement.expectedKakatiyaPayoutToFarmerPaise;
-      settlement.netPayableToFarmer = fromPaise(settlement.netPayableToFarmerPaise);
       settlement.postApprovalCorrections = [
         ...(settlement.postApprovalCorrections || []),
         {
@@ -1762,7 +1925,7 @@ export async function applyPostApprovalOperationalCorrection(params: {
           correctedBy: params.actorId,
           correctedByName: params.actorName || params.actorId,
           correctedAt: new Date(),
-          changesSummary: `Weight ${actualWt} kg, Gross ₹${fromPaise(grossPaise)}`,
+          changesSummary: `Weight ${actualWt} kg, Gross ₹${fromPaise(grossPaise)}, Buyers: ${allocs.length || 1}`,
         },
       ];
       await settlement.save({ session });
@@ -1912,6 +2075,7 @@ export async function listOperationalHarvests(params: {
     ? await HarvestDraft.find(filter)
         .populate('cultureId', 'cultureId cropType status')
         .populate('buyerId', 'buyerCode buyerName companyName mobileNumber location isActive')
+        .populate('buyerAllocations.buyerId', 'buyerCode buyerName companyName mobileNumber location isActive')
         .sort({ date: -1, createdAt: -1 })
         .lean()
     : [];
@@ -1946,6 +2110,7 @@ export async function listOperationalHarvests(params: {
         .populate('farmerId', 'name farmerCode phoneNumber village')
         .populate('cultureId', 'cultureId cropType status')
         .populate('buyerId', 'buyerCode buyerName companyName mobileNumber location isActive')
+        .populate('buyerAllocations.buyerId', 'buyerCode buyerName companyName mobileNumber location isActive')
         .sort({ harvestDate: -1, createdAt: -1 })
         .lean()
     : [];
@@ -2006,7 +2171,13 @@ export async function listOperationalHarvests(params: {
       const fName = r.farmerId && typeof r.farmerId === 'object' ? r.farmerId.name : r.farmerName;
       const cCode = r.cultureId && typeof r.cultureId === 'object' ? r.cultureId.cultureId : '';
       const bName = r.buyerName || r.externalBuyerName || r.buyerId?.buyerName || '';
-      const hay = `${r.harvestReference || ''} ${r.settlementNumber || ''} ${fName || ''} ${cCode} ${bName} ${r.assignedStaffName || ''} ${r.harvestLocation || ''}`.toLowerCase();
+      const multiBuyers = Array.isArray(r.buyerAllocations)
+        ? r.buyerAllocations.map((a: any) => `${a.buyerName || ''} ${a.buyerCodeSnapshot || ''}`).join(' ')
+        : '';
+      const multiVeh = Array.isArray(r.vehicleAllocations)
+        ? r.vehicleAllocations.map((v: any) => `${v.vehicleNumber || ''} ${v.driverName || ''}`).join(' ')
+        : '';
+      const hay = `${r.harvestReference || ''} ${r.settlementNumber || ''} ${fName || ''} ${cCode} ${bName} ${multiBuyers} ${multiVeh} ${r.assignedStaffName || ''} ${r.harvestLocation || ''}`.toLowerCase();
       return hay.includes(needle);
     });
   }
@@ -2026,6 +2197,7 @@ export async function getOperationalHarvestById(harvestId: string, userRole?: st
   let draft: any = await HarvestDraft.findById(harvestId)
     .populate('cultureId', 'cultureId cropType status startDate')
     .populate('buyerId', 'buyerCode buyerName companyName mobileNumber location isActive')
+    .populate('buyerAllocations.buyerId', 'buyerCode buyerName companyName mobileNumber location isActive')
     .lean();
 
   let settlement: any = null;
@@ -2034,18 +2206,21 @@ export async function getOperationalHarvestById(harvestId: string, userRole?: st
       .populate('farmerId', 'name farmerCode phoneNumber village')
       .populate('cultureId', 'cultureId cropType status startDate')
       .populate('buyerId', 'buyerCode buyerName companyName mobileNumber location isActive')
+      .populate('buyerAllocations.buyerId', 'buyerCode buyerName companyName mobileNumber location isActive')
       .lean();
   } else if (!draft) {
     settlement = await HarvestSettlement.findById(harvestId)
       .populate('farmerId', 'name farmerCode phoneNumber village')
       .populate('cultureId', 'cultureId cropType status startDate')
       .populate('buyerId', 'buyerCode buyerName companyName mobileNumber location isActive')
+      .populate('buyerAllocations.buyerId', 'buyerCode buyerName companyName mobileNumber location isActive')
       .lean();
     if (!settlement) throw new ErpError(404, 'HARVEST_NOT_FOUND', 'Harvest record not found.');
     if (settlement.harvestDraftId) {
       draft = await HarvestDraft.findById(settlement.harvestDraftId)
         .populate('cultureId', 'cultureId cropType status startDate')
         .populate('buyerId', 'buyerCode buyerName companyName mobileNumber location isActive')
+        .populate('buyerAllocations.buyerId', 'buyerCode buyerName companyName mobileNumber location isActive')
         .lean();
     }
   }
@@ -2075,7 +2250,7 @@ export async function getOperationalHarvestById(harvestId: string, userRole?: st
     record.farmerCode = record.farmerId.farmerCode;
   }
 
-  const audits = isModelQueryable(AuditLog)
+  const rawAudits = isModelQueryable(AuditLog)
     ? await AuditLog.find({
         collection: { $in: ['harvestdrafts', 'harvestsettlements'] },
         documentId: { $in: [draft?._id, settlement?._id].filter(Boolean) },
@@ -2084,6 +2259,19 @@ export async function getOperationalHarvestById(harvestId: string, userRole?: st
         .limit(50)
         .lean()
     : [];
+
+  const financial = isFinancialAuthorized(userRole);
+  const audits = financial
+    ? rawAudits
+    : rawAudits.map((a: any) => ({
+        ...a,
+        ...(a.before && typeof a.before === 'object'
+          ? { before: serializeHarvestSettlement(a.before, userRole) }
+          : {}),
+        ...(a.after && typeof a.after === 'object'
+          ? { after: serializeHarvestSettlement(a.after, userRole) }
+          : {}),
+      }));
 
   return {
     harvest: record,

@@ -11,6 +11,10 @@ import { HarvestDraft } from '../db.js';
 import { Buyer } from '../models/buyer.js';
 import { HarvestSettlement } from '../models/harvestSettlement.js';
 import { mergeCanonicalHarvestRecords } from '../services/harvestOperationalService.js';
+import {
+  projectHarvestForBuyer,
+  summarizeCanonicalHarvestRecords,
+} from '../services/harvestMultiAllocationEngine.js';
 import { AuditLog, logAudit } from '../utils/auditLog.js';
 import {
   authenticate,
@@ -181,18 +185,22 @@ router.get(
 
       const draftQueryable =
         mongoose.connection.readyState === 1 || Boolean((HarvestDraft as any)?.find?.mock);
+      const buyerMatchFilter = { $or: [{ buyerId: buyer._id }, { 'buyerAllocations.buyerId': buyer._id }] };
+      const limitCount = Math.min(500, Math.max(1, Number(req.query.limit) || 200));
       const [rows, draftRows] = await Promise.all([
-        HarvestSettlement.find({ buyerId: buyer._id })
+        HarvestSettlement.find(buyerMatchFilter)
           .populate('farmerId', 'name farmerCode phoneNumber')
           .populate('cultureId', 'cultureId cropType status')
+          .populate('buyerAllocations.buyerId', 'buyerCode buyerName companyName mobileNumber location isActive')
           .sort({ harvestDate: -1, createdAt: -1 })
-          .limit(Math.min(500, Math.max(1, Number(req.query.limit) || 200)))
+          .limit(limitCount)
           .lean(),
         draftQueryable
-          ? HarvestDraft.find({ buyerId: buyer._id })
+          ? HarvestDraft.find(buyerMatchFilter)
               .populate('cultureId', 'cultureId cropType status')
+              .populate('buyerAllocations.buyerId', 'buyerCode buyerName companyName mobileNumber location isActive')
               .sort({ date: -1, createdAt: -1 })
-              .limit(Math.min(500, Math.max(1, Number(req.query.limit) || 200)))
+              .limit(limitCount)
               .lean()
           : Promise.resolve([]),
       ]);
@@ -203,13 +211,18 @@ router.get(
         userRole: req.user?.role,
       });
 
+      const projectedItems = merged.records
+        .map((rec: any) => projectHarvestForBuyer(rec, String(buyer._id), req.user?.role))
+        .filter(Boolean);
+      const buyerSummary = summarizeCanonicalHarvestRecords(projectedItems);
+
       res.json({
         buyerId: String(buyer._id),
         buyerCode: buyer.buyerCode,
         buyerName: buyer.buyerName,
-        total: merged.records.length,
-        items: merged.records,
-        summary: merged.summary,
+        total: projectedItems.length,
+        items: projectedItems,
+        summary: buyerSummary,
       });
     } catch (err) {
       sendErpError(res, err, '[buyers harvests GET]');

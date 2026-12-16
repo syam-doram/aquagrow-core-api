@@ -1,4 +1,13 @@
 import mongoose from 'mongoose';
+import {
+  BuyerAllocationDef,
+  CountLineDef,
+  ExpenseBreakdownDef,
+  OperationalExpenseDef,
+  SupportingDocDef,
+  VehicleAllocationDef,
+  WeightReconciliationDef,
+} from './models/harvestAllocationSchemas.js';
 
 
 // --- MONGODB SCHEMA ---
@@ -1033,16 +1042,14 @@ const HarvestDraftSchema = new mongoose.Schema({
   estimatedValuePaise: { type: Number, min: 0, default: 0 },
   grossValuePaise: { type: Number, min: 0, default: 0 },
   grossValue: { type: Number, min: 0, default: 0 },
-  countLines: [{
-    countPerKg: { type: Number, required: true, min: 0.1 },
-    acceptedWeightKg: { type: Number, required: true, min: 0.01 },
-    ratePerKgPaise: { type: Number, required: true, min: 0 },
-    ratePerKg: { type: Number, required: true, min: 0 },
-    lineValuePaise: { type: Number, required: true, min: 0 },
-    lineValue: { type: Number, required: true, min: 0 },
-    buyerId: { type: mongoose.Schema.Types.ObjectId, ref: 'Buyer' }, // Future multi-buyer extension slot
-    notes: { type: String, trim: true },
-  }],
+  countLines: [CountLineDef],
+  buyerAllocations: [BuyerAllocationDef],
+  vehicleAllocations: [VehicleAllocationDef],
+  rejectedWeightKg: { type: Number, default: 0, min: 0 },
+  combinedBuyerObligationPaise: { type: Number, min: 0, default: 0 },
+  combinedBuyerObligation: { type: Number, min: 0, default: 0 },
+  kakatiyaEarningsPaise: { type: Number, min: 0, default: 0 },
+  weightReconciliation: WeightReconciliationDef,
   vehicleDetails: {
     vehicleNumber: { type: String, trim: true, uppercase: true },
     driverName: { type: String, trim: true },
@@ -1051,26 +1058,9 @@ const HarvestDraftSchema = new mongoose.Schema({
     deliveryDestination: { type: String, trim: true },
     dispatchTime: { type: Date },
   },
-  supportingDocuments: [{
-    docType: { type: String, enum: ['weight_slip', 'grade_sheet', 'vehicle_challan', 'gate_pass', 'photo', 'other'], default: 'weight_slip' },
-    title: { type: String, required: true, trim: true },
-    referenceNumber: { type: String, trim: true },
-    fileUrl: { type: String, trim: true },
-    notes: { type: String, trim: true },
-    uploadedBy: { type: String },
-    uploadedByName: { type: String, trim: true },
-    uploadedAt: { type: Date, default: Date.now },
-  }],
-  operationalExpenses: [{
-    description: { type: String, required: true, trim: true },
-    category: { type: String, enum: ['transport', 'ice', 'labour', 'crates', 'loading', 'other'], default: 'other' },
-    amountPaise: { type: Number, required: true, min: 0 },
-    amount: { type: Number, required: true, min: 0 },
-    responsibleParty: { type: String, enum: ['KAKATIYA', 'FARMER', 'BUYER', 'SHARED'], default: 'KAKATIYA' },
-    notes: { type: String, trim: true },
-    recordedBy: { type: String },
-    recordedAt: { type: Date, default: Date.now },
-  }],
+  supportingDocuments: [SupportingDocDef],
+  operationalExpenses: [OperationalExpenseDef],
+  expenseBreakdown: ExpenseBreakdownDef,
   totalOperationalExpensesPaise: { type: Number, min: 0, default: 0 },
   date: { type: Date, default: Date.now },
   plannedHarvestDate: { type: Date },
@@ -1153,6 +1143,7 @@ const HarvestDraftSchema = new mongoose.Schema({
 HarvestDraftSchema.index({ farmerId: 1, date: -1 });
 HarvestDraftSchema.index({ operationalStatus: 1, createdAt: -1 });
 HarvestDraftSchema.index({ cultureId: 1, operationalStatus: 1 });
+HarvestDraftSchema.index({ 'buyerAllocations.buyerId': 1 }, { sparse: true });
 
 // Export new models
 export const Product = mongoose.model('Product', ProductSchema);

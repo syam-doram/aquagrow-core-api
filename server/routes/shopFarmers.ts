@@ -907,6 +907,7 @@ router.get('/:id/harvests', requirePermission('farmers:view'), async (req: any, 
       HarvestSettlement.find({ farmerId: farmer._id })
         .populate('cultureId', 'cultureId cropType status')
         .populate('buyerId', 'buyerCode buyerName companyName mobileNumber location isActive')
+        .populate('buyerAllocations.buyerId', 'buyerCode buyerName companyName mobileNumber location isActive')
         .sort({ harvestDate: -1, createdAt: -1 })
         .lean(),
       HarvestDraft.find({
@@ -914,6 +915,7 @@ router.get('/:id/harvests', requirePermission('farmers:view'), async (req: any, 
       })
         .populate('cultureId', 'cultureId cropType status')
         .populate('buyerId', 'buyerCode buyerName companyName mobileNumber location isActive')
+        .populate('buyerAllocations.buyerId', 'buyerCode buyerName companyName mobileNumber location isActive')
         .sort({ date: -1, createdAt: -1 })
         .lean(),
     ]);

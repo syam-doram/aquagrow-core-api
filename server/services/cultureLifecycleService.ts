@@ -425,10 +425,12 @@ export async function getCultureDetailsFull(cultureId: string, userRole?: string
     SaleReturn.find({ cultureId: culture._id }).sort({ createdAt: -1 }).lean(),
     HarvestSettlement.find({ cultureId: culture._id })
       .populate('buyerId', 'buyerCode buyerName companyName mobileNumber location isActive')
+      .populate('buyerAllocations.buyerId', 'buyerCode buyerName companyName mobileNumber location isActive')
       .sort({ harvestDate: -1, createdAt: -1 })
       .lean(),
     HarvestDraft.find({ cultureId: culture._id })
       .populate('buyerId', 'buyerCode buyerName companyName mobileNumber location isActive')
+      .populate('buyerAllocations.buyerId', 'buyerCode buyerName companyName mobileNumber location isActive')
       .sort({ date: -1, createdAt: -1 })
       .lean(),
     LedgerEntry.find({ cultureId: culture._id }).sort({ entryDate: 1, createdAt: 1 }).lean(),

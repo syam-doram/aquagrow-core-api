@@ -729,6 +729,9 @@ export function serializeHarvestSettlement(settlement: any, userRole?: string): 
     delete doc.buyerCommission;
     delete doc.totalBuyerObligationPaise;
     delete doc.totalBuyerObligation;
+    delete doc.combinedBuyerObligationPaise;
+    delete doc.combinedBuyerObligation;
+    delete doc.kakatiyaEarningsPaise;
     delete doc.expectedBuyerPaymentToKakatiyaPaise;
     delete doc.commissionOverridden;
     delete doc.commissionOverrideReason;
@@ -737,6 +740,43 @@ export function serializeHarvestSettlement(settlement: any, userRole?: string): 
     delete doc.commissionOverriddenAt;
     delete doc.paymentDueDaysSnapshot;
     doc.commissionRestricted = true;
+  }
+
+  if (Array.isArray(doc.buyerAllocations)) {
+    doc.buyerAllocations = doc.buyerAllocations.map((alloc: any) => {
+      if (!alloc || typeof alloc !== 'object') return alloc;
+      const a: any = { ...alloc };
+      if (a.buyerId && typeof a.buyerId === 'object') {
+        const cleanB: any = { ...a.buyerId };
+        delete cleanB.normalizedMobile;
+        delete cleanB.normalizedAlternateMobile;
+        if (!financial) {
+          delete cleanB.defaultCommissionPercent;
+          delete cleanB.paymentDueDays;
+          delete cleanB.bankDetails;
+        }
+        a.buyerId = cleanB;
+      }
+      if (!financial) {
+        delete a.commissionApplicable;
+        delete a.commissionWaived;
+        delete a.defaultCommissionPercentSnapshot;
+        delete a.appliedCommissionPercent;
+        delete a.commissionOverridden;
+        delete a.commissionOverrideReason;
+        delete a.commissionAuthorizedBy;
+        delete a.commissionAuthorizedByName;
+        delete a.commissionOverriddenAt;
+        delete a.paymentDueDaysSnapshot;
+        delete a.buyerCommissionPaise;
+        delete a.buyerCommission;
+        delete a.totalBuyerObligationPaise;
+        delete a.totalBuyerObligation;
+        delete a.expectedBuyerPaymentToKakatiyaPaise;
+        a.commissionRestricted = true;
+      }
+      return a;
+    });
   }
 
   return doc;

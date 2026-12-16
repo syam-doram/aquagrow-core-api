@@ -1,6 +1,15 @@
 // harvestSettlement.ts — Shop ERP farmer harvest settlement & optional credit offset
 // Strictly tied to ShopFarmer (`shopfarmers`); optional `ShopCulture`, optional `pondId`.
 import mongoose from 'mongoose';
+import {
+  BuyerAllocationDef,
+  CountLineDef,
+  ExpenseBreakdownDef,
+  OperationalExpenseDef,
+  SupportingDocDef,
+  VehicleAllocationDef,
+  WeightReconciliationDef,
+} from './harvestAllocationSchemas.js';
 
 const HarvestSettlementSchema = new mongoose.Schema(
   {
@@ -30,16 +39,11 @@ const HarvestSettlementSchema = new mongoose.Schema(
     species:                        { type: String, trim: true },
     countPerKg:                     { type: Number, min: 0 },
     weightKg:                       { type: Number, required: true, min: 0.01 },
-    countLines: [{
-      countPerKg:       { type: Number, required: true, min: 0.1 },
-      acceptedWeightKg: { type: Number, required: true, min: 0.01 },
-      ratePerKgPaise:   { type: Number, required: true, min: 0 },
-      ratePerKg:        { type: Number, required: true, min: 0 },
-      lineValuePaise:   { type: Number, required: true, min: 0 },
-      lineValue:        { type: Number, required: true, min: 0 },
-      buyerId:          { type: mongoose.Schema.Types.ObjectId, ref: 'Buyer' },
-      notes:            { type: String, trim: true },
-    }],
+    countLines: [CountLineDef],
+    buyerAllocations: [BuyerAllocationDef],
+    vehicleAllocations: [VehicleAllocationDef],
+    rejectedWeightKg: { type: Number, default: 0, min: 0 },
+    weightReconciliation: WeightReconciliationDef,
     vehicleDetails: {
       vehicleNumber:       { type: String, trim: true, uppercase: true },
       driverName:          { type: String, trim: true },
@@ -48,26 +52,9 @@ const HarvestSettlementSchema = new mongoose.Schema(
       deliveryDestination: { type: String, trim: true },
       dispatchTime:        { type: Date },
     },
-    supportingDocuments: [{
-      docType:         { type: String, trim: true },
-      title:           { type: String, trim: true },
-      referenceNumber: { type: String, trim: true },
-      fileUrl:         { type: String, trim: true },
-      notes:           { type: String, trim: true },
-      uploadedBy:      { type: String },
-      uploadedByName:  { type: String, trim: true },
-      uploadedAt:      { type: Date },
-    }],
-    operationalExpenses: [{
-      description:      { type: String, trim: true },
-      category:         { type: String, trim: true },
-      amountPaise:      { type: Number, min: 0 },
-      amount:           { type: Number, min: 0 },
-      responsibleParty: { type: String, trim: true },
-      notes:            { type: String, trim: true },
-      recordedBy:       { type: String },
-      recordedAt:       { type: Date },
-    }],
+    supportingDocuments: [SupportingDocDef],
+    operationalExpenses: [OperationalExpenseDef],
+    expenseBreakdown: ExpenseBreakdownDef,
     totalOperationalExpensesPaise:  { type: Number, default: 0, min: 0 },
     assignedStaffId:                { type: String },
     assignedStaffName:              { type: String, trim: true },
@@ -145,6 +132,9 @@ const HarvestSettlementSchema = new mongoose.Schema(
     buyerCommission:                { type: Number, min: 0, default: 0 },
     totalBuyerObligationPaise:      { type: Number, min: 0, default: 0 },
     totalBuyerObligation:           { type: Number, min: 0, default: 0 },
+    combinedBuyerObligationPaise:   { type: Number, min: 0, default: 0 },
+    combinedBuyerObligation:        { type: Number, min: 0, default: 0 },
+    kakatiyaEarningsPaise:          { type: Number, min: 0, default: 0 },
     farmerCreditOutstandingPaise:   { type: Number, min: 0, default: 0 },
     proposedCreditRecoveryPaise:    { type: Number, min: 0, default: 0 },
     expectedBuyerPaymentToKakatiyaPaise: { type: Number, min: 0, default: 0 },
@@ -169,6 +159,7 @@ HarvestSettlementSchema.index({ farmerId: 1, harvestDate: -1 });
 HarvestSettlementSchema.index({ status: 1, createdAt: -1 });
 HarvestSettlementSchema.index({ buyerId: 1, harvestDate: -1 });
 HarvestSettlementSchema.index({ settlementType: 1, harvestDate: -1 });
+HarvestSettlementSchema.index({ 'buyerAllocations.buyerId': 1 }, { sparse: true });
 
 export const HarvestSettlement =
   mongoose.models['HarvestSettlement'] ?? mongoose.model('HarvestSettlement', HarvestSettlementSchema);

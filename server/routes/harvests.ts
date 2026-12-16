@@ -197,6 +197,7 @@ router.post('/operations/:id/approve', requirePermission('harvests:approve'), as
       proposedCreditRecovery: req.body?.proposedCreditRecovery,
       proposedCreditRecoveryPaise: req.body?.proposedCreditRecoveryPaise,
       paymentArrangement: req.body?.paymentArrangement,
+      buyerAllocations: req.body?.buyerAllocations,
       actorId: req.user.id,
       actorName: req.user?.name || req.user?.email || req.user.id,
       actorRole: req.user?.role,
@@ -259,7 +260,7 @@ router.get('/settlements', requireAnyAdmin, requirePermission('harvests:review')
       if (!mongoose.Types.ObjectId.isValid(String(req.query.buyerId))) {
         return res.status(400).json({ error: 'Invalid buyerId filter', code: 'INVALID_BUYER_ID' });
       }
-      filter.buyerId = req.query.buyerId;
+      filter.$or = [{ buyerId: req.query.buyerId }, { 'buyerAllocations.buyerId': req.query.buyerId }];
     }
     if (req.query.settlementType && ['partial', 'final'].includes(String(req.query.settlementType))) {
       filter.settlementType = req.query.settlementType;
@@ -282,6 +283,7 @@ router.get('/settlements', requireAnyAdmin, requirePermission('harvests:review')
       .populate('farmerId', 'name farmerCode phoneNumber village')
       .populate('cultureId', 'cultureId cropType status')
       .populate('buyerId', 'buyerCode buyerName companyName mobileNumber location isActive')
+      .populate('buyerAllocations.buyerId', 'buyerCode buyerName companyName mobileNumber location isActive')
       .sort({ harvestDate: -1, createdAt: -1 });
     res.json(serializeHarvestSettlements(rows, req.user?.role));
   } catch (err) {
@@ -294,7 +296,8 @@ router.get('/settlements/:id', requireAnyAdmin, requirePermission('harvests:revi
     const doc = await HarvestSettlement.findById(req.params.id)
       .populate('farmerId', 'name farmerCode phoneNumber village address')
       .populate('cultureId', 'cultureId cropType status startDate expectedHarvestDate actualCompletionDate')
-      .populate('buyerId', 'buyerCode buyerName companyName mobileNumber location isActive');
+      .populate('buyerId', 'buyerCode buyerName companyName mobileNumber location isActive')
+      .populate('buyerAllocations.buyerId', 'buyerCode buyerName companyName mobileNumber location isActive');
     if (!doc) return res.status(404).json({ error: 'Harvest settlement not found' });
     res.json(serializeHarvestSettlement(doc, req.user?.role));
   } catch (err) {
@@ -309,10 +312,12 @@ router.get('/settlements/:id/statement', requireAnyAdmin, requirePermission('har
       .populate('farmerId', 'name farmerCode phoneNumber village address creditDueDays')
       .populate('cultureId', 'cultureId cropType status startDate expectedHarvestDate actualCompletionDate')
       .populate('buyerId', 'buyerCode buyerName companyName mobileNumber location isActive')
+      .populate('buyerAllocations.buyerId', 'buyerCode buyerName companyName mobileNumber location isActive')
       .lean();
     if (!doc) return res.status(404).json({ error: 'Harvest settlement not found' });
 
     const financial = isFinancialAuthorized(req.user?.role);
+    const serializedDoc = serializeHarvestSettlement(doc, req.user?.role);
 
     res.json({
       documentType: 'HARVEST_SETTLEMENT_STATEMENT',
@@ -344,7 +349,13 @@ router.get('/settlements/:id/statement', requireAnyAdmin, requirePermission('har
         weightKg: doc.weightKg,
         ratePerKgPaise: doc.ratePerKgPaise,
         grossValuePaise: doc.grossValuePaise,
+        countLines: serializedDoc?.countLines || [],
       },
+      buyerAllocations: serializedDoc?.buyerAllocations || [],
+      vehicleAllocations: serializedDoc?.vehicleAllocations || [],
+      weightReconciliation: serializedDoc?.weightReconciliation || null,
+      expenseBreakdown: serializedDoc?.expenseBreakdown || null,
+      operationalExpenses: serializedDoc?.operationalExpenses || [],
       creditContext: {
         farmerCreditOutstandingPaise: doc.farmerCreditOutstandingPaise ?? 0,
         medicineTotalPaise: doc.medicineTotalPaise || 0,
@@ -364,7 +375,9 @@ router.get('/settlements/:id/statement', requireAnyAdmin, requirePermission('har
           ? {
               buyerCommissionPaise: doc.buyerCommissionPaise ?? doc.commissionAmountPaise ?? 0,
               totalBuyerObligationPaise: doc.totalBuyerObligationPaise ?? doc.grossValuePaise ?? 0,
+              combinedBuyerObligationPaise: doc.combinedBuyerObligationPaise ?? doc.totalBuyerObligationPaise ?? doc.grossValuePaise ?? 0,
               expectedBuyerPaymentToKakatiyaPaise: doc.expectedBuyerPaymentToKakatiyaPaise ?? 0,
+              kakatiyaEarningsPaise: doc.kakatiyaEarningsPaise ?? doc.buyerCommissionPaise ?? 0,
             }
           : { commissionRestricted: true }),
       },
