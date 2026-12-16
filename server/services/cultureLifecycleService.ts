@@ -12,6 +12,7 @@ import { withTransaction } from '../utils/transaction.js';
 import { ErpError } from './erpErrors.js';
 import { getFarmerOutstandingPaise } from './farmerCreditService.js';
 import { getIstDateKey, parseIstDateRange } from './sequenceService.js';
+import { mergeCanonicalHarvestRecords, resolveDraftOperationalStatus } from './harvestOperationalService.js';
 
 export function isModelQueryable(Model: any): boolean {
   return mongoose.connection.readyState === 1 || Boolean(Model?.find?.mock || Model?.findOne?.mock);
@@ -87,54 +88,40 @@ export function computeCultureFinancialSnapshot(params: {
     }
   }
 
-  const activeSettlements = settlements.filter((s) => s.status !== 'cancelled');
-  const unlinkedDrafts = drafts.filter((d) => !d.settlementId && d.status !== 'settled' && d.status !== 'cancelled');
+  const mergedHarvests = mergeCanonicalHarvestRecords({
+    settlements,
+    drafts,
+    userRole,
+  });
+  const hSum = mergedHarvests.summary;
+  const activeCanonical = mergedHarvests.records.filter((r) => r.operationalStatus !== 'CANCELLED');
 
-  let confirmedHarvestCount = 0;
-  let draftHarvestCount = unlinkedDrafts.length;
-  let confirmedHarvestValuePaise = 0;
-  let draftHarvestValuePaise = 0;
-  let confirmedHarvestRecoveryPaise = 0;
-  let proposedHarvestRecoveryPaise = 0;
-  let pendingHarvestReviewsCount = drafts.filter((d) => d.status === 'draft' && !d.settlementId).length;
   let pendingBuyerPaymentsCount = 0;
   let pendingBuyerPaymentsGrossPaise = 0;
   let pendingBuyerPaymentsKakatiyaPaise = 0;
   let parcelHarvestCount = 0;
   let finalHarvestCount = 0;
 
-  for (const s of activeSettlements) {
-    if (s.settlementType === 'final') finalHarvestCount += 1;
+  for (const r of activeCanonical) {
+    if (r.settlementType === 'final') finalHarvestCount += 1;
     else parcelHarvestCount += 1;
 
-    const grossP = Number(s.grossValuePaise ?? toPaise(s.grossValue || 0));
-    if (s.status === 'settled') {
-      confirmedHarvestCount += 1;
-      confirmedHarvestValuePaise += grossP;
-      confirmedHarvestRecoveryPaise += Number(s.creditDeductedPaise ?? toPaise(s.creditDeducted || 0));
-    } else {
-      draftHarvestCount += 1;
-      draftHarvestValuePaise += grossP;
-      proposedHarvestRecoveryPaise += Number(s.proposedCreditRecoveryPaise ?? s.creditDeductedPaise ?? toPaise(s.creditDeducted || 0));
-      pendingHarvestReviewsCount += 1;
-    }
-
-    if (s.settlementPaymentStatus !== 'paid' && s.settlementPaymentStatus !== 'credit_adjusted') {
+    const grossP = Number(r.grossValuePaise ?? toPaise(r.grossValue || 0));
+    if (r.settlementId && r.buyerPaymentStatus !== 'paid' && r.buyerPaymentStatus !== 'credit_adjusted') {
       pendingBuyerPaymentsCount += 1;
       pendingBuyerPaymentsGrossPaise += grossP;
       if (financial) {
-        pendingBuyerPaymentsKakatiyaPaise += Number(s.expectedBuyerPaymentToKakatiyaPaise ?? grossP);
+        pendingBuyerPaymentsKakatiyaPaise += Number(r.expectedBuyerPaymentToKakatiyaPaise ?? grossP);
       }
     }
   }
 
-  for (const d of unlinkedDrafts) {
-    if (d.settlementType === 'final') finalHarvestCount += 1;
-    else parcelHarvestCount += 1;
-  }
-
-  const incompleteOperationalDrafts = drafts.filter((d) => d.status === 'draft' && !d.settlementId);
-  const incompleteSettlements = activeSettlements.filter((s) => Number(s.weightKg || 0) <= 0);
+  const incompleteOperational = mergedHarvests.records.filter((r) =>
+    ['CREATED', 'IN_PROGRESS', 'SUBMITTED_FOR_REVIEW', 'CORRECTION_REQUIRED'].includes(r.operationalStatus)
+  );
+  const incompleteSettlements = mergedHarvests.records.filter(
+    (r) => r.operationalStatus === 'APPROVED' && Number(r.acceptedWeightKg ?? r.weightKg ?? 0) <= 0
+  );
 
   // Authoritative net ledger balance for this culture (no double counting of Harvest recovery)
   let ledgerDebitPaise = 0;
@@ -155,18 +142,24 @@ export function computeCultureFinancialSnapshot(params: {
       ? Math.max(0, ledgerDebitPaise - ledgerCreditPaise)
       : Math.max(
           0,
-          totalPurchasesPaise - totalAllPaymentsPaise - totalReturnsCreditPaise - confirmedHarvestRecoveryPaise
+          totalPurchasesPaise - totalAllPaymentsPaise - totalReturnsCreditPaise - hSum.confirmedRecoveryPaise
         );
 
-  const harvestCount = activeSettlements.length + unlinkedDrafts.length;
-  const totalHarvestValuePaise = confirmedHarvestValuePaise + draftHarvestValuePaise;
+  const harvestCount = hSum.totalCount;
+  const confirmedHarvestValuePaise = hSum.confirmedValuePaise;
+  const approvedHarvestValuePaise = hSum.approvedValuePaise;
+  const draftHarvestValuePaise = hSum.draftValuePaise;
+  const totalHarvestValuePaise = hSum.totalValuePaise;
   const closureBlockers: string[] = [];
   if (culture.status !== 'active') {
     closureBlockers.push(`Culture is currently "${culture.status}".`);
   }
-  if (incompleteOperationalDrafts.length > 0) {
+  if (incompleteOperational.length > 0) {
     closureBlockers.push(
-      `${incompleteOperationalDrafts.length} incomplete field harvest draft(s) must be converted or cancelled before closing this culture.`
+      `${incompleteOperational.length} operational harvest(s) remain incomplete, under review, or pending correction (${incompleteOperational
+        .slice(0, 3)
+        .map((r) => `${r.harvestReference} [${r.operationalStatus}]`)
+        .join(', ')}). Approve or cancel before closing.`
     );
   }
   if (incompleteSettlements.length > 0) {
@@ -187,24 +180,36 @@ export function computeCultureFinancialSnapshot(params: {
     harvestCount,
     parcelHarvestCount,
     finalHarvestCount,
-    confirmedHarvestCount,
-    draftHarvestCount,
+    upcomingHarvestCount: hSum.upcomingCount,
+    inProgressHarvestCount: hSum.inProgressCount,
+    pendingHarvestReviewsCount: hSum.pendingReviewCount + hSum.correctionRequiredCount,
+    pendingReviewCount: hSum.pendingReviewCount,
+    correctionRequiredHarvestCount: hSum.correctionRequiredCount,
+    approvedParcelHarvestCount: hSum.approvedParcelCount,
+    approvedFinalHarvestCount: hSum.approvedFinalCount,
+    approvedHarvestCount: hSum.approvedCount,
+    cancelledHarvestCount: hSum.cancelledCount,
+    confirmedHarvestCount: hSum.confirmedCount,
+    draftHarvestCount: hSum.draftCount,
+    totalConfirmedWeightKg: hSum.totalConfirmedWeightKg,
+    approvedHarvestValuePaise,
+    submittedHarvestValuePaise: hSum.submittedValuePaise,
+    estimatedHarvestValuePaise: hSum.estimatedValuePaise,
     confirmedHarvestValuePaise,
     draftHarvestValuePaise,
     totalHarvestValuePaise,
-    confirmedHarvestRecoveryPaise,
-    proposedHarvestRecoveryPaise,
-    harvestIncludedInLedger: harvestLedgerCreditPaise > 0 || confirmedHarvestRecoveryPaise > 0,
+    confirmedHarvestRecoveryPaise: hSum.confirmedRecoveryPaise,
+    proposedHarvestRecoveryPaise: hSum.proposedRecoveryPaise,
+    harvestIncludedInLedger: harvestLedgerCreditPaise > 0 || hSum.confirmedRecoveryPaise > 0,
     outstandingCreditPaise,
     farmerOutstandingCreditPaise: farmerOutstandingPaise,
-    pendingHarvestReviewsCount,
     pendingBuyerPaymentsCount,
     pendingBuyerPaymentsGrossPaise,
     ...(financial
       ? { pendingBuyerPaymentsPaise: pendingBuyerPaymentsKakatiyaPaise }
       : { pendingBuyerPaymentsRestricted: true }),
-    incompleteOperationalDraftsCount: incompleteOperationalDrafts.length,
-    incompleteOperationalDraftIds: incompleteOperationalDrafts.map((d) => String(d._id)),
+    incompleteOperationalDraftsCount: incompleteOperational.length,
+    incompleteOperationalDraftIds: incompleteOperational.map((d) => String(d._id)),
     closureReady: closureBlockers.length === 0,
     closureBlockers,
   };
@@ -422,7 +427,10 @@ export async function getCultureDetailsFull(cultureId: string, userRole?: string
       .populate('buyerId', 'buyerCode buyerName companyName mobileNumber location isActive')
       .sort({ harvestDate: -1, createdAt: -1 })
       .lean(),
-    HarvestDraft.find({ cultureId: culture._id }).sort({ date: -1, createdAt: -1 }).lean(),
+    HarvestDraft.find({ cultureId: culture._id })
+      .populate('buyerId', 'buyerCode buyerName companyName mobileNumber location isActive')
+      .sort({ date: -1, createdAt: -1 })
+      .lean(),
     LedgerEntry.find({ cultureId: culture._id }).sort({ entryDate: 1, createdAt: 1 }).lean(),
     AuditLog.find({ documentId: culture._id }).sort({ createdAt: -1 }).limit(100).lean(),
   ]);
@@ -507,6 +515,12 @@ export async function getCultureDetailsFull(cultureId: string, userRole?: string
     };
   });
 
+  const mergedCultureHarvests = mergeCanonicalHarvestRecords({
+    settlements: settlements as any[],
+    drafts: drafts as any[],
+    userRole,
+  });
+
   return {
     culture: {
       ...culture,
@@ -518,6 +532,8 @@ export async function getCultureDetailsFull(cultureId: string, userRole?: string
       productRows,
     },
     harvests: {
+      records: mergedCultureHarvests.records,
+      summary: mergedCultureHarvests.summary,
       settlements: serializeHarvestSettlements(settlements as any[], userRole),
       drafts,
     },
@@ -555,19 +571,22 @@ export async function completeCultureSafely(params: {
     }
 
     if (isModelQueryable(HarvestDraft)) {
-      const incompleteDrafts: any[] = await HarvestDraft.find({
+      const candidateDrafts: any[] = await HarvestDraft.find({
         cultureId: culture._id,
-        status: 'draft',
-        settlementId: { $exists: false },
+        status: { $nin: ['settled', 'cancelled'] },
       })
-        .select('_id date weightKg farmerName')
+        .select('_id harvestReference operationalStatus status settlementId date weightKg farmerName')
         .session(session)
         .lean();
+      const incompleteDrafts = candidateDrafts.filter((d) => {
+        const opStatus = resolveDraftOperationalStatus(d);
+        return ['CREATED', 'IN_PROGRESS', 'SUBMITTED_FOR_REVIEW', 'CORRECTION_REQUIRED'].includes(opStatus);
+      });
       if (incompleteDrafts.length > 0) {
         throw new ErpError(
           409,
           'INCOMPLETE_HARVESTS_EXIST',
-          `Cannot complete culture ${culture.cultureId}: ${incompleteDrafts.length} incomplete operational harvest draft(s) must be converted or cancelled first.`
+          `Cannot complete culture ${culture.cultureId}: ${incompleteDrafts.length} incomplete or unapproved operational harvest(s) must be approved or cancelled first.`
         );
       }
     }

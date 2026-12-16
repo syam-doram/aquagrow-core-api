@@ -627,7 +627,9 @@ export async function createHarvestSettlement(params: CreateHarvestSettlementPar
         ? 'external_farmer_buyer'
         : 'legacy_manual';
 
-    const settlementNumber = await nextSequenceNumber('HARV', { tenantId, dateScope: 'day', session });
+    const settlementNumber =
+      cleanOptionalText(draft?.harvestReference) ||
+      (await nextSequenceNumber('HARV', { tenantId, dateScope: 'day', session }));
     const status = params.settleImmediately ? 'settled' : 'draft';
     const paymentMethodResolved =
       params.payoutMethod || (params.settleImmediately && calc.netPayableToFarmerPaise === 0 ? 'Credit Adjustment' : 'Pending');
@@ -646,6 +648,7 @@ export async function createHarvestSettlement(params: CreateHarvestSettlementPar
           tenantId,
           settlementNumber,
           settlementType,
+          operationalStatus: 'APPROVED',
           ...(isPhase2Flow
             ? {
                 harvestArrangementType: arrangementType,
@@ -748,6 +751,13 @@ export async function createHarvestSettlement(params: CreateHarvestSettlementPar
       });
     } else if (draft) {
       draft.settlementId = settlement._id;
+      draft.harvestReference = settlement.settlementNumber;
+      draft.operationalStatus = 'APPROVED';
+      draft.status = 'reviewed';
+      draft.reviewedBy = params.createdBy;
+      draft.approvedBy = params.createdBy;
+      draft.approvedByName = params.createdByName || params.createdBy;
+      draft.approvedAt = new Date();
       await draft.save({ session });
     }
 

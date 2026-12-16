@@ -5,26 +5,248 @@
  */
 import express from 'express';
 import mongoose from 'mongoose';
-import { HarvestDraft } from '../db.js';
+import { AdminUser as CoreAdminUser, HarvestDraft } from '../db.js';
+import { AdminUser as StaffUser } from '../models/adminUser.js';
 import { Buyer } from '../models/buyer.js';
 import { ShopCulture } from '../models/culture.js';
 import { HarvestSettlement } from '../models/harvestSettlement.js';
-import { authenticate, requireAnyAdmin, requirePermission } from '../middleware/auth.js';
+import { authenticate, requireAnyAdmin, requireAnyPermission, requirePermission } from '../middleware/auth.js';
 import { requireShopFarmer } from '../services/farmerCreditService.js';
 import {
   approveAndSettleHarvest,
   createHarvestSettlement,
   recalculateHarvestDraft,
 } from '../services/harvestSettlementService.js';
+import {
+  applyPostApprovalOperationalCorrection,
+  approveOperationalHarvest,
+  assignOperationalHarvestStaff,
+  cancelOperationalHarvest,
+  createInitialOperationalHarvest,
+  getOperationalHarvestById,
+  listOperationalHarvests,
+  requestOperationalHarvestCorrection,
+  saveOperationalHarvestProgress,
+  startOperationalHarvest,
+  submitOperationalHarvestForReview,
+} from '../services/harvestOperationalService.js';
 import { sendErpError } from '../services/erpErrors.js';
 import {
   isFinancialAuthorized,
   serializeHarvestSettlement,
   serializeHarvestSettlements,
+  serializeOperationalHarvest,
 } from '../utils/serializer.js';
 
 const router = express.Router();
 router.use(authenticate);
+
+// ── Stage C/D/E Operational Harvest Lifecycle Subroutes (MUST precede /:id) ───
+
+router.get('/operations/assignable-staff', requireAnyPermission('harvests:view', 'harvests:create', 'harvests:assign'), async (_req: any, res) => {
+  try {
+    const [staffUsers, adminUsers] = await Promise.all([
+      StaffUser.find({ active: { $ne: false } }).select('_id name role').sort({ name: 1 }).lean(),
+      CoreAdminUser.find({
+        isActive: { $ne: false },
+        role: { $in: ['owner', 'super_admin', 'admin', 'operations_admin', 'sales_admin', 'inventory_admin'] },
+      })
+        .select('_id name role')
+        .sort({ name: 1 })
+        .lean(),
+    ]);
+    const list = [
+      ...(staffUsers as any[]).map((u) => ({ _id: String(u._id), name: u.name, role: u.role, userType: 'staff' })),
+      ...(adminUsers as any[]).map((u) => ({ _id: String(u._id), name: u.name, role: u.role, userType: 'admin' })),
+    ];
+    res.json({ staff: list });
+  } catch (err) {
+    sendErpError(res, err, '[harvests/operations assignable-staff]');
+  }
+});
+
+router.get('/operations', requirePermission('harvests:view'), async (req: any, res) => {
+  try {
+    const result = await listOperationalHarvests({
+      statusGroup: req.query.statusGroup ? String(req.query.statusGroup) : undefined,
+      operationalStatus: req.query.operationalStatus ? String(req.query.operationalStatus) : undefined,
+      farmerId: req.query.farmerId ? String(req.query.farmerId) : undefined,
+      cultureId: req.query.cultureId ? String(req.query.cultureId) : undefined,
+      settlementType: req.query.settlementType ? String(req.query.settlementType) : undefined,
+      assignedStaffId: req.query.assignedStaffId ? String(req.query.assignedStaffId) : undefined,
+      harvestReference: req.query.harvestReference ? String(req.query.harvestReference) : undefined,
+      from: req.query.from ? String(req.query.from) : undefined,
+      to: req.query.to ? String(req.query.to) : undefined,
+      q: req.query.q ? String(req.query.q) : undefined,
+      userRole: req.user?.role,
+    });
+    res.json(result);
+  } catch (err) {
+    sendErpError(res, err, '[harvests/operations GET]');
+  }
+});
+
+router.get('/operations/:id', requirePermission('harvests:view'), async (req: any, res) => {
+  try {
+    const detail = await getOperationalHarvestById(req.params.id, req.user?.role);
+    res.json(detail);
+  } catch (err) {
+    sendErpError(res, err, '[harvests/operations GET/:id]');
+  }
+});
+
+router.post('/operations', requireAnyPermission('harvests:create', 'harvests:submit'), async (req: any, res) => {
+  try {
+    const result = await createInitialOperationalHarvest({
+      tenantId: req.user?.tenantId || 'shop',
+      ...req.body,
+      idempotencyKey: req.body?.idempotencyKey || req.headers['idempotency-key'],
+      actorId: req.user.id,
+      actorName: req.user?.name || req.user?.email || req.user.id,
+      actorRole: req.user?.role,
+    });
+    res.status(result._idempotent ? 200 : 201).json(serializeOperationalHarvest(result.harvest, req.user?.role));
+  } catch (err) {
+    sendErpError(res, err, '[harvests/operations POST]');
+  }
+});
+
+router.post('/operations/:id/start', requirePermission('harvests:update'), async (req: any, res) => {
+  try {
+    const result = await startOperationalHarvest({
+      harvestId: req.params.id,
+      actualStartDateTime: req.body?.actualStartDateTime,
+      harvestLocation: req.body?.harvestLocation,
+      notes: req.body?.notes,
+      actorId: req.user.id,
+      actorName: req.user?.name || req.user?.email || req.user.id,
+      actorRole: req.user?.role,
+    });
+    res.json(serializeOperationalHarvest(result.harvest, req.user?.role));
+  } catch (err) {
+    sendErpError(res, err, '[harvests/operations start]');
+  }
+});
+
+router.put('/operations/:id/progress', requirePermission('harvests:update'), async (req: any, res) => {
+  try {
+    const result = await saveOperationalHarvestProgress({
+      harvestId: req.params.id,
+      payload: req.body,
+      actorId: req.user.id,
+      actorName: req.user?.name || req.user?.email || req.user.id,
+      actorRole: req.user?.role,
+    });
+    res.json(serializeOperationalHarvest(result.harvest, req.user?.role));
+  } catch (err) {
+    sendErpError(res, err, '[harvests/operations progress PUT]');
+  }
+});
+
+router.post('/operations/:id/assign', requirePermission('harvests:assign'), async (req: any, res) => {
+  try {
+    const result = await assignOperationalHarvestStaff({
+      harvestId: req.params.id,
+      assignedStaffId: req.body?.assignedStaffId,
+      reason: req.body?.reason,
+      actorId: req.user.id,
+      actorName: req.user?.name || req.user?.email || req.user.id,
+      actorRole: req.user?.role,
+    });
+    res.json(serializeOperationalHarvest(result.harvest, req.user?.role));
+  } catch (err) {
+    sendErpError(res, err, '[harvests/operations assign]');
+  }
+});
+
+router.post('/operations/:id/submit', requireAnyPermission('harvests:submit', 'harvests:update'), async (req: any, res) => {
+  try {
+    const result = await submitOperationalHarvestForReview({
+      harvestId: req.params.id,
+      payload: req.body,
+      actorId: req.user.id,
+      actorName: req.user?.name || req.user?.email || req.user.id,
+      actorRole: req.user?.role,
+    });
+    res.json(serializeOperationalHarvest(result.harvest, req.user?.role));
+  } catch (err) {
+    sendErpError(res, err, '[harvests/operations submit]');
+  }
+});
+
+router.post('/operations/:id/request-correction', requireAnyPermission('harvests:review', 'harvests:approve'), async (req: any, res) => {
+  try {
+    const result = await requestOperationalHarvestCorrection({
+      harvestId: req.params.id,
+      reason: req.body?.reason,
+      actorId: req.user.id,
+      actorName: req.user?.name || req.user?.email || req.user.id,
+      actorRole: req.user?.role,
+    });
+    res.json(serializeOperationalHarvest(result.harvest, req.user?.role));
+  } catch (err) {
+    sendErpError(res, err, '[harvests/operations request-correction]');
+  }
+});
+
+router.post('/operations/:id/approve', requirePermission('harvests:approve'), async (req: any, res) => {
+  try {
+    const result = await approveOperationalHarvest({
+      harvestId: req.params.id,
+      approvalNotes: req.body?.approvalNotes,
+      proposedCreditRecovery: req.body?.proposedCreditRecovery,
+      proposedCreditRecoveryPaise: req.body?.proposedCreditRecoveryPaise,
+      paymentArrangement: req.body?.paymentArrangement,
+      actorId: req.user.id,
+      actorName: req.user?.name || req.user?.email || req.user.id,
+      actorRole: req.user?.role,
+    });
+    res.json({
+      harvest: serializeOperationalHarvest(result.harvest, req.user?.role),
+      settlement: result.settlement ? serializeHarvestSettlement(result.settlement, req.user?.role) : null,
+    });
+  } catch (err) {
+    sendErpError(res, err, '[harvests/operations approve]');
+  }
+});
+
+router.post('/operations/:id/post-approval-correction', requireAnyAdmin, requirePermission('harvests:approve'), async (req: any, res) => {
+  try {
+    const result = await applyPostApprovalOperationalCorrection({
+      harvestId: req.params.id,
+      reason: req.body?.reason,
+      payload: req.body,
+      actorId: req.user.id,
+      actorName: req.user?.name || req.user?.email || req.user.id,
+      actorRole: req.user?.role,
+    });
+    res.json({
+      harvest: serializeOperationalHarvest(result.harvest, req.user?.role),
+      settlement: result.settlement ? serializeHarvestSettlement(result.settlement, req.user?.role) : null,
+    });
+  } catch (err) {
+    sendErpError(res, err, '[harvests/operations post-approval-correction]');
+  }
+});
+
+router.post('/operations/:id/cancel', requirePermission('harvests:cancel'), async (req: any, res) => {
+  try {
+    const result = await cancelOperationalHarvest({
+      harvestId: req.params.id,
+      reason: req.body?.reason,
+      allowApprovedCancel: Boolean(req.userPermissions?.has('harvests:approve')),
+      actorId: req.user.id,
+      actorName: req.user?.name || req.user?.email || req.user.id,
+      actorRole: req.user?.role,
+    });
+    res.json({
+      harvest: serializeOperationalHarvest(result.harvest, req.user?.role),
+      settlement: result.settlement ? serializeHarvestSettlement(result.settlement, req.user?.role) : null,
+    });
+  } catch (err) {
+    sendErpError(res, err, '[harvests/operations cancel]');
+  }
+});
 
 // ── Harvest Settlement Subroutes (MUST precede /:id) ──────────────────────────
 router.get('/settlements', requireAnyAdmin, requirePermission('harvests:review'), async (req: any, res) => {
@@ -243,150 +465,24 @@ router.put('/settlements/:id/approve', requireAnyAdmin, requirePermission('harve
   }
 });
 
-// ── POST / — staff submits harvest draft (pondId & optional external/registered buyer) ────
-router.post('/', requirePermission('harvests:submit'), async (req: any, res) => {
+// ── POST / — staff submits harvest draft OR Stage 1 initial entry (pondId optional) ────
+router.post('/', requireAnyPermission('harvests:submit', 'harvests:create'), async (req: any, res) => {
   try {
-    const {
-      farmerId,
-      farmerName,
-      pondId,
-      cultureId,
-      buyerId,
-      harvestArrangementType,
-      externalBuyerName,
-      externalBuyerMobile,
-      externalBuyerCompany,
-      externalBuyerLocation,
-      paymentArrangement,
-      settlementType,
-      weightKg,
-      date,
-      notes,
-    } = req.body;
-
-    if (!farmerId) return res.status(400).json({ error: 'farmerId is required' });
-    if (weightKg == null || Number(weightKg) <= 0) {
+    const isInitialMode = req.body?.mode === 'initial';
+    if (!isInitialMode && (req.body?.weightKg == null || Number(req.body.weightKg) <= 0)) {
       return res.status(400).json({ error: 'weightKg must be a positive number' });
     }
-
-    if (
-      harvestArrangementType &&
-      !['KAKATIYA_ARRANGED', 'FARMER_ARRANGED'].includes(String(harvestArrangementType))
-    ) {
-      return res.status(400).json({
-        error: 'harvestArrangementType must be KAKATIYA_ARRANGED or FARMER_ARRANGED',
-        code: 'INVALID_HARVEST_ARRANGEMENT',
-      });
-    }
-    if (
-      paymentArrangement &&
-      !['FULL_VIA_KAKATIYA', 'CREDIT_RECOVERY_ONLY', 'DIRECT_TO_FARMER'].includes(String(paymentArrangement))
-    ) {
-      return res.status(400).json({
-        error: 'Invalid paymentArrangement value',
-        code: 'INVALID_PAYMENT_ARRANGEMENT',
-      });
-    }
-
-    const arrangement: 'KAKATIYA_ARRANGED' | 'FARMER_ARRANGED' | undefined =
-      harvestArrangementType === 'KAKATIYA_ARRANGED' || harvestArrangementType === 'FARMER_ARRANGED'
-        ? harvestArrangementType
-        : buyerId
-          ? 'KAKATIYA_ARRANGED'
-          : externalBuyerName
-            ? 'FARMER_ARRANGED'
-            : undefined;
-
-    if (arrangement === 'KAKATIYA_ARRANGED' && !buyerId) {
-      return res.status(400).json({
-        error: 'Registered buyer selection is required for Kakatiya-arranged harvests.',
-        code: 'BUYER_REQUIRED',
-      });
-    }
-    if (arrangement === 'FARMER_ARRANGED' && !buyerId && !String(externalBuyerName || '').trim()) {
-      return res.status(400).json({
-        error: 'Select a registered buyer or enter the external buyer name.',
-        code: 'EXTERNAL_BUYER_REQUIRED',
-      });
-    }
-
-    const farmer = await requireShopFarmer(farmerId);
-
-    if (cultureId) {
-      if (!mongoose.Types.ObjectId.isValid(String(cultureId))) {
-        return res.status(400).json({ error: 'Invalid cultureId format', code: 'INVALID_CULTURE_ID' });
-      }
-      const culture: any = await ShopCulture.findById(cultureId).select('_id farmerId cultureId status').lean();
-      if (!culture) {
-        return res.status(404).json({ error: 'Shop culture cycle not found', code: 'CULTURE_NOT_FOUND' });
-      }
-      if (String(culture.farmerId) !== String(farmer._id)) {
-        return res.status(400).json({ error: 'Selected culture cycle does not belong to farmer', code: 'CULTURE_FARMER_MISMATCH' });
-      }
-      if (['closed', 'completed', 'cancelled'].includes(culture.status)) {
-        return res.status(409).json({
-          error: `Culture cycle ${culture.cultureId} is ${culture.status} and cannot accept new harvest entries.`,
-          code: 'CULTURE_CLOSED',
-        });
-      }
-    }
-
-    let buyerDoc: any = null;
-    if (buyerId) {
-      if (!mongoose.Types.ObjectId.isValid(String(buyerId))) {
-        return res.status(400).json({ error: 'Invalid buyerId format', code: 'INVALID_BUYER_ID' });
-      }
-      buyerDoc = await Buyer.findById(buyerId).select('_id buyerCode buyerName companyName mobileNumber location isActive').lean();
-      if (!buyerDoc) {
-        return res.status(404).json({ error: 'Registered buyer not found', code: 'BUYER_NOT_FOUND' });
-      }
-      if (buyerDoc.isActive === false) {
-        return res.status(422).json({ error: 'Inactive buyer cannot be selected for new harvest drafts', code: 'BUYER_INACTIVE' });
-      }
-    }
-
-    const cleanExtName = !buyerDoc && externalBuyerName ? String(externalBuyerName).trim() : undefined;
-    const cleanExtMobile = !buyerDoc && externalBuyerMobile ? String(externalBuyerMobile).trim() : undefined;
-    const cleanExtCompany = !buyerDoc && externalBuyerCompany ? String(externalBuyerCompany).trim() : undefined;
-    const cleanExtLocation = !buyerDoc && externalBuyerLocation ? String(externalBuyerLocation).trim() : undefined;
-
-    const draft = await HarvestDraft.create({
+    const result = await createInitialOperationalHarvest({
       tenantId: req.user.tenantId || 'shop',
-      farmerId: String(farmer._id),
-      farmerName: farmerName ?? farmer.name ?? '',
-      ...(pondId ? { pondId: String(pondId).trim() } : {}),
-      ...(cultureId ? { cultureId } : {}),
-      settlementType: settlementType === 'final' ? 'final' : 'partial',
-      ...(arrangement ? { harvestArrangementType: arrangement } : {}),
-      ...(paymentArrangement ? { paymentArrangement } : {}),
-      buyerSource: buyerDoc ? 'registered_master' : cleanExtName ? 'external_farmer_buyer' : 'legacy_manual',
-      ...(buyerDoc
-        ? {
-            buyerId: buyerDoc._id,
-            buyerCodeSnapshot: buyerDoc.buyerCode,
-            buyerName: buyerDoc.buyerName,
-            buyerPhone: buyerDoc.mobileNumber,
-            buyerCompanyNameSnapshot: buyerDoc.companyName,
-            buyerLocationSnapshot: buyerDoc.location,
-          }
-        : cleanExtName
-          ? {
-              externalBuyerName: cleanExtName,
-              buyerName: cleanExtName,
-              ...(cleanExtMobile ? { externalBuyerMobile: cleanExtMobile, buyerPhone: cleanExtMobile } : {}),
-              ...(cleanExtCompany ? { externalBuyerCompany: cleanExtCompany, buyerCompanyNameSnapshot: cleanExtCompany } : {}),
-              ...(cleanExtLocation ? { externalBuyerLocation: cleanExtLocation, buyerLocationSnapshot: cleanExtLocation } : {}),
-            }
-          : {}),
-      weightKg: Number(weightKg),
-      date: date ? new Date(date) : new Date(),
-      notes: notes ?? '',
-      status: 'draft',
-      submittedBy: req.user.id,
-      submittedByName: req.user.name ?? req.user.email ?? '',
+      ...req.body,
+      plannedHarvestDate: req.body?.plannedHarvestDate || req.body?.date,
+      legacyImmediateSubmit: !isInitialMode,
+      idempotencyKey: req.body?.idempotencyKey || req.headers['idempotency-key'],
+      actorId: req.user.id,
+      actorName: req.user?.name || req.user?.email || req.user.id,
+      actorRole: req.user?.role,
     });
-
-    res.status(201).json(draft);
+    res.status(result._idempotent ? 200 : 201).json(serializeOperationalHarvest(result.harvest, req.user?.role));
   } catch (err) {
     sendErpError(res, err, '[harvests POST]');
   }
@@ -427,11 +523,19 @@ router.put('/:id/review', requireAnyAdmin, requirePermission('harvests:review'),
     const { reviewNotes, status, cultureId } = req.body;
     const allowedStatus = ['draft', 'reviewed', 'settled', 'cancelled'];
     const newStatus = allowedStatus.includes(status) ? status : 'reviewed';
+    const nextOpStatus =
+      newStatus === 'cancelled'
+        ? 'CANCELLED'
+        : newStatus === 'reviewed' || newStatus === 'settled'
+          ? 'APPROVED'
+          : undefined;
 
     const draft = await HarvestDraft.findByIdAndUpdate(
       req.params.id,
       {
         status: newStatus,
+        ...(nextOpStatus ? { operationalStatus: nextOpStatus } : {}),
+        ...(newStatus === 'cancelled' ? { cancellationReason: reviewNotes || 'Cancelled on review', cancelledBy: req.user.id, cancelledAt: new Date() } : {}),
         reviewedBy: req.user.id,
         reviewNotes: reviewNotes ?? '',
         ...(cultureId ? { cultureId } : {}),

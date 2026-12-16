@@ -1,6 +1,7 @@
 import { AdminUser } from '../models/adminUser.js';
 import bcrypt from 'bcryptjs';
 import { ROLES } from '../constants/roles.js';
+import { resolveRolePermissions } from '../middleware/auth.js';
 import { signAccess, signRefresh, saveRefreshToken } from '../utils/auth.js';
 
 // Helper to hash passwords
@@ -48,7 +49,12 @@ export const staffLogin = async (req: any, res: any) => {
     await saveRefreshToken(id, refresh);
 
     const { password: _, ...safeUser } = user.toObject();
-    return res.json({ user: safeUser, access_token: access, refresh_token: refresh });
+    const resolvedPermissions = Array.from(await resolveRolePermissions(user.role, user.permissions));
+    return res.json({
+      user: { ...safeUser, permissions: resolvedPermissions },
+      access_token: access,
+      refresh_token: refresh,
+    });
   } catch (e: any) {
     console.error('[staffLogin]', e);
     res.status(500).json({ error: 'Server error' });
@@ -58,10 +64,11 @@ export const staffLogin = async (req: any, res: any) => {
 /** GET /api/staff/me — return current staff user from JWT */
 export const getStaffMe = async (req: any, res: any) => {
   try {
-    const user = await AdminUser.findById(req.user.id).select('-password');
+    const user: any = await AdminUser.findById(req.user.id).select('-password').lean();
     if (!user) return res.status(404).json({ error: 'User not found' });
     if (!user.active) return res.status(403).json({ error: 'Account deactivated' });
-    res.json(user);
+    const resolvedPermissions = Array.from(await resolveRolePermissions(user.role, user.permissions));
+    res.json({ ...user, permissions: resolvedPermissions });
   } catch (e: any) {
     res.status(500).json({ error: 'Server error' });
   }

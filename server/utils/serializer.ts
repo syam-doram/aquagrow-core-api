@@ -745,3 +745,25 @@ export function serializeHarvestSettlement(settlement: any, userRole?: string): 
 export function serializeHarvestSettlements(settlements: any[], userRole?: string): any[] {
   return settlements.map((s) => serializeHarvestSettlement(s, userRole));
 }
+
+export function serializeOperationalHarvest(record: any, userRole?: string): any {
+  if (!record) return null;
+  const doc = serializeHarvestSettlement(record, userRole);
+  const financial = isFinancialAuthorized(userRole);
+  if (doc.farmerId && typeof doc.farmerId === 'object') {
+    const f = { ...doc.farmerId };
+    if (!financial) {
+      delete f.notes;
+      delete f.totalCredit;
+      delete f.totalCreditPaise;
+      delete f.creditLimit;
+      delete f.creditLimitPaise;
+    }
+    doc.farmerId = f;
+  }
+  return doc;
+}
+
+export function serializeOperationalHarvests(records: any[], userRole?: string): any[] {
+  return records.map((r) => serializeOperationalHarvest(r, userRole));
+}

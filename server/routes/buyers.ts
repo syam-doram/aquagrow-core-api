@@ -7,8 +7,10 @@
  */
 import express from 'express';
 import mongoose from 'mongoose';
+import { HarvestDraft } from '../db.js';
 import { Buyer } from '../models/buyer.js';
 import { HarvestSettlement } from '../models/harvestSettlement.js';
+import { mergeCanonicalHarvestRecords } from '../services/harvestOperationalService.js';
 import { AuditLog, logAudit } from '../utils/auditLog.js';
 import {
   authenticate,
@@ -21,7 +23,6 @@ import {
   isFinancialAuthorized,
   serializeBuyer,
   serializeBuyers,
-  serializeHarvestSettlements,
 } from '../utils/serializer.js';
 import {
   allocateUniqueBuyerCode,
@@ -178,21 +179,37 @@ router.get(
         return res.status(404).json({ error: 'Buyer not found', code: 'BUYER_NOT_FOUND' });
       }
 
-      const rows = await HarvestSettlement.find({ buyerId: buyer._id })
-        .populate('farmerId', 'name farmerCode phoneNumber')
-        .populate('cultureId', 'cultureId cropType status')
-        .sort({ harvestDate: -1, createdAt: -1 })
-        .limit(Math.min(500, Math.max(1, Number(req.query.limit) || 200)))
-        .lean();
+      const draftQueryable =
+        mongoose.connection.readyState === 1 || Boolean((HarvestDraft as any)?.find?.mock);
+      const [rows, draftRows] = await Promise.all([
+        HarvestSettlement.find({ buyerId: buyer._id })
+          .populate('farmerId', 'name farmerCode phoneNumber')
+          .populate('cultureId', 'cultureId cropType status')
+          .sort({ harvestDate: -1, createdAt: -1 })
+          .limit(Math.min(500, Math.max(1, Number(req.query.limit) || 200)))
+          .lean(),
+        draftQueryable
+          ? HarvestDraft.find({ buyerId: buyer._id })
+              .populate('cultureId', 'cultureId cropType status')
+              .sort({ date: -1, createdAt: -1 })
+              .limit(Math.min(500, Math.max(1, Number(req.query.limit) || 200)))
+              .lean()
+          : Promise.resolve([]),
+      ]);
 
-      const items = serializeHarvestSettlements(rows, req.user?.role);
+      const merged = mergeCanonicalHarvestRecords({
+        settlements: rows as any[],
+        drafts: draftRows as any[],
+        userRole: req.user?.role,
+      });
 
       res.json({
         buyerId: String(buyer._id),
         buyerCode: buyer.buyerCode,
         buyerName: buyer.buyerName,
-        total: items.length,
-        items,
+        total: merged.records.length,
+        items: merged.records,
+        summary: merged.summary,
       });
     } catch (err) {
       sendErpError(res, err, '[buyers harvests GET]');
