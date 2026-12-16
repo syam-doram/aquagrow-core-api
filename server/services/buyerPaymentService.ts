@@ -17,7 +17,7 @@ import { Buyer } from '../models/buyer.js';
 import { BuyerPayment } from '../models/buyerPayment.js';
 import { HarvestSettlement } from '../models/harvestSettlement.js';
 import { AuditLog, logAudit } from '../utils/auditLog.js';
-import { fromPaise, toPaise } from '../utils/currency.js';
+import { fromPaise, toPaise } from '../utils/money.js';
 import { isFinancialAuthorized, serializeBuyerPayment, serializeBuyerPayments } from '../utils/serializer.js';
 import { withTransaction } from '../utils/transaction.js';
 import { ErpError } from './erpErrors.js';
@@ -373,7 +373,7 @@ export async function recalculateHarvestPaymentRollups(params: {
     const anyPaid = allocs.some((a: any) => a.buyerPaymentStatus === 'PAID' || a.buyerPaymentStatus === 'PARTIALLY_PAID');
     doc.buyerPaymentStatus = allPaid ? 'PAID' : anyPaid ? 'PARTIALLY_PAID' : 'UNPAID';
 
-    await doc.save({ session: params.session });
+    await doc.save({ session: params.session, validateModifiedOnly: true });
   };
 
   for (const s of settlements) {
@@ -1406,7 +1406,7 @@ export async function listBuyerPaymentReceivables(params: {
   const rows: any[] = [];
 
   for (const s of settlements as any[]) {
-    const harvRef = s.settlementNumber || '';
+    const harvRef = s.settlementNumber || s.harvestReference || '';
     if (refFilter && !harvRef.toUpperCase().includes(refFilter)) continue;
 
     const allocs = extractCanonicalBuyerAllocations(s);

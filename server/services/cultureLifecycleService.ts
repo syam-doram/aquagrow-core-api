@@ -2,12 +2,13 @@ import mongoose from 'mongoose';
 import { HarvestDraft, Invoice, LedgerEntry, Payment } from '../db.js';
 import { ShopCulture } from '../models/culture.js';
 import { HarvestSettlement } from '../models/harvestSettlement.js';
+import { BuyerPayment } from '../models/buyerPayment.js';
 import { SaleReturn } from '../models/saleReturn.js';
 import { ShopFarmer } from '../models/shopFarmer.js';
 import { AuditLog } from '../utils/auditLog.js';
 import { logAudit } from '../utils/auditLog.js';
 import { fromPaise, toPaise } from '../utils/money.js';
-import { isFinancialAuthorized, serializeHarvestSettlements, serializeInvoices } from '../utils/serializer.js';
+import { isFinancialAuthorized, serializeBuyerPayments, serializeHarvestSettlements, serializeInvoices } from '../utils/serializer.js';
 import { withTransaction } from '../utils/transaction.js';
 import { ErpError } from './erpErrors.js';
 import { getFarmerOutstandingPaise } from './farmerCreditService.js';
@@ -416,7 +417,7 @@ export async function getCultureDetailsFull(cultureId: string, userRole?: string
     .lean();
   if (!culture) throw new ErpError(404, 'CULTURE_NOT_FOUND', 'Culture cycle not found.');
 
-  const [invoices, payments, returns, settlements, drafts, ledgerEntries, audits] = await Promise.all([
+  const [invoices, payments, returns, settlements, drafts, ledgerEntries, audits, buyerPayments] = await Promise.all([
     Invoice.find({ cultureId: culture._id, status: { $ne: 'cancelled' } })
       .populate('items.productId', 'name code category brand company baseStockUnit')
       .sort({ createdAt: -1 })
@@ -435,6 +436,18 @@ export async function getCultureDetailsFull(cultureId: string, userRole?: string
       .lean(),
     LedgerEntry.find({ cultureId: culture._id }).sort({ entryDate: 1, createdAt: 1 }).lean(),
     AuditLog.find({ documentId: culture._id }).sort({ createdAt: -1 }).limit(100).lean(),
+    isModelQueryable(BuyerPayment)
+      ? BuyerPayment.find({
+          $or: [
+            { 'allocations.cultureId': culture._id },
+            { 'requestedAllocations.cultureId': culture._id },
+          ],
+        })
+          .populate('buyerId', 'buyerCode buyerName companyName mobileNumber location isActive')
+          .sort({ paymentDate: -1, createdAt: -1 })
+          .limit(200)
+          .lean()
+      : Promise.resolve([]),
   ]);
 
   const fObj = culture.farmerId && typeof culture.farmerId === 'object' ? culture.farmerId : null;
@@ -539,6 +552,7 @@ export async function getCultureDetailsFull(cultureId: string, userRole?: string
       settlements: serializeHarvestSettlements(settlements as any[], userRole),
       drafts,
     },
+    buyerPayments: serializeBuyerPayments(buyerPayments as any[], userRole),
     payments,
     returns,
     ledger: {

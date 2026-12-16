@@ -8,6 +8,7 @@ import { SequenceCounter } from '../models/sequenceCounter.js';
 import { ShopCulture } from '../models/culture.js';
 import { CompanyMaster } from '../models/companyMaster.js';
 import { HarvestSettlement } from '../models/harvestSettlement.js';
+import { BuyerPayment } from '../models/buyerPayment.js';
 import { SaleReturn } from '../models/saleReturn.js';
 import { HarvestDraft, LedgerEntry, Invoice, Payment } from '../db.js';
 import { AuditLog } from '../utils/auditLog.js';
@@ -21,6 +22,7 @@ import {
 } from '../middleware/auth.js';
 import {
   isFinancialAuthorized,
+  serializeBuyerPayments,
   serializeHarvestSettlements,
   serializeInvoices,
   serializeShopFarmer,
@@ -903,7 +905,7 @@ router.get('/:id/harvests', requirePermission('farmers:view'), async (req: any, 
     const farmer: any = await ShopFarmer.findById(req.params.id).select('_id name farmerCode').lean();
     if (!farmer) return res.status(404).json({ error: 'Farmer not found' });
 
-    const [settlements, drafts] = await Promise.all([
+    const [settlements, drafts, buyerPayments] = await Promise.all([
       HarvestSettlement.find({ farmerId: farmer._id })
         .populate('cultureId', 'cultureId cropType status')
         .populate('buyerId', 'buyerCode buyerName companyName mobileNumber location isActive')
@@ -918,6 +920,19 @@ router.get('/:id/harvests', requirePermission('farmers:view'), async (req: any, 
         .populate('buyerAllocations.buyerId', 'buyerCode buyerName companyName mobileNumber location isActive')
         .sort({ date: -1, createdAt: -1 })
         .lean(),
+      isModelQueryable(BuyerPayment)
+        ? BuyerPayment.find({
+            $or: [
+              { farmerId: farmer._id },
+              { 'allocations.farmerId': farmer._id },
+              { 'requestedAllocations.farmerId': farmer._id },
+            ],
+          })
+            .populate('buyerId', 'buyerCode buyerName companyName mobileNumber location isActive')
+            .sort({ paymentDate: -1, createdAt: -1 })
+            .limit(200)
+            .lean()
+        : Promise.resolve([]),
     ]);
 
     const merged = mergeCanonicalHarvestRecords({
@@ -926,6 +941,7 @@ router.get('/:id/harvests', requirePermission('farmers:view'), async (req: any, 
       userRole: req.user?.role,
     });
     const safeSettlements = serializeHarvestSettlements(settlements as any[], req.user?.role);
+    const safeBuyerPayments = serializeBuyerPayments(buyerPayments as any[], req.user?.role);
     const unlinkedDrafts = (drafts as any[]).filter((d) => !d.settlementId && d.status !== 'settled');
 
     res.json({
@@ -936,6 +952,7 @@ router.get('/:id/harvests', requirePermission('farmers:view'), async (req: any, 
       settlements: safeSettlements,
       drafts: unlinkedDrafts,
       summary: merged.summary,
+      buyerPayments: safeBuyerPayments,
     });
   } catch (err) {
     sendErpError(res, err, '[shopFarmers harvests GET]');

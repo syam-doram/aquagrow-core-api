@@ -797,7 +797,13 @@ export function serializeBuyerPayment(payment: any, userRole?: string): any {
   const doc = toPlainObject(payment);
   const financial = isFinancialAuthorized(userRole);
 
-  if (doc.buyerId && typeof doc.buyerId === 'object') {
+  const isPopulatedBuyer =
+    Boolean(doc.buyerId) &&
+    typeof doc.buyerId === 'object' &&
+    !doc.buyerId._bsontype &&
+    typeof doc.buyerId.toHexString !== 'function' &&
+    ('buyerName' in doc.buyerId || 'buyerCode' in doc.buyerId);
+  if (isPopulatedBuyer) {
     const cleanB: any = { ...doc.buyerId };
     delete cleanB.normalizedMobile;
     delete cleanB.normalizedAlternateMobile;
@@ -807,6 +813,8 @@ export function serializeBuyerPayment(payment: any, userRole?: string): any {
       delete cleanB.bankDetails;
     }
     doc.buyerId = cleanB;
+  } else if (doc.buyerId && typeof doc.buyerId === 'object') {
+    doc.buyerId = doc.buyerId._id ? String(doc.buyerId._id) : typeof doc.buyerId.toString === 'function' && !String(doc.buyerId).includes('[object') ? String(doc.buyerId) : undefined;
   }
 
   if (!financial) {
