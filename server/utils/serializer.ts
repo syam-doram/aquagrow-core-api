@@ -729,7 +729,12 @@ export function serializeHarvestSettlement(settlement: any, userRole?: string): 
     delete doc.buyerCommission;
     delete doc.totalBuyerObligationPaise;
     delete doc.totalBuyerObligation;
+    delete doc.combinedBuyerObligationPaise;
+    delete doc.combinedBuyerObligation;
+    delete doc.kakatiyaEarningsPaise;
+    delete doc.verifiedCommissionPaidPaise;
     delete doc.expectedBuyerPaymentToKakatiyaPaise;
+    delete doc.pendingKakatiyaReceivablePaise;
     delete doc.commissionOverridden;
     delete doc.commissionOverrideReason;
     delete doc.commissionAuthorizedBy;
@@ -739,9 +744,120 @@ export function serializeHarvestSettlement(settlement: any, userRole?: string): 
     doc.commissionRestricted = true;
   }
 
+  if (Array.isArray(doc.buyerAllocations)) {
+    doc.buyerAllocations = doc.buyerAllocations.map((alloc: any) => {
+      if (!alloc || typeof alloc !== 'object') return alloc;
+      const a: any = { ...alloc };
+      if (a.buyerId && typeof a.buyerId === 'object') {
+        const cleanB: any = { ...a.buyerId };
+        delete cleanB.normalizedMobile;
+        delete cleanB.normalizedAlternateMobile;
+        if (!financial) {
+          delete cleanB.defaultCommissionPercent;
+          delete cleanB.paymentDueDays;
+          delete cleanB.bankDetails;
+        }
+        a.buyerId = cleanB;
+      }
+      if (!financial) {
+        delete a.commissionApplicable;
+        delete a.commissionWaived;
+        delete a.defaultCommissionPercentSnapshot;
+        delete a.appliedCommissionPercent;
+        delete a.commissionOverridden;
+        delete a.commissionOverrideReason;
+        delete a.commissionAuthorizedBy;
+        delete a.commissionAuthorizedByName;
+        delete a.commissionOverriddenAt;
+        delete a.paymentDueDaysSnapshot;
+        delete a.buyerCommissionPaise;
+        delete a.buyerCommission;
+        delete a.totalBuyerObligationPaise;
+        delete a.totalBuyerObligation;
+        delete a.verifiedCommissionPaidPaise;
+        delete a.pendingTotalObligationPaise;
+        delete a.pendingKakatiyaReceivablePaise;
+        delete a.expectedBuyerPaymentToKakatiyaPaise;
+        a.commissionRestricted = true;
+      }
+      return a;
+    });
+  }
+
   return doc;
+}
+
+/**
+ * Serialize BuyerPayment with confidentiality for buyer commission allocations & bank credentials.
+ * Staff and non-financial roles never receive buyer bank details, commission percentages, or
+ * internal commission allocation breakdowns while retaining operational verification & tracking info.
+ */
+export function serializeBuyerPayment(payment: any, userRole?: string): any {
+  if (!payment) return null;
+  const doc = toPlainObject(payment);
+  const financial = isFinancialAuthorized(userRole);
+
+  if (doc.buyerId && typeof doc.buyerId === 'object') {
+    const cleanB: any = { ...doc.buyerId };
+    delete cleanB.normalizedMobile;
+    delete cleanB.normalizedAlternateMobile;
+    if (!financial) {
+      delete cleanB.defaultCommissionPercent;
+      delete cleanB.paymentDueDays;
+      delete cleanB.bankDetails;
+    }
+    doc.buyerId = cleanB;
+  }
+
+  if (!financial) {
+    delete doc.payerAccountRef;
+    delete doc.receivingAccountRef;
+    if (Array.isArray(doc.allocations)) {
+      doc.allocations = doc.allocations.map((a: any) => {
+        if (a?.purpose === 'BUYER_COMMISSION') {
+          return {
+            ...a,
+            purpose: 'APPROVED_FEE',
+            commissionRestricted: true,
+          };
+        }
+        return a;
+      });
+    }
+    if (Array.isArray(doc.requestedAllocations)) {
+      doc.requestedAllocations = doc.requestedAllocations.filter((a: any) => a?.purpose !== 'BUYER_COMMISSION');
+    }
+    doc.commissionRestricted = true;
+  }
+  return doc;
+}
+
+export function serializeBuyerPayments(payments: any[], userRole?: string): any[] {
+  return payments.map((p) => serializeBuyerPayment(p, userRole));
 }
 
 export function serializeHarvestSettlements(settlements: any[], userRole?: string): any[] {
   return settlements.map((s) => serializeHarvestSettlement(s, userRole));
+}
+
+export function serializeOperationalHarvest(record: any, userRole?: string): any {
+  if (!record) return null;
+  const doc = serializeHarvestSettlement(record, userRole);
+  const financial = isFinancialAuthorized(userRole);
+  if (doc.farmerId && typeof doc.farmerId === 'object') {
+    const f = { ...doc.farmerId };
+    if (!financial) {
+      delete f.notes;
+      delete f.totalCredit;
+      delete f.totalCreditPaise;
+      delete f.creditLimit;
+      delete f.creditLimitPaise;
+    }
+    doc.farmerId = f;
+  }
+  return doc;
+}
+
+export function serializeOperationalHarvests(records: any[], userRole?: string): any[] {
+  return records.map((r) => serializeOperationalHarvest(r, userRole));
 }

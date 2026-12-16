@@ -7,8 +7,15 @@
  */
 import express from 'express';
 import mongoose from 'mongoose';
+import { HarvestDraft } from '../db.js';
 import { Buyer } from '../models/buyer.js';
 import { HarvestSettlement } from '../models/harvestSettlement.js';
+import { mergeCanonicalHarvestRecords } from '../services/harvestOperationalService.js';
+import {
+  projectHarvestForBuyer,
+  summarizeCanonicalHarvestRecords,
+} from '../services/harvestMultiAllocationEngine.js';
+import { getBuyerPaymentProfileSummary } from '../services/buyerPaymentService.js';
 import { AuditLog, logAudit } from '../utils/auditLog.js';
 import {
   authenticate,
@@ -21,7 +28,6 @@ import {
   isFinancialAuthorized,
   serializeBuyer,
   serializeBuyers,
-  serializeHarvestSettlements,
 } from '../utils/serializer.js';
 import {
   allocateUniqueBuyerCode,
@@ -178,24 +184,75 @@ router.get(
         return res.status(404).json({ error: 'Buyer not found', code: 'BUYER_NOT_FOUND' });
       }
 
-      const rows = await HarvestSettlement.find({ buyerId: buyer._id })
-        .populate('farmerId', 'name farmerCode phoneNumber')
-        .populate('cultureId', 'cultureId cropType status')
-        .sort({ harvestDate: -1, createdAt: -1 })
-        .limit(Math.min(500, Math.max(1, Number(req.query.limit) || 200)))
-        .lean();
+      const draftQueryable =
+        mongoose.connection.readyState === 1 || Boolean((HarvestDraft as any)?.find?.mock);
+      const buyerMatchFilter = { $or: [{ buyerId: buyer._id }, { 'buyerAllocations.buyerId': buyer._id }] };
+      const limitCount = Math.min(500, Math.max(1, Number(req.query.limit) || 200));
+      const [rows, draftRows] = await Promise.all([
+        HarvestSettlement.find(buyerMatchFilter)
+          .populate('farmerId', 'name farmerCode phoneNumber')
+          .populate('cultureId', 'cultureId cropType status')
+          .populate('buyerAllocations.buyerId', 'buyerCode buyerName companyName mobileNumber location isActive')
+          .sort({ harvestDate: -1, createdAt: -1 })
+          .limit(limitCount)
+          .lean(),
+        draftQueryable
+          ? HarvestDraft.find(buyerMatchFilter)
+              .populate('cultureId', 'cultureId cropType status')
+              .populate('buyerAllocations.buyerId', 'buyerCode buyerName companyName mobileNumber location isActive')
+              .sort({ date: -1, createdAt: -1 })
+              .limit(limitCount)
+              .lean()
+          : Promise.resolve([]),
+      ]);
 
-      const items = serializeHarvestSettlements(rows, req.user?.role);
+      const merged = mergeCanonicalHarvestRecords({
+        settlements: rows as any[],
+        drafts: draftRows as any[],
+        userRole: req.user?.role,
+      });
+
+      const projectedItems = merged.records
+        .map((rec: any) => projectHarvestForBuyer(rec, String(buyer._id), req.user?.role))
+        .filter(Boolean);
+      const buyerSummary = summarizeCanonicalHarvestRecords(projectedItems);
 
       res.json({
         buyerId: String(buyer._id),
         buyerCode: buyer.buyerCode,
         buyerName: buyer.buyerName,
-        total: items.length,
-        items,
+        total: projectedItems.length,
+        items: projectedItems,
+        summary: buyerSummary,
       });
     } catch (err) {
       sendErpError(res, err, '[buyers harvests GET]');
+    }
+  }
+);
+
+// ── GET /:id/payments — buyer payment summary, harvest receivables & transactions ─
+router.get(
+  '/:id/payments',
+  requirePermission('buyers:view'),
+  async (req: any, res) => {
+    try {
+      if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
+        return res.status(400).json({ error: 'Invalid buyer ID format', code: 'INVALID_BUYER_ID' });
+      }
+      const buyer: any = await Buyer.findById(req.params.id).select('_id buyerCode buyerName').lean();
+      if (!buyer) {
+        return res.status(404).json({ error: 'Buyer not found', code: 'BUYER_NOT_FOUND' });
+      }
+      const profilePayments = await getBuyerPaymentProfileSummary(req.params.id, req.user?.role);
+      res.json({
+        buyerId: String(buyer._id),
+        buyerCode: buyer.buyerCode,
+        buyerName: buyer.buyerName,
+        ...profilePayments,
+      });
+    } catch (err) {
+      sendErpError(res, err, '[buyers payments GET]');
     }
   }
 );

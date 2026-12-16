@@ -27,6 +27,7 @@ import {
   serializeShopFarmers,
 } from '../utils/serializer.js';
 import { isModelQueryable } from '../services/cultureLifecycleService.js';
+import { mergeCanonicalHarvestRecords } from '../services/harvestOperationalService.js';
 import { logAudit } from '../utils/auditLog.js';
 import { fromPaise, toPaise, toPaiseOptional } from '../utils/money.js';
 import {
@@ -896,7 +897,7 @@ router.get('/:id/purchases/statement', requirePermission('farmers:view'), async 
   }
 });
 
-// ── GET /:id/harvests — real linked harvest settlements & operational drafts ────
+// ── GET /:id/harvests — canonical linked harvest settlements & operational drafts ────
 router.get('/:id/harvests', requirePermission('farmers:view'), async (req: any, res) => {
   try {
     const farmer: any = await ShopFarmer.findById(req.params.id).select('_id name farmerCode').lean();
@@ -906,56 +907,35 @@ router.get('/:id/harvests', requirePermission('farmers:view'), async (req: any, 
       HarvestSettlement.find({ farmerId: farmer._id })
         .populate('cultureId', 'cultureId cropType status')
         .populate('buyerId', 'buyerCode buyerName companyName mobileNumber location isActive')
+        .populate('buyerAllocations.buyerId', 'buyerCode buyerName companyName mobileNumber location isActive')
         .sort({ harvestDate: -1, createdAt: -1 })
         .lean(),
       HarvestDraft.find({
         farmerId: String(farmer._id),
-        settlementId: { $exists: false },
-        status: { $ne: 'settled' },
       })
         .populate('cultureId', 'cultureId cropType status')
+        .populate('buyerId', 'buyerCode buyerName companyName mobileNumber location isActive')
+        .populate('buyerAllocations.buyerId', 'buyerCode buyerName companyName mobileNumber location isActive')
         .sort({ date: -1, createdAt: -1 })
         .lean(),
     ]);
 
+    const merged = mergeCanonicalHarvestRecords({
+      settlements: settlements as any[],
+      drafts: drafts as any[],
+      userRole: req.user?.role,
+    });
     const safeSettlements = serializeHarvestSettlements(settlements as any[], req.user?.role);
-    let confirmedCount = 0;
-    let draftCount = (drafts as any[]).filter((d) => d.status !== 'cancelled').length;
-    let confirmedValuePaise = 0;
-    let draftValuePaise = 0;
-    let confirmedRecoveryPaise = 0;
-    let proposedRecoveryPaise = 0;
-
-    for (const s of safeSettlements) {
-      if (s.status === 'cancelled') continue;
-      const g = Number(s.grossValuePaise ?? toPaise(s.grossValue || 0));
-      if (s.status === 'settled') {
-        confirmedCount += 1;
-        confirmedValuePaise += g;
-        confirmedRecoveryPaise += Number(s.creditDeductedPaise || 0);
-      } else {
-        draftCount += 1;
-        draftValuePaise += g;
-        proposedRecoveryPaise += Number(s.proposedCreditRecoveryPaise ?? s.creditDeductedPaise ?? 0);
-      }
-    }
+    const unlinkedDrafts = (drafts as any[]).filter((d) => !d.settlementId && d.status !== 'settled');
 
     res.json({
       farmerId: String(farmer._id),
       farmerCode: (farmer as any).farmerCode,
       farmerName: (farmer as any).name,
+      records: merged.records,
       settlements: safeSettlements,
-      drafts,
-      summary: {
-        totalCount: safeSettlements.filter((s) => s.status !== 'cancelled').length + (drafts as any[]).filter((d) => d.status !== 'cancelled').length,
-        confirmedCount,
-        draftCount,
-        confirmedValuePaise,
-        draftValuePaise,
-        totalValuePaise: confirmedValuePaise + draftValuePaise,
-        confirmedRecoveryPaise,
-        proposedRecoveryPaise,
-      },
+      drafts: unlinkedDrafts,
+      summary: merged.summary,
     });
   } catch (err) {
     sendErpError(res, err, '[shopFarmers harvests GET]');

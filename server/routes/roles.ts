@@ -28,6 +28,25 @@ router.use(authenticate);
 const VALID_PERMISSION_SET = new Set<string>(ALL_SYSTEM_PERMISSIONS);
 const CANONICAL_ROLE_KEYS = new Set<string>(Object.values(ROLES));
 const ADMIN_PORTAL_ROLES = new Set<string>(ADMIN_ROLES_ENUM as readonly string[]);
+const FINANCIAL_ONLY_PERMISSIONS = new Set<string>([
+  'products:rates:view',
+  'purchases:rates:view',
+  'purchases:expenses',
+  'buyers:finance:manage',
+  'buyer_payments:verify',
+  'buyer_payments:reject',
+  'buyer_payments:allocate',
+  'buyer_payments:reverse',
+  'finance:profit:view',
+  'finance:expenses:manage',
+  'payroll:view',
+  'payroll:manage',
+]);
+const NON_FINANCIAL_STAFF_KEYS = new Set<string>([
+  ROLES.SHOP_MANAGER,
+  ROLES.BILLING_STAFF,
+  ROLES.STOCK_STAFF,
+]);
 
 function sanitizePermissions(input: unknown): string[] | null {
   if (!Array.isArray(input)) return null;
@@ -82,6 +101,7 @@ router.get('/assignable-users', requireSuperAdmin, async (_req, res) => {
         active: u.active !== false,
         userType: 'staff' as const,
         collection: 'staffusers',
+        permissions: u.permissions || [],
       })),
       ...(adminUsers as any[]).map((u) => ({
         _id: u._id,
@@ -219,6 +239,15 @@ router.put('/:id', requireSuperAdmin, async (req: any, res) => {
       if (cleanPerms === null) {
         return res.status(400).json({ error: 'permissions must be an array' });
       }
+      if (NON_FINANCIAL_STAFF_KEYS.has(existing.roleKey)) {
+        const forbiddenFin = cleanPerms.filter((p) => FINANCIAL_ONLY_PERMISSIONS.has(p));
+        if (forbiddenFin.length > 0) {
+          return res.status(403).json({
+            error: `Staff roles cannot receive financial permissions (${forbiddenFin.join(', ')}).`,
+            code: 'FINANCIAL_PERMISSION_RESTRICTED',
+          });
+        }
+      }
       updates.permissions = cleanPerms;
     }
 
@@ -347,6 +376,87 @@ router.put('/users/:id/roles', requireSuperAdmin, async (req: any, res) => {
     });
 
     res.json({ message: 'User role updated', user: updatedUser });
+  } catch (err: any) {
+    res.status(500).json({ error: err?.message || 'Server error' });
+  }
+});
+
+// ── PUT /users/:id/permissions — Owner assigns granular operational permissions to manager/staff ─
+router.put('/users/:id/permissions', requireSuperAdmin, async (req: any, res) => {
+  try {
+    const targetId = String(req.params.id || '');
+    const { permissions, userType } = req.body || {};
+    if (!Array.isArray(permissions)) {
+      return res.status(400).json({ error: 'permissions must be an array of valid permission strings' });
+    }
+    const unknown = permissions.map((p: any) => String(p).trim()).filter((p) => !VALID_PERMISSION_SET.has(p));
+    if (unknown.length > 0) {
+      return res.status(400).json({ error: `Unknown permissions: ${unknown.join(', ')}`, code: 'INVALID_PERMISSION' });
+    }
+    const cleanPerms = sanitizePermissions(permissions) || [];
+
+    let updatedUser: any = null;
+    let targetCollection: 'staffusers' | 'adminusers' = 'staffusers';
+    let beforePerms: string[] = [];
+
+    if (userType !== 'admin') {
+      const existingStaff: any = await AdminUser.findById(targetId).select('-password');
+      if (existingStaff) {
+        if (NON_FINANCIAL_STAFF_KEYS.has(existingStaff.role)) {
+          const forbiddenFin = cleanPerms.filter((p) => FINANCIAL_ONLY_PERMISSIONS.has(p));
+          if (forbiddenFin.length > 0) {
+            return res.status(403).json({
+              error: `Staff accounts cannot be granted financial permissions (${forbiddenFin.join(', ')}).`,
+              code: 'FINANCIAL_PERMISSION_RESTRICTED',
+            });
+          }
+        }
+        beforePerms = Array.isArray(existingStaff.permissions) ? [...existingStaff.permissions] : [];
+        existingStaff.permissions = cleanPerms;
+        await existingStaff.save();
+        const obj = existingStaff.toObject();
+        delete obj.password;
+        updatedUser = { ...obj, userType: 'staff' };
+      }
+    }
+
+    if (!updatedUser) {
+      const existingAdmin: any = await CoreAdminUser.findById(targetId).select('-password');
+      if (existingAdmin) {
+        if (
+          ![ROLES.OWNER, ROLES.SUPER_ADMIN, ROLES.ADMIN, ROLES.FINANCE_ADMIN].includes(existingAdmin.role)
+        ) {
+          const forbiddenFin = cleanPerms.filter((p) => FINANCIAL_ONLY_PERMISSIONS.has(p));
+          if (forbiddenFin.length > 0) {
+            return res.status(403).json({
+              error: `Non-financial admin roles cannot be granted financial permissions (${forbiddenFin.join(', ')}).`,
+              code: 'FINANCIAL_PERMISSION_RESTRICTED',
+            });
+          }
+        }
+        targetCollection = 'adminusers';
+        beforePerms = Array.isArray(existingAdmin.permissions) ? [...existingAdmin.permissions] : [];
+        existingAdmin.permissions = cleanPerms;
+        await existingAdmin.save();
+        const obj = existingAdmin.toObject();
+        delete obj.password;
+        updatedUser = { ...obj, active: obj.isActive, userType: 'admin' };
+      }
+    }
+
+    if (!updatedUser) return res.status(404).json({ error: 'User not found' });
+
+    await logAudit({
+      tenantId: req.user.tenantId || 'shop',
+      action: 'USER_PERMISSIONS_UPDATE',
+      userId: req.user.id,
+      collection: targetCollection,
+      documentId: updatedUser._id,
+      before: { permissions: beforePerms },
+      after: { userId: updatedUser._id, permissions: cleanPerms, userType: updatedUser.userType },
+    });
+
+    res.json({ message: 'User permissions updated', user: updatedUser });
   } catch (err: any) {
     res.status(500).json({ error: err?.message || 'Server error' });
   }

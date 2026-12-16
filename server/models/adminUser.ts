@@ -18,6 +18,7 @@ const StaffUserSchema = new mongoose.Schema(
       trim: true,
     },
     tenantId: { type: String },     // shop / branch
+    permissions: [{ type: String }], // optional owner-granted operational overrides (non-financial for staff)
     active:   { type: Boolean, default: true },
   },
   { timestamps: true, collection: 'staffusers' }

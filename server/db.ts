@@ -1,4 +1,13 @@
 import mongoose from 'mongoose';
+import {
+  BuyerAllocationDef,
+  CountLineDef,
+  ExpenseBreakdownDef,
+  OperationalExpenseDef,
+  SupportingDocDef,
+  VehicleAllocationDef,
+  WeightReconciliationDef,
+} from './models/harvestAllocationSchemas.js';
 
 
 // --- MONGODB SCHEMA ---
@@ -1009,21 +1018,122 @@ const WhatsAppJobSchema = new mongoose.Schema({
   lastError: { type: String },
 }, { timestamps: true });
 
-// ERP Harvest Draft — Shop ERP staff submits draft weight; pondId is OPTIONAL per Req 13.
+// ERP Harvest Draft — Shop ERP staff manages two-stage harvest lifecycle; pondId is OPTIONAL.
 const HarvestDraftSchema = new mongoose.Schema({
   tenantId: { type: String, default: 'shop', index: true },
+  harvestReference: { type: String, unique: true, sparse: true, trim: true, uppercase: true }, // HARV-YYYYMMDD-XXXX
+  operationalStatus: {
+    type: String,
+    enum: ['CREATED', 'IN_PROGRESS', 'SUBMITTED_FOR_REVIEW', 'CORRECTION_REQUIRED', 'APPROVED', 'CANCELLED'],
+    index: true,
+  },
   farmerId: { type: String, required: true, index: true }, // ShopFarmer._id
   farmerName: { type: String },
   pondId: { type: String, required: false }, // Optional: pond-level tracking not mandatory in Shop ERP
-  weightKg: { type: Number, required: true, min: 0 },
+  harvestLocation: { type: String, trim: true },
+  species: { type: String, trim: true, default: 'Vannamei' },
+  weightKg: { type: Number, default: 0, min: 0 },
+  expectedWeightKg: { type: Number, min: 0 },
+  expectedCountPerKg: { type: Number, min: 0 },
+  actualWeightKg: { type: Number, min: 0 },
+  countPerKg: { type: Number, min: 0 },
+  confirmedRatePerKgPaise: { type: Number, min: 0 },
+  confirmedRatePerKg: { type: Number, min: 0 },
+  estimatedValuePaise: { type: Number, min: 0, default: 0 },
+  grossValuePaise: { type: Number, min: 0, default: 0 },
+  grossValue: { type: Number, min: 0, default: 0 },
+  countLines: [CountLineDef],
+  buyerAllocations: [BuyerAllocationDef],
+  vehicleAllocations: [VehicleAllocationDef],
+  rejectedWeightKg: { type: Number, default: 0, min: 0 },
+  combinedBuyerObligationPaise: { type: Number, min: 0, default: 0 },
+  combinedBuyerObligation: { type: Number, min: 0, default: 0 },
+  kakatiyaEarningsPaise: { type: Number, min: 0, default: 0 },
+  verifiedPaidToKakatiyaPaise: { type: Number, min: 0, default: 0 },
+  verifiedPaidDirectToFarmerPaise: { type: Number, min: 0, default: 0 },
+  verifiedCommissionPaidPaise: { type: Number, min: 0, default: 0 },
+  verifiedRecoveryEarmarkedPaise: { type: Number, min: 0, default: 0 },
+  verifiedTotalPaidPaise: { type: Number, min: 0, default: 0 },
+  pendingVerificationPaise: { type: Number, min: 0, default: 0 },
+  pendingKakatiyaReceivablePaise: { type: Number, min: 0, default: 0 },
+  pendingDirectFarmerPaise: { type: Number, min: 0, default: 0 },
+  buyerPaymentStatus: { type: String, enum: ['UNPAID', 'PARTIALLY_PAID', 'PAID'], default: 'UNPAID' },
+  paymentDueDate: { type: Date },
+  lastPaymentVerifiedAt: { type: Date },
+  weightReconciliation: WeightReconciliationDef,
+  vehicleDetails: {
+    vehicleNumber: { type: String, trim: true, uppercase: true },
+    driverName: { type: String, trim: true },
+    driverPhone: { type: String, trim: true },
+    transporterName: { type: String, trim: true },
+    deliveryDestination: { type: String, trim: true },
+    dispatchTime: { type: Date },
+  },
+  supportingDocuments: [SupportingDocDef],
+  operationalExpenses: [OperationalExpenseDef],
+  expenseBreakdown: ExpenseBreakdownDef,
+  totalOperationalExpensesPaise: { type: Number, min: 0, default: 0 },
   date: { type: Date, default: Date.now },
+  plannedHarvestDate: { type: Date },
+  actualHarvestDate: { type: Date },
+  startedAt: { type: Date },
+  startedBy: { type: String },
+  startedByName: { type: String, trim: true },
+  completedAt: { type: Date },
+  completedBy: { type: String },
+  completedByName: { type: String, trim: true },
+  completionNotes: { type: String, trim: true },
+  submittedForReviewAt: { type: Date },
+  contactPerson: { type: String, trim: true },
+  contactPhone: { type: String, trim: true },
+  assignedStaffId: { type: String, index: true },
+  assignedStaffName: { type: String, trim: true },
+  assignedStaffRole: { type: String, trim: true },
+  assignmentHistory: [{
+    fromStaffId: { type: String },
+    fromStaffName: { type: String, trim: true },
+    toStaffId: { type: String },
+    toStaffName: { type: String, trim: true },
+    reason: { type: String, trim: true },
+    reassignedBy: { type: String },
+    reassignedByName: { type: String, trim: true },
+    timestamp: { type: Date, default: Date.now },
+  }],
   notes: { type: String },
   status: { type: String, enum: ['draft', 'reviewed', 'settled', 'cancelled'], default: 'draft' },
+  createdBy: { type: String },
+  createdByName: { type: String, trim: true },
   submittedBy: { type: String },  // staff user id
   submittedByName: { type: String },
-  reviewedBy: { type: String },  // owner admin id
+  lastSavedAt: { type: Date },
+  lastSavedBy: { type: String },
+  lastSavedByName: { type: String, trim: true },
+  reviewedBy: { type: String },  // owner / manager user id
   reviewNotes: { type: String },
-  cultureId: { type: mongoose.Schema.Types.ObjectId, ref: 'ShopCulture' }, // optional linkage
+  correctionReason: { type: String, trim: true },
+  correctionRequestedBy: { type: String },
+  correctionRequestedByName: { type: String, trim: true },
+  correctionRequestedAt: { type: Date },
+  approvedBy: { type: String },
+  approvedByName: { type: String, trim: true },
+  approvedAt: { type: Date },
+  approvalNotes: { type: String, trim: true },
+  cancelledBy: { type: String },
+  cancelledByName: { type: String, trim: true },
+  cancelledAt: { type: Date },
+  cancellationReason: { type: String, trim: true },
+  statusHistory: [{
+    fromStatus: { type: String },
+    toStatus: { type: String, required: true },
+    action: { type: String, required: true },
+    actorId: { type: String, required: true },
+    actorName: { type: String, trim: true },
+    actorRole: { type: String, trim: true },
+    reason: { type: String, trim: true },
+    notes: { type: String, trim: true },
+    timestamp: { type: Date, default: Date.now },
+  }],
+  cultureId: { type: mongoose.Schema.Types.ObjectId, ref: 'ShopCulture', index: true }, // optional for legacy
   settlementType: { type: String, enum: ['partial', 'final'], default: 'partial' },
   harvestArrangementType: { type: String, enum: ['KAKATIYA_ARRANGED', 'FARMER_ARRANGED'] },
   buyerSource: { type: String, enum: ['registered_master', 'external_farmer_buyer', 'legacy_manual'] },
@@ -1038,9 +1148,13 @@ const HarvestDraftSchema = new mongoose.Schema({
   externalBuyerCompany: { type: String, trim: true },
   externalBuyerLocation: { type: String, trim: true },
   paymentArrangement: { type: String, enum: ['FULL_VIA_KAKATIYA', 'CREDIT_RECOVERY_ONLY', 'DIRECT_TO_FARMER'] },
-  settlementId: { type: mongoose.Schema.Types.ObjectId, ref: 'HarvestSettlement' },
+  idempotencyKey: { type: String, sparse: true, unique: true },
+  settlementId: { type: mongoose.Schema.Types.ObjectId, ref: 'HarvestSettlement', unique: true, sparse: true },
 }, { timestamps: true });
 HarvestDraftSchema.index({ farmerId: 1, date: -1 });
+HarvestDraftSchema.index({ operationalStatus: 1, createdAt: -1 });
+HarvestDraftSchema.index({ cultureId: 1, operationalStatus: 1 });
+HarvestDraftSchema.index({ 'buyerAllocations.buyerId': 1 }, { sparse: true });
 
 // Export new models
 export const Product = mongoose.model('Product', ProductSchema);
