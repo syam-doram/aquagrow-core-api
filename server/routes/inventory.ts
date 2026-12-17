@@ -50,6 +50,7 @@ import {
   submitPhysicalStockCount,
 } from '../services/stockLedgerService.js';
 import { sendErpError } from '../services/erpErrors.js';
+import { WhatsAppAlertSetting } from '../models/whatsapp.js';
 
 const router = express.Router();
 router.use(authenticate);
@@ -74,7 +75,8 @@ router.get('/batches', requirePermission('products:view'), async (req: any, res)
 
     const batches = await Batch.find(filter)
       .populate('productId', 'name code company baseStockUnit category packageType packSize unit pricingBasis allowLooseSale unitConversions gstRate rateTaxBasis mrp mrpPaise')
-      .populate('supplierId', 'name')
+      .populate('supplierId', 'name code')
+      .populate('purchaseOrderId', 'poNumber supplierInvoiceNumber orderDate')
       .populate('goodsReceiptId', 'receiptNumber receiptDate supplierInvoiceNumber purchaseOrderId')
       .sort({ expiryDate: 1, createdAt: 1 })
       .limit(Math.min(500, Number(req.query.limit) || 200));
@@ -397,7 +399,7 @@ router.get('/movements', requirePermission('products:view'), async (req: any, re
 
 router.get('/alerts', requirePermission('products:view'), async (req: any, res) => {
   try {
-    const days = Math.max(1, Number(req.query.days) || 60);
+    const days = Math.max(1, Number(req.query.days) || 30);
     const now = new Date();
     const cutoff = new Date(now.getTime() + days * 24 * 3600 * 1000);
 
@@ -408,13 +410,19 @@ router.get('/alerts', requirePermission('products:view'), async (req: any, res) 
         availableQuantity: { $gt: 0 },
         expiryDate: { $gt: now, $lte: cutoff },
       })
-        .populate('productId', 'name code baseStockUnit')
+        .populate('productId', 'name code company category packageType packSize unit baseStockUnit unitConversions')
+        .populate('supplierId', 'name code')
+        .populate('goodsReceiptId', 'receiptNumber supplierInvoiceNumber purchaseOrderId')
+        .populate('purchaseOrderId', 'poNumber')
         .sort({ expiryDate: 1 }),
       Batch.find({
         availableQuantity: { $gt: 0 },
         expiryDate: { $lte: now },
       })
-        .populate('productId', 'name code baseStockUnit')
+        .populate('productId', 'name code company category packageType packSize unit baseStockUnit unitConversions')
+        .populate('supplierId', 'name code')
+        .populate('goodsReceiptId', 'receiptNumber supplierInvoiceNumber purchaseOrderId')
+        .populate('purchaseOrderId', 'poNumber')
         .sort({ expiryDate: 1 }),
     ]);
 
@@ -429,6 +437,115 @@ router.get('/alerts', requirePermission('products:view'), async (req: any, res) 
     });
   } catch (err) {
     sendErpError(res, err, '[inventory alerts GET]');
+  }
+});
+
+// ── GET /alerts/whatsapp-preview — dry-run Office WhatsApp Expiry Summary (zero live send) ─
+router.get('/alerts/whatsapp-preview', requirePermission('products:view'), async (req: any, res) => {
+  try {
+    const days = Math.max(1, Number(req.query.days) || 30);
+    const now = new Date();
+    const cutoff = new Date(now.getTime() + days * 24 * 3600 * 1000);
+    const isFinancial = isFinancialAuthorized(req.user?.role);
+
+    const [nearExpiryBatches, expiredBatches, waSettings] = await Promise.all([
+      Batch.find({
+        status: 'active',
+        availableQuantity: { $gt: 0 },
+        expiryDate: { $gt: now, $lte: cutoff },
+      })
+        .populate('productId', 'name code company packageType packSize unit baseStockUnit unitConversions')
+        .populate('supplierId', 'name code')
+        .populate('goodsReceiptId', 'receiptNumber purchaseOrderId')
+        .sort({ expiryDate: 1 }),
+      Batch.find({
+        availableQuantity: { $gt: 0 },
+        expiryDate: { $lte: now },
+      })
+        .populate('productId', 'name code company packageType packSize unit baseStockUnit unitConversions')
+        .populate('supplierId', 'name code')
+        .populate('goodsReceiptId', 'receiptNumber purchaseOrderId')
+        .sort({ expiryDate: 1 }),
+      WhatsAppAlertSetting.find({
+        alertType: { $in: ['batch_expiry', 'whatsapp_global'] },
+      }).lean(),
+    ]);
+
+    const globalSetting = (waSettings as any[]).find((s) => s.alertType === 'whatsapp_global');
+    const expirySetting = (waSettings as any[]).find((s) => s.alertType === 'batch_expiry');
+
+    const mapAlertRow = (b: any, kind: 'EXPIRED' | 'NEAR_EXPIRY') => {
+      const prod = b.productId && typeof b.productId === 'object' ? b.productId : null;
+      const factor = prod ? computeBaseUnitsPerPackage(prod) : 1;
+      const availBase = Number(b.availableQuantity ?? b.quantity ?? 0);
+      const pkgs = factor > 0 ? Math.round((availBase / factor) * 100) / 100 : availBase;
+      const expDate = b.expiryDate ? new Date(b.expiryDate) : null;
+      const daysRemaining = expDate ? Math.ceil((expDate.getTime() - now.getTime()) / (24 * 3600 * 1000)) : null;
+      const supObj = b.supplierId && typeof b.supplierId === 'object' ? b.supplierId : null;
+      const grnObj = b.goodsReceiptId && typeof b.goodsReceiptId === 'object' ? b.goodsReceiptId : null;
+
+      return {
+        kind,
+        batchId: String(b._id),
+        productName: prod?.name || 'Unknown Product',
+        sku: prod?.code || '',
+        batchNumber: b.batchNumber,
+        manufacturerBatchNumber: b.manufacturerBatchNumber || b.batchNumber,
+        expiryDate: expDate ? expDate.toISOString().slice(0, 10) : null,
+        daysRemaining,
+        packagesAvailable: pkgs,
+        packageType: prod?.packageType || 'Pkg',
+        baseQtyAvailable: availBase,
+        baseStockUnit: prod?.baseStockUnit || '',
+        grnRef: grnObj?.receiptNumber || null,
+        ...(isFinancial && supObj?.name ? { supplierName: supObj.name, supplierCode: supObj.code } : {}),
+      };
+    };
+
+    const expiredRows = (expiredBatches as any[]).map((b) => mapAlertRow(b, 'EXPIRED'));
+    const nearExpiryRows = (nearExpiryBatches as any[]).map((b) => mapAlertRow(b, 'NEAR_EXPIRY'));
+
+    const lines: string[] = [
+      `KAKATIYA AQUA NEEDS — Inventory Expiry Alert Summary (${days}-Day Window)`,
+      `Date: ${now.toISOString().slice(0, 10)}`,
+      '',
+    ];
+    if (expiredRows.length > 0) {
+      lines.push(`EXPIRED WITH REMAINING STOCK (${expiredRows.length}):`);
+      for (const r of expiredRows) {
+        lines.push(
+          `- ${r.productName} (${r.sku}) | Batch: ${r.manufacturerBatchNumber} | Expired: ${r.expiryDate} | Stock: ${r.packagesAvailable} ${r.packageType}(s)${r.grnRef ? ` | GRN: ${r.grnRef}` : ''}`
+        );
+      }
+      lines.push('');
+    }
+    if (nearExpiryRows.length > 0) {
+      lines.push(`EXPIRING WITHIN ${days} DAYS (${nearExpiryRows.length}):`);
+      for (const r of nearExpiryRows) {
+        lines.push(
+          `- ${r.productName} (${r.sku}) | Batch: ${r.manufacturerBatchNumber} | Expiry: ${r.expiryDate} (${r.daysRemaining}d left) | Stock: ${r.packagesAvailable} ${r.packageType}(s)${r.grnRef ? ` | GRN: ${r.grnRef}` : ''}`
+        );
+      }
+      lines.push('');
+    }
+    if (expiredRows.length === 0 && nearExpiryRows.length === 0) {
+      lines.push(`No expired or <=${days}-day near-expiry batches with remaining stock.`);
+    }
+
+    res.json({
+      dryRunOnly: true,
+      autoSendEnabled: Boolean(expirySetting?.enabled === true && globalSetting?.autoSendInvoiceOnBilling === true),
+      expiryAutomationEnabled: Boolean(expirySetting?.enabled === true),
+      windowDays: days,
+      generatedAt: now.toISOString(),
+      expiredCount: expiredRows.length,
+      nearExpiryCount: nearExpiryRows.length,
+      expiredItems: expiredRows,
+      nearExpiryItems: nearExpiryRows,
+      previewText: lines.join('\n'),
+    });
+  } catch (err) {
+    sendErpError(res, err, '[inventory alerts whatsapp-preview GET]');
   }
 });
 

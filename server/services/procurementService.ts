@@ -25,6 +25,7 @@ import { logAudit } from '../utils/auditLog.js';
 import { receiveStockIntoBatch } from './inventoryService.js';
 import { getIstDateKey, nextSequenceNumber } from './sequenceService.js';
 import { ErpError } from './erpErrors.js';
+import { recomputeProductProcurementSync } from './procurementSyncService.js';
 import {
   computeDueDateFromAnchor,
   inspectPurchaseOrderDependencies,
@@ -1326,18 +1327,24 @@ export async function receivePurchaseOrderGoods(params: {
           tenantId,
           productId: product._id,
           supplierId: po.supplierId,
+          purchaseOrderId: po._id,
           companyDealId: po.companyDealId,
           ownershipType,
           batchNumber: batchNum,
+          manufacturerBatchNumber: batchNum,
           manufactureDate,
           expiryDate,
-          purchaseDate: po.orderDate || new Date(),
+          purchaseDate: supplierInvoiceDate ? new Date(supplierInvoiceDate) : po.orderDate || new Date(),
           mrpPaise: batchMrpPaise,
           acceptedQtyBase: totalSellableBaseQty,
           freeQtyBase: freeBaseQty,
           damagedQtyBase: damagedBaseQty,
           rejectedQtyBase: rejectedBaseQty,
           purchaseRatePaise: unitBaseCostPaise,
+          taxBasis: poItem.taxBasis === 'inclusive' ? 'inclusive' : 'exclusive',
+          gstPercent: Number(poItem.gstPercent || 0),
+          purchaseDiscountPercent: Number(poItem.discountPercent || 0),
+          purchaseDiscountPaise: itemLinePricing.discountPaise,
           gstPaise: itemLinePricing.gstPaise,
           landedCostPaise: unitBaseCostPaise,
           goodsReceiptId: grId,
@@ -1369,7 +1376,12 @@ export async function receivePurchaseOrderGoods(params: {
         ownershipType,
         acceptedQty,
         freeAcceptedQty,
+        acceptedPackages: acceptedQty,
+        freeAcceptedPackages: freeAcceptedQty,
         acceptedBaseQty: totalSellableBaseQty,
+        packageType: poItem.packageType || product.packageType,
+        packSize: poItem.packSize ?? product.packSize,
+        measurementUnit: poItem.measurementUnit || poItem.unit || product.unit,
         damagedQty,
         rejectedQty,
         missingQty,
@@ -1380,6 +1392,12 @@ export async function receivePurchaseOrderGoods(params: {
         expiryDate: expiryDate ? new Date(expiryDate) : undefined,
         mrpPaise: batchMrpPaise,
         purchaseRatePaise: unitBaseCostPaise,
+        purchaseRatePerPackagePaise: ratePaise,
+        taxBasis: poItem.taxBasis === 'inclusive' ? 'inclusive' : 'exclusive',
+        gstPercent: Number(poItem.gstPercent || 0),
+        discountPercent: Number(poItem.discountPercent || 0),
+        discountPaise: itemLinePricing.discountPaise,
+        hsnCode: poItem.hsnCode || product.hsnCode || undefined,
         unitCostPaise: unitBaseCostPaise,
         landedCostPaise: unitBaseCostPaise,
       });
@@ -1407,6 +1425,11 @@ export async function receivePurchaseOrderGoods(params: {
       ],
       { session }
     );
+
+    const receivedProdIds = [...new Set(grItems.map((it) => String(it.productId)))];
+    for (const pid of receivedProdIds) {
+      await recomputeProductProcurementSync({ productId: pid, session });
+    }
 
     const allReceived = po.items.every((it: any) => (it.receivedQty || 0) >= (it.orderedQty || 0));
     po.status = allReceived ? 'RECEIVED' : 'PARTIALLY_RECEIVED';
@@ -1944,6 +1967,7 @@ export async function allocatePurchaseOrderExpenses(params: {
     const allocatedPerBatch = allocateProRataPaise(totalExpensePaise, weights);
     const batchAllocResults: any[] = [];
 
+    const allocatedProductIds = new Set<string>();
     for (let i = 0; i < batches.length; i++) {
       const b = batches[i];
       const addExpensePaise = allocatedPerBatch[i] || 0;
@@ -1960,17 +1984,7 @@ export async function allocatePurchaseOrderExpenses(params: {
       b.unitCostPaise = newLandedUnitPaise;
       b.unitCost = fromPaise(newLandedUnitPaise);
       await b.save({ session });
-
-      await Product.findByIdAndUpdate(
-        b.productId,
-        {
-          $set: {
-            landedCostPerUnitPaise: newLandedUnitPaise,
-            landedCostPerUnit: fromPaise(newLandedUnitPaise),
-          },
-        },
-        { session }
-      );
+      allocatedProductIds.add(String(b.productId));
 
       batchAllocResults.push({
         batchId: b._id,
@@ -1979,6 +1993,11 @@ export async function allocatePurchaseOrderExpenses(params: {
         totalAllocatedExpensePaise: totalExpForBatch,
         newLandedCostPerUnitPaise: newLandedUnitPaise,
       });
+    }
+
+    // Recompute canonical chronological procurement snapshot (respects newer GRNs & updates latest landed cost; never touches historical sold Invoice COGS)
+    for (const pid of allocatedProductIds) {
+      await recomputeProductProcurementSync({ productId: pid, session });
     }
 
     const now = new Date();

@@ -36,6 +36,11 @@ export function serializeProduct(product: any, userRole?: string): any {
   const financialAuthorized = isFinancialAuthorized(userRole);
   const isAdminViewer = Boolean(userRole && ADMIN_ROLES.has(userRole));
   const pNorm = readiness.pricing;
+  doc.baseUnitsPerPackage = pNorm.baseUnitsPerPackage;
+  doc.packagesInStock =
+    pNorm.baseUnitsPerPackage > 0
+      ? Math.round((Number(doc.stockQuantity || 0) / pNorm.baseUnitsPerPackage) * 1_000_000) / 1_000_000
+      : Number(doc.stockQuantity || 0);
 
   if (!financialAuthorized) {
     delete doc.purchaseRate;
@@ -75,6 +80,28 @@ export function serializeProduct(product: any, userRole?: string): any {
     delete doc.purchaseRateInclGstPerPackagePaise;
     delete doc.purchaseRateExclGstPerPackagePaise;
     delete doc.wholesaleExceedsMrp;
+    delete doc.latestPurchaseRate;
+    delete doc.latestPurchaseRatePaise;
+    delete doc.previousPurchaseRate;
+    delete doc.previousPurchaseRatePaise;
+    delete doc.latestPurchaseRateTaxBasis;
+    delete doc.latestPurchaseGstPercent;
+    delete doc.latestPurchaseDiscountPercent;
+    delete doc.latestPurchaseDiscountPaise;
+    delete doc.latestSupplierId;
+    delete doc.latestSupplierName;
+    delete doc.latestPurchaseDate;
+    delete doc.latestReceivedMrp;
+    delete doc.latestReceivedMrpPaise;
+    delete doc.latestAllocatedExpensePerPackagePaise;
+    delete doc.latestBatchLandedCostPerPackage;
+    delete doc.latestBatchLandedCostPerPackagePaise;
+    delete doc.latestProcurementRef;
+    delete doc.latestProcurementGoodsReceiptId;
+    delete doc.latestProcurementPurchaseOrderId;
+    delete doc.purchaseDiscountAmountPaise;
+    delete doc.cashMarkupPercent;
+    delete doc.creditMarkupPercent;
     if (doc.pendingPriceReview && typeof doc.pendingPriceReview === 'object') {
       doc.pendingPriceReview = {
         ...doc.pendingPriceReview,
@@ -100,6 +127,10 @@ export function serializeProduct(product: any, userRole?: string): any {
       ? fromPaise(pNorm.purchaseRateInclGstPerPackagePaise)
       : undefined;
     doc.purchaseDiscountPercent = pNorm.purchaseDiscountPercent;
+    doc.purchaseDiscountAmountPaise =
+      pNorm.mrpPerPackagePaise != null && pNorm.purchaseRateInclGstPerPackagePaise != null
+        ? Math.max(0, pNorm.mrpPerPackagePaise - pNorm.purchaseRateInclGstPerPackagePaise)
+        : null;
     doc.landedCostInclGstPerPackagePaise = pNorm.landedCostInclGstPerPackagePaise;
     doc.landedCostNetExclGstPerPackagePaise = pNorm.landedCostNetExclGstPerPackagePaise;
     doc.wholesaleExceedsMrp = pNorm.wholesaleExceedsMrp;
@@ -112,6 +143,7 @@ export function serializeProduct(product: any, userRole?: string): any {
       doc.cashOutputGstPaise = pNorm.cashProfit.outputGstPaise;
       doc.cashGrossProfitPaise = pNorm.cashProfit.grossProfitPaise;
       doc.cashGrossMarginPercent = pNorm.cashProfit.grossMarginPercent;
+      doc.cashMarkupPercent = pNorm.cashProfit.markupPercent;
       doc.grossProfitPaise = pNorm.cashProfit.grossProfitPaise;
       doc.profitMarginPercent = pNorm.cashProfit.grossMarginPercent;
       doc.markupPercent = pNorm.cashProfit.markupPercent;
@@ -121,6 +153,7 @@ export function serializeProduct(product: any, userRole?: string): any {
       doc.creditOutputGstPaise = pNorm.creditProfit.outputGstPaise;
       doc.creditGrossProfitPaise = pNorm.creditProfit.grossProfitPaise;
       doc.creditGrossMarginPercent = pNorm.creditProfit.grossMarginPercent;
+      doc.creditMarkupPercent = pNorm.creditProfit.markupPercent;
     }
 
     // Legacy fallback when only raw cost & selling rate exist
@@ -216,11 +249,16 @@ export function serializeBatch(batch: any, userRole?: string): any {
     doc.packagesReceived = factor > 0 ? Math.round((recBase / factor) * 1_000_000) / 1_000_000 : recBase;
     doc.packagesSold = factor > 0 ? Math.round((soldBase / factor) * 1_000_000) / 1_000_000 : soldBase;
     doc.mrpPerPackagePaise = doc.mrpPaise ?? prod.mrpPaise ?? null;
+    doc.manufacturerBatchNumber = doc.manufacturerBatchNumber || doc.batchNumber;
     if (isFinancialAuthorized(userRole)) {
       const unitPurchase = doc.purchaseRatePaise ?? doc.unitCostPaise ?? null;
       const unitLanded = doc.landedCostPaise ?? unitPurchase ?? null;
       doc.purchaseRatePerPackagePaise = unitPurchase != null ? Math.round(Number(unitPurchase) * factor) : null;
       doc.landedCostPerPackagePaise = unitLanded != null ? Math.round(Number(unitLanded) * factor) : null;
+      doc.allocatedExpensePerPackagePaise =
+        doc.allocatedExpensePaise != null && Number(doc.allocatedExpensePaise) > 0 && recBase > 0
+          ? Math.round((Number(doc.allocatedExpensePaise) * factor) / recBase)
+          : 0;
       doc.batchMissingCost = (Number(doc.landedCostPaise ?? doc.unitCostPaise ?? doc.purchaseRatePaise ?? 0) <= 0);
     }
   }
@@ -234,12 +272,15 @@ export function serializeBatch(batch: any, userRole?: string): any {
     delete doc.landedCost;
     delete doc.landedCostPaise;
     delete doc.landedCostPerPackagePaise;
+    delete doc.allocatedExpensePerPackagePaise;
     delete doc.gst;
     delete doc.gstPaise;
     delete doc.gstPercent;
     delete doc.taxBasis;
     delete doc.purchaseDiscountPercent;
+    delete doc.purchaseDiscountPaise;
     delete doc.supplierId;
+    delete doc.purchaseOrderId;
     delete doc.allocatedExpensePaise;
     delete doc.allocationMethod;
     delete doc.companyDealId;
@@ -284,6 +325,11 @@ export function serializeGoodsReceipt(gr: any, userRole?: string): any {
         delete clean.unitCostPaise;
         delete clean.landedCostPaise;
         delete clean.purchaseRatePaise;
+        delete clean.purchaseRatePerPackagePaise;
+        delete clean.taxBasis;
+        delete clean.gstPercent;
+        delete clean.discountPercent;
+        delete clean.discountPaise;
         return clean;
       });
     }
@@ -690,12 +736,15 @@ export function serializeSupplierPurchaseInvoice(invoice: any, userRole?: string
       i.hasMrpMismatch = flags.has('MRP_MISMATCH');
       i.hasHsnMismatch = flags.has('HSN_MISMATCH');
       i.hasExcessQty = flags.has('EXCESS_RECEIPT');
+      i.hasStaffFlaggedRateMismatch = flags.has('STAFF_FLAGGED_RATE_MISMATCH');
 
       if (!financial) {
         delete i.wholesaleRatePerPackage;
         delete i.wholesaleRatePerPackagePaise;
         delete i.agreedRatePerPackagePaise;
         delete i.rateVariancePerPackagePaise;
+        delete i.expectedGstPercent;
+        delete i.expectedTaxBasis;
         delete i.expectedGstAmountPaise;
         delete i.gstVariancePaise;
         delete i.expectedDiscountAmountPaise;

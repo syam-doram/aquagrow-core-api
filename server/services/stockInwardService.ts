@@ -16,6 +16,7 @@ import {
   normalizePackageType,
 } from '../utils/packageConversion.js';
 import {
+  isFinancialAuthorized,
   serializeProducts,
   serializePurchaseOrder,
   serializeSupplierPurchaseInvoice,
@@ -27,6 +28,7 @@ import { receiveStockIntoBatch } from './inventoryService.js';
 import { nextSequenceNumber } from './sequenceService.js';
 import { ErpError } from './erpErrors.js';
 import { normalizePoStatus } from './procurementService.js';
+import { recomputeProductProcurementSync } from './procurementSyncService.js';
 import {
   computeDueDateFromAnchor,
   recalculatePurchaseOrderPayableState,
@@ -203,6 +205,8 @@ export interface SubmitSupplierInvoiceLineInput {
   discountPercent?: number;
   discountAmount?: number;
   discountAmountPaise?: number;
+  staffFlaggedRateMismatch?: boolean;
+  staffCommercialNote?: string;
   remarks?: string;
 }
 
@@ -220,6 +224,8 @@ export async function submitSupplierPurchaseInvoice(params: {
   attachmentUrl?: string;
   attachmentName?: string;
   invoiceNotes?: string;
+  staffFlaggedCommercialIssue?: boolean;
+  staffCommercialIssueNote?: string;
   items: SubmitSupplierInvoiceLineInput[];
   idempotencyKey?: string;
   submittedBy: string;
@@ -235,10 +241,14 @@ export async function submitSupplierPurchaseInvoice(params: {
     attachmentUrl,
     attachmentName,
     invoiceNotes,
+    staffFlaggedCommercialIssue = false,
+    staffCommercialIssueNote,
     items,
     idempotencyKey,
     submittedBy,
+    userRole,
   } = params;
+  const submitterIsFinancial = isFinancialAuthorized(userRole);
 
   if (!supplierId || !mongoose.Types.ObjectId.isValid(supplierId)) {
     throw new ErpError(400, 'SUPPLIER_REQUIRED', 'Valid active supplierId is required');
@@ -413,6 +423,14 @@ export async function submitSupplierPurchaseInvoice(params: {
           ? Math.round(Number(rawLine.printedMrpPerPackagePaise))
           : toPaiseOptional(rawLine.printedMrpPerPackage) ?? poItem?.mrpPaise ?? product.mrpPaise ?? 0;
 
+      const poOrderedPkgsForDisc = poItem ? getPoItemOrderedPackages(poItem) : 0;
+      const poProRataDiscPaise =
+        poItem && poOrderedPkgsForDisc > 0 && Number(poItem.discountAmountPaise || 0) > 0
+          ? Math.round((Number(poItem.discountAmountPaise) * receivedPackages) / poOrderedPkgsForDisc)
+          : 0;
+
+      // Record invoice billed commercial values when provided (triggering Admin Discrepancy Review on mismatch),
+      // while NEVER allowing non-financial staff to auto-approve non-PO rates into GRN/inventory.
       const wholesaleRatePerPackagePaise =
         rawLine.wholesaleRatePerPackagePaise != null
           ? Math.round(Number(rawLine.wholesaleRatePerPackagePaise))
@@ -426,11 +444,15 @@ export async function submitSupplierPurchaseInvoice(params: {
         rawLine.taxBasis === 'inclusive' || rawLine.taxBasis === 'exclusive'
           ? rawLine.taxBasis
           : (poItem?.taxBasis || product.rateTaxBasis || 'exclusive');
-      const discountPercent = Number(rawLine.discountPercent ?? 0);
+      const discountPercent =
+        rawLine.discountPercent != null ? Number(rawLine.discountPercent) : Number(poItem?.discountPercent ?? 0);
       const discountFlatPaise =
         rawLine.discountAmountPaise != null
           ? Math.round(Number(rawLine.discountAmountPaise))
-          : toPaiseOptional(rawLine.discountAmount) ?? 0;
+          : toPaiseOptional(rawLine.discountAmount) ?? poProRataDiscPaise;
+
+      const staffFlaggedRateMismatch = Boolean(rawLine.staffFlaggedRateMismatch);
+      const staffCommercialNote = rawLine.staffCommercialNote ? String(rawLine.staffCommercialNote).trim() : undefined;
 
       if (gstPercent < 0 || gstPercent > 100 || discountPercent < 0 || discountPercent > 100) {
         throw new ErpError(400, 'INVALID_TAX_OR_DISCOUNT', 'GST and discount percentages must be between 0 and 100');
@@ -497,6 +519,13 @@ export async function submitSupplierPurchaseInvoice(params: {
       if (mrpCeilingPerPkgPaise && mrpCeilingPerPkgPaise > 0 && wholesaleInclGstPerPkgPaise > mrpCeilingPerPkgPaise) {
         discrepancyFlags.push('WHOLESALE_EXCEEDS_MRP');
         discrepancySummarySet.add(`${product.name}: GST-inclusive wholesale rate exceeds MRP`);
+      }
+
+      if (staffFlaggedRateMismatch) {
+        discrepancyFlags.push('STAFF_FLAGGED_RATE_MISMATCH');
+        discrepancySummarySet.add(
+          `${product.name}: Staff flagged supplier paper bill rate/commercial mismatch${staffCommercialNote ? ` (${staffCommercialNote})` : ''} for Admin review`
+        );
       }
 
       if (damagedQtyPackages > 0 || rejectedQtyPackages > 0) {
@@ -618,6 +647,8 @@ export async function submitSupplierPurchaseInvoice(params: {
         gstAmountPaise: actualCost.gstPaise,
         lineTotalAmount: fromPaise(actualCost.totalPayablePaise),
         lineTotalAmountPaise: actualCost.totalPayablePaise,
+        staffFlaggedRateMismatch,
+        staffCommercialNote,
         remarks: rawLine.remarks?.trim() || undefined,
 
         orderedPackages,
@@ -643,7 +674,9 @@ export async function submitSupplierPurchaseInvoice(params: {
         resolutionAction: 'NONE',
         approvedPackages: submissionDefaultApprovedPkgs,
         approvedFreePackages: freeQtyPackages,
-        approvedRatePerPackagePaise: wholesaleRatePerPackagePaise,
+        approvedRatePerPackagePaise: submitterIsFinancial
+          ? wholesaleRatePerPackagePaise
+          : (agreedRatePerPackagePaise ?? (poItem ? getPoItemRatePerPackagePaise(poItem) : wholesaleRatePerPackagePaise)),
       });
     }
 
@@ -670,6 +703,13 @@ export async function submitSupplierPurchaseInvoice(params: {
           remainingPackages: rem,
         });
       }
+    }
+
+    if (staffFlaggedCommercialIssue) {
+      hasAnyDiscrepancy = true;
+      discrepancySummarySet.add(
+        `Header commercial mismatch flagged by Staff${staffCommercialIssueNote ? `: ${String(staffCommercialIssueNote).trim()}` : ''}`
+      );
     }
 
     let reconciliationStatus: ReconciliationStatus = 'Matched';
@@ -700,6 +740,8 @@ export async function submitSupplierPurchaseInvoice(params: {
           attachmentUrl: safeAttachment.attachmentUrl,
           attachmentName: safeAttachment.attachmentName,
           invoiceNotes: invoiceNotes?.trim() || undefined,
+          staffFlaggedCommercialIssue: Boolean(staffFlaggedCommercialIssue),
+          staffCommercialIssueNote: staffCommercialIssueNote?.trim() || undefined,
           items: reconciledItems,
           missingProductsSummary,
           actualSubtotalPaise,
@@ -931,6 +973,7 @@ export async function postSupplierInvoiceGrn(params: {
     const ownershipType: 'owned' | 'consignment' = po.purchaseType === 'consignment' ? 'consignment' : 'owned';
 
     const grItems: any[] = [];
+    const touchedProductIds = new Set<string>();
     let totalAcceptedPackages = 0;
     let totalGrnPayablePaise = 0;
 
@@ -1008,9 +1051,11 @@ export async function postSupplierInvoiceGrn(params: {
           tenantId,
           productId: product._id,
           supplierId: inv.supplierId,
+          purchaseOrderId: po._id,
           companyDealId: po.companyDealId,
           ownershipType,
           batchNumber: line.batchNumber,
+          manufacturerBatchNumber: line.batchNumber,
           manufactureDate: line.manufactureDate,
           expiryDate: line.expiryDate,
           purchaseDate: inv.invoiceDate || new Date(),
@@ -1020,6 +1065,10 @@ export async function postSupplierInvoiceGrn(params: {
           damagedQtyBase: damagedBaseQty,
           rejectedQtyBase: rejectedBaseQty,
           purchaseRatePaise: unitBaseCostPaise,
+          taxBasis: line.taxBasis === 'inclusive' ? 'inclusive' : 'exclusive',
+          gstPercent: Number(line.gstPercent || 0),
+          purchaseDiscountPercent: Number(line.discountPercent || 0),
+          purchaseDiscountPaise: linePricing.discountPaise,
           gstPaise: linePricing.gstPaise,
           landedCostPaise: unitBaseCostPaise,
           goodsReceiptId: grId,
@@ -1032,6 +1081,7 @@ export async function postSupplierInvoiceGrn(params: {
         });
         createdBatchId = batch._id;
       }
+      touchedProductIds.add(String(product._id));
 
       if (line.purchaseOrderItemId) {
         const poItem = (po.items || []).id(line.purchaseOrderItemId);
@@ -1073,6 +1123,12 @@ export async function postSupplierInvoiceGrn(params: {
         expiryDate: line.expiryDate,
         mrpPaise: batchMrpPaise,
         purchaseRatePaise: unitBaseCostPaise,
+        purchaseRatePerPackagePaise: approvedPkgRatePaise,
+        taxBasis: line.taxBasis === 'inclusive' ? 'inclusive' : 'exclusive',
+        gstPercent: Number(line.gstPercent || 0),
+        discountPercent: Number(line.discountPercent || 0),
+        discountPaise: linePricing.discountPaise,
+        hsnCode: line.hsnCode || undefined,
         unitCostPaise: unitBaseCostPaise,
         landedCostPaise: unitBaseCostPaise,
       });
@@ -1113,6 +1169,11 @@ export async function postSupplierInvoiceGrn(params: {
     inv.reviewStatus = 'GRN_POSTED';
     inv.reconciliationStatus = 'Completed';
     await inv.save({ session });
+
+    // Chronological GRN -> Product Master synchronization (never overwrites approved selling rates)
+    for (const pid of touchedProductIds) {
+      await recomputeProductProcurementSync({ productId: pid, session });
+    }
 
     // Re-evaluate remaining unposted / unresolved invoices on this PO
     const remainingOpenInvoices = await SupplierPurchaseInvoice.countDocuments({

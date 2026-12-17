@@ -105,6 +105,8 @@ router.post('/invoices', requirePermission('purchases:receive'), async (req: any
       attachmentUrl,
       attachmentName,
       invoiceNotes,
+      staffFlaggedCommercialIssue,
+      staffCommercialIssueNote,
       items,
       idempotencyKey,
     } = req.body;
@@ -119,6 +121,8 @@ router.post('/invoices', requirePermission('purchases:receive'), async (req: any
       attachmentUrl,
       attachmentName,
       invoiceNotes,
+      staffFlaggedCommercialIssue,
+      staffCommercialIssueNote,
       items,
       idempotencyKey: idempotencyKey || req.headers['idempotency-key'],
       submittedBy: req.user.id,

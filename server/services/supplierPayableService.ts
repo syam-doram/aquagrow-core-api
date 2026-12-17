@@ -36,6 +36,7 @@ import { computeBaseUnitsPerPackage } from '../utils/packageConversion.js';
 import { withTransaction } from '../utils/transaction.js';
 import { ErpError } from './erpErrors.js';
 import { nextSequenceNumber } from './sequenceService.js';
+import { recomputeProductProcurementSync } from './procurementSyncService.js';
 
 export type CanonicalPoStatus =
   | 'DRAFT'
@@ -1198,6 +1199,13 @@ export async function reverseGoodsReceipt(params: {
 
     await recalculatePurchaseOrderPayableState(po, session);
     await recalculateSupplierPayableState(po.supplierId, session);
+
+    const reversedProductIds: string[] = Array.from(
+      new Set((gr.items || []).map((x: any) => String(x.productId || '')).filter(Boolean))
+    );
+    for (const pid of reversedProductIds) {
+      await recomputeProductProcurementSync({ productId: pid, session });
+    }
 
     await logAudit({
       tenantId,
@@ -2957,7 +2965,7 @@ export async function getSupplierProductsWithRateHistory(params: {
 
   for (const gr of grns as any[]) {
     const po = poById.get(String(gr.purchaseOrderId));
-    const receiptDate = new Date(gr.receiptDate || gr.createdAt);
+    const receiptDate = new Date(gr.supplierInvoiceDate || gr.receiptDate || gr.createdAt);
     for (const grIt of gr.items || []) {
       const pid = String(grIt.productId || '');
       if (!pid) continue;
@@ -2974,7 +2982,7 @@ export async function getSupplierProductsWithRateHistory(params: {
           (b: any) =>
             String(b.goodsReceiptId) === String(gr._id) &&
             String(b.productId) === pid &&
-            (!grIt.batchNumber || b.batchNumber === grIt.batchNumber)
+            (!grIt.batchNumber || b.batchNumber === grIt.batchNumber || b.manufacturerBatchNumber === grIt.batchNumber)
         ) ||
         null;
 
@@ -2982,7 +2990,9 @@ export async function getSupplierProductsWithRateHistory(params: {
       const baseQty = Number(grIt.acceptedBaseQty ?? acceptedPkgs * baseUnitsPerPkg);
 
       let ratePerPkgPaise: number | null = null;
-      if (poItem?.ratePerPackagePaise != null && Number(poItem.ratePerPackagePaise) > 0) {
+      if (grIt.purchaseRatePerPackagePaise != null && Number(grIt.purchaseRatePerPackagePaise) > 0) {
+        ratePerPkgPaise = Number(grIt.purchaseRatePerPackagePaise);
+      } else if (poItem?.ratePerPackagePaise != null && Number(poItem.ratePerPackagePaise) > 0) {
         ratePerPkgPaise = Number(poItem.ratePerPackagePaise);
       } else if (poItem?.ratePaise != null && Number(poItem.ratePaise) > 0) {
         ratePerPkgPaise = Number(poItem.ratePaise);
@@ -3147,13 +3157,14 @@ export async function getSupplierProductPurchaseHistory(params: {
       const row: any = {
         goodsReceiptId: gr._id,
         receiptNumber: gr.receiptNumber,
-        date: gr.receiptDate || gr.createdAt,
+        date: gr.supplierInvoiceDate || gr.receiptDate || gr.createdAt,
         purchaseOrderId: po?._id || gr.purchaseOrderId,
         poNumber: po?.poNumber || null,
         isOrphanGrn: !po,
         supplierInvoiceNumber: gr.supplierInvoiceNumber || po?.supplierInvoiceNumber || null,
         batchId: batch?._id || grIt.batchId || null,
         batchNumber: grIt.batchNumber || batch?.batchNumber || null,
+        manufacturerBatchNumber: batch?.manufacturerBatchNumber || grIt.batchNumber || null,
         acceptedPackages: acceptedPkgs,
         freeAcceptedPackages: freePkgs,
         baseQty,
@@ -3165,7 +3176,9 @@ export async function getSupplierProductPurchaseHistory(params: {
 
       if (isFinancial) {
         let actualRatePaise: number | null = null;
-        if (poItem?.ratePerPackagePaise != null && Number(poItem.ratePerPackagePaise) > 0) {
+        if (grIt.purchaseRatePerPackagePaise != null && Number(grIt.purchaseRatePerPackagePaise) > 0) {
+          actualRatePaise = Number(grIt.purchaseRatePerPackagePaise);
+        } else if (poItem?.ratePerPackagePaise != null && Number(poItem.ratePerPackagePaise) > 0) {
           actualRatePaise = Number(poItem.ratePerPackagePaise);
         } else if (poItem?.ratePaise != null && Number(poItem.ratePaise) > 0) {
           actualRatePaise = Number(poItem.ratePaise);
@@ -3183,9 +3196,9 @@ export async function getSupplierProductPurchaseHistory(params: {
               : null;
 
         row.actualRatePerPkgPaise = actualRatePaise;
-        row.gstPercent = poItem?.gstPercent ?? batch?.gstPercent ?? null;
-        row.taxBasis = poItem?.taxBasis ?? batch?.taxBasis ?? null;
-        row.discountPercent = poItem?.discountPercent ?? batch?.purchaseDiscountPercent ?? null;
+        row.gstPercent = grIt.gstPercent ?? poItem?.gstPercent ?? batch?.gstPercent ?? null;
+        row.taxBasis = grIt.taxBasis ?? poItem?.taxBasis ?? batch?.taxBasis ?? null;
+        row.discountPercent = grIt.discountPercent ?? poItem?.discountPercent ?? batch?.purchaseDiscountPercent ?? null;
         row.mrpPaise = grIt.mrpPaise ?? batch?.mrpPaise ?? poItem?.mrpPaise ?? null;
         row.allocatedExpenseSharePaise = batch?.allocatedExpensePaise != null ? Number(batch.allocatedExpensePaise) : null;
         row.landedCostPerPkgPaise = landedCostPerPkgPaise;
