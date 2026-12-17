@@ -45,7 +45,19 @@ import {
   validateStagingConnectionUri,
 } from '../scripts/inspect-shop-erp-staging.mjs';
 import { generateDryRunMigrationManifest } from '../scripts/dry-run-shop-erp-reconciliation.mjs';
-import { spawnSync } from 'node:child_process';
+import { spawn } from 'node:child_process';
+
+function runCliAsync(args: string[], env: Record<string, string | undefined>) {
+  return new Promise<{ status: number | null }>((resolve, reject) => {
+    const child = spawn(process.execPath, args, {
+      cwd: process.cwd(),
+      env: env as NodeJS.ProcessEnv,
+      stdio: 'ignore',
+    });
+    child.on('error', reject);
+    child.on('close', (code) => resolve({ status: code }));
+  });
+}
 
 let server: Server;
 let baseUrl: string;
@@ -56,11 +68,14 @@ before(async () => {
   server = await new Promise<Server>((resolve) => {
     const listener = app.listen(0, '127.0.0.1', () => resolve(listener));
   });
+  // Keep test keep-alive sockets open across multi-second CLI subprocess checks
+  server.keepAliveTimeout = 60000;
   baseUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
 });
 
 after(async () => {
   if (server) {
+    server.closeAllConnections?.();
     await new Promise<void>((resolve, reject) => {
       server.close((err) => (err ? reject(err) : resolve()));
     });
@@ -540,7 +555,7 @@ test('Dry-run classifier accurately distinguishes Mobile AquaShop, Shop ERP Orde
   assert.equal(manifest.reconciliationChecks.expectedShopErpOrdersAdded, 1);
 });
 
-test('Staging inspection URI & user privilege checks enforce strict aquagrow_staging / aquagrow_staging_user isolation', () => {
+test('Staging inspection URI & user privilege checks enforce strict aquagrow_staging / aquagrow_staging_user isolation', async () => {
   const valid = validateStagingConnectionUri('mongodb+srv://aquagrow_staging_user:pass@cluster.mongodb.net/aquagrow_staging?retryWrites=false');
   assert.equal(valid.dbName, 'aquagrow_staging');
   assert.equal(valid.username, 'aquagrow_staging_user');
@@ -588,10 +603,9 @@ test('Staging inspection URI & user privilege checks enforce strict aquagrow_sta
 
   // CLI end-to-end guard verification
   for (const envUri of ['', 'mongodb://syamkdoram_db_user:pass@127.0.0.1:27017/aquagrow', 'mongodb://aquagrow_staging_user:pass@127.0.0.1:27017/test']) {
-    const child = spawnSync(process.execPath, ['scripts/inspect-shop-erp-staging.mjs'], {
-      cwd: process.cwd(),
-      env: { ...process.env, STAGING_MONGODB_URI: envUri },
-      encoding: 'utf8',
+    const child = await runCliAsync(['scripts/inspect-shop-erp-staging.mjs'], {
+      ...process.env,
+      STAGING_MONGODB_URI: envUri,
     });
     assert.notEqual(child.status, 0, 'Inspection CLI must reject missing/aquagrow/test STAGING_MONGODB_URI');
   }

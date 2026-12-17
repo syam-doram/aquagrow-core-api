@@ -115,6 +115,14 @@ router.get('/admin-review', requireAnyAdmin, requirePermission('products:view'),
       billingEligibleCount: items.filter((i) => i.billingEligible).length,
       billingBlockedCount: items.filter((i) => !i.billingEligible).length,
       reviewRequiredCount: items.filter((i) => i.adminReviewRequired).length,
+      missingGstOrHsnCount: items.filter(
+        (i) =>
+          Array.isArray(i.billingErrors) &&
+          i.billingErrors.some((e: any) => /HSN|TAX|GST/i.test(String(e?.code || e?.message || e || '')))
+      ).length,
+      pendingPriceSyncCount: items.filter(
+        (i) => !i.billingEligible && ((i.latestPurchaseRatePaise || 0) > 0 || (i.stockQuantity || 0) > 0)
+      ).length,
       items,
     });
   } catch (err) {
@@ -138,7 +146,7 @@ router.get('/inventory/stock', requirePermission('products:view'), async (req, r
 // ── GET /inventory/expiry — MUST be before /:id ───────────────────────────────
 router.get('/inventory/expiry', requirePermission('products:view'), async (req, res) => {
   try {
-    const days = Number(req.query.days) || 60;
+    const days = Math.max(1, Number(req.query.days) || 30);
     const cutoff = new Date(Date.now() + days * 24 * 3600 * 1000);
 
     const batches = await Batch.find({
@@ -146,7 +154,9 @@ router.get('/inventory/expiry', requirePermission('products:view'), async (req, 
       availableQuantity: { $gt: 0 },
       status: 'active',
     })
-      .populate('productId', 'name code unit baseStockUnit')
+      .populate('productId', 'name code company packageType packSize unit baseStockUnit unitConversions')
+      .populate('supplierId', 'name code')
+      .populate('goodsReceiptId', 'receiptNumber purchaseOrderId')
       .sort({ expiryDate: 1 });
 
     res.json(serializeBatches(batches, req.user?.role));

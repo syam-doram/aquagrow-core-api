@@ -12,6 +12,10 @@ import { withTransaction } from '../utils/transaction.js';
 import { logAudit } from '../utils/auditLog.js';
 import { nextSequenceNumber } from './sequenceService.js';
 import { ErpError } from './erpErrors.js';
+import {
+  recalculatePurchaseOrderPayableState,
+  recalculateSupplierPayableState,
+} from './supplierPayableService.js';
 
 /**
  * Creates a draft Supplier Return after validating supplier, batches, returnability, and available quantities.
@@ -331,10 +335,15 @@ export async function approveAndExecuteSupplierReturn(params: {
           const po: any = await PurchaseOrder.findById(ret.purchaseOrderId).session(session);
           if (po) {
             po.creditNoteAdjustedPaise = (po.creditNoteAdjustedPaise || 0) + adjustedPayablePaise;
-            const netDue = Math.max(0, (po.totalExpectedAmountPaise || 0) - po.creditNoteAdjustedPaise - (po.paidAmountPaise || 0));
+            const payableBase = po.confirmedPayablePaise ?? po.totalReceivedAmountPaise ?? po.totalExpectedAmountPaise ?? 0;
+            const netDue = Math.max(0, payableBase - po.creditNoteAdjustedPaise - (po.paidAmountPaise || 0));
             po.balancePaise = netDue;
-            if (netDue === 0 && (po.totalExpectedAmountPaise || 0) > 0) po.paymentStatus = 'paid';
+            if (netDue === 0 && payableBase > 0) po.paymentStatus = 'paid';
             await po.save({ session });
+            await recalculatePurchaseOrderPayableState(po, session);
+            if (mongoose.connection.readyState === 1) {
+              await recalculateSupplierPayableState(po.supplierId, session);
+            }
           }
         }
       } else if (ret.settlementMode === 'cash_refund') {
@@ -461,6 +470,12 @@ export async function settleConsignmentStock(params: {
             tenantId,
             paymentNumber,
             supplierId: supplier._id,
+            allocationMode: 'consignment',
+            verificationStatus: 'VERIFIED',
+            allocatedAmountPaise: totalPayablePaise,
+            allocatedAmount: fromPaise(totalPayablePaise),
+            unallocatedAmountPaise: 0,
+            unallocatedAmount: 0,
             amountPaise: totalPayablePaise,
             amount: fromPaise(totalPayablePaise),
             method: params.paymentMethod || 'Bank',

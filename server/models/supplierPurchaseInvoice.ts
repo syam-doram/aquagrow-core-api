@@ -64,6 +64,8 @@ const SupplierInvoiceItemSchema = new mongoose.Schema(
     gstAmountPaise:               { type: Number, default: 0, min: 0 },
     lineTotalAmount:              { type: Number, default: 0 },
     lineTotalAmountPaise:         { type: Number, default: 0, min: 0 },
+    staffFlaggedRateMismatch:     { type: Boolean, default: false },
+    staffCommercialNote:          { type: String, trim: true },
     remarks:                      { type: String, trim: true },
 
     // Computed reconciliation vs PO & Product Master (never mutates original PO or Product Master)
@@ -172,6 +174,8 @@ const SupplierPurchaseInvoiceSchema = new mongoose.Schema(
     },
     discrepancyCount:       { type: Number, default: 0, min: 0 },
     discrepancySummary:     [{ type: String }],
+    staffFlaggedCommercialIssue: { type: Boolean, default: false },
+    staffCommercialIssueNote:    { type: String, trim: true },
     adminResolutionNotes:   { type: String, trim: true },
     reviewedBy:             { type: String },
     reviewedAt:             { type: Date },

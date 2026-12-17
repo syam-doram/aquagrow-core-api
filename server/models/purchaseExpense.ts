@@ -14,6 +14,24 @@ const VehicleDetailsSchema = new mongoose.Schema(
   { _id: false }
 );
 
+const ExpensePaymentEntrySchema = new mongoose.Schema(
+  {
+    paymentEntryId:  { type: String, required: true, trim: true },
+    amountPaise:     { type: Number, required: true, min: 1 },
+    amount:          { type: Number, required: true, min: 0.01 },
+    method:          { type: String, enum: ['Cash', 'UPI', 'Bank', 'Cheque'], required: true },
+    referenceNumber: { type: String, trim: true },
+    paidAt:          { type: Date, default: Date.now },
+    paidBy:          { type: String, required: true },
+    notes:           { type: String, trim: true },
+    status:          { type: String, enum: ['POSTED', 'REVERSED'], default: 'POSTED' },
+    reversedBy:      { type: String },
+    reversedAt:      { type: Date },
+    reversalReason:  { type: String, trim: true },
+  },
+  { _id: false }
+);
+
 const PurchaseExpenseSchema = new mongoose.Schema(
   {
     tenantId:           { type: String, default: 'shop', index: true },
@@ -24,11 +42,19 @@ const PurchaseExpenseSchema = new mongoose.Schema(
       enum: ['freight', 'transport', 'truck_rent', 'own_vehicle_fuel', 'vehicle_rental', 'loading', 'unloading', 'labour', 'other'],
       required: true,
     },
+    payableParty: {
+      type: String,
+      enum: ['THIRD_PARTY', 'SUPPLIER', 'SELF'],
+      default: 'THIRD_PARTY',
+    },
     amountPaise:        { type: Number, min: 0 },
     amount:             { type: Number, required: true, min: 0 },
+    paidAmountPaise:    { type: Number, min: 0 },
+    balancePaise:       { type: Number, min: 0 },
     expenseDate:        { type: Date, default: Date.now },
     paymentMethod:      { type: String, enum: ['Cash', 'UPI', 'Bank', 'Cheque', 'Credit', 'Paid by Supplier'], default: 'Cash' },
     paymentStatus:      { type: String, enum: ['paid', 'unpaid', 'partial'], default: 'paid' },
+    expensePayments:    [ExpensePaymentEntrySchema],
     referenceNumber:    { type: String, trim: true },
     paidBy:             { type: String, trim: true },
     notes:              { type: String },
@@ -39,6 +65,10 @@ const PurchaseExpenseSchema = new mongoose.Schema(
     allocatedAt:        { type: Date },
     allocatedBy:        { type: String },
     allocatedBatchIds:  [{ type: mongoose.Schema.Types.ObjectId, ref: 'Batch' }],
+    status:             { type: String, enum: ['ACTIVE', 'REVERSED'], default: 'ACTIVE', index: true },
+    reversedBy:         { type: String },
+    reversedAt:         { type: Date },
+    reversalReason:     { type: String, trim: true },
     idempotencyKey:     { type: String, sparse: true, unique: true },
     createdBy:          { type: String, required: true },
   },

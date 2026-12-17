@@ -31,6 +31,18 @@ const SupplierSchema = new mongoose.Schema(
     paymentTermsDays:        { type: Number, default: 0, min: 0 },
     creditLimitPaise:        { type: Number, default: 0, min: 0 },
     outstandingPayablePaise: { type: Number, default: 0 },
+    unallocatedAdvancePaise: { type: Number, default: 0, min: 0 },
+    openPoCommitmentPaise:   { type: Number, default: 0, min: 0 },
+    documents: [
+      {
+        title:        { type: String, required: true, trim: true },
+        documentType: { type: String, trim: true, default: 'agreement' },
+        url:          { type: String, trim: true },
+        notes:        { type: String, trim: true },
+        uploadedBy:   { type: String },
+        uploadedAt:   { type: Date, default: Date.now },
+      },
+    ],
     bankDetails: {
       accountName:   { type: String, trim: true },
       bankName:      { type: String, trim: true },

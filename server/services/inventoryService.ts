@@ -17,6 +17,7 @@ import { computeNormalizedProductPricing } from '../utils/productReadiness.js';
 import { withTransaction } from '../utils/transaction.js';
 import { logAudit } from '../utils/auditLog.js';
 import { ErpError } from './erpErrors.js';
+import { recomputeProductProcurementSync } from './procurementSyncService.js';
 
 export interface BatchCandidate {
   _id: any;
@@ -389,6 +390,8 @@ export interface ReceiveStockBatchParams {
   companyDealId?: string | mongoose.Types.ObjectId;
   ownershipType?: 'owned' | 'consignment';
   batchNumber: string;
+  manufacturerBatchNumber?: string;
+  purchaseOrderId?: mongoose.Types.ObjectId;
   manufactureDate?: Date | string | null;
   expiryDate?: Date | string | null;
   purchaseDate?: Date | string | null;
@@ -398,6 +401,10 @@ export interface ReceiveStockBatchParams {
   damagedQtyBase?: number;
   rejectedQtyBase?: number;
   purchaseRatePaise?: number;
+  taxBasis?: 'inclusive' | 'exclusive';
+  gstPercent?: number;
+  purchaseDiscountPercent?: number;
+  purchaseDiscountPaise?: number;
   gstPaise?: number;
   landedCostPaise?: number;
   goodsReceiptId?: mongoose.Types.ObjectId;
@@ -419,6 +426,8 @@ export async function receiveStockIntoBatch(params: ReceiveStockBatchParams) {
     companyDealId,
     ownershipType = 'owned',
     batchNumber,
+    manufacturerBatchNumber,
+    purchaseOrderId,
     manufactureDate,
     expiryDate,
     purchaseDate,
@@ -428,6 +437,10 @@ export async function receiveStockIntoBatch(params: ReceiveStockBatchParams) {
     damagedQtyBase = 0,
     rejectedQtyBase = 0,
     purchaseRatePaise,
+    taxBasis,
+    gstPercent,
+    purchaseDiscountPercent,
+    purchaseDiscountPaise,
     gstPaise,
     landedCostPaise,
     goodsReceiptId,
@@ -474,16 +487,44 @@ export async function receiveStockIntoBatch(params: ReceiveStockBatchParams) {
   }
 
   const cleanBatchNo = String(batchNumber).trim();
+  const cleanMfgBatchNo = String(manufacturerBatchNumber || cleanBatchNo).trim();
   const unitCostPaise = landedCostPaise ?? purchaseRatePaise ?? 0;
 
+  let targetBatchNo = cleanBatchNo;
   let batch: any = await Batch.findOne({ productId: product._id, batchNumber: cleanBatchNo }).session(session);
-  if (batch) {
+  const canSafelyMergeIntoExisting =
+    batch &&
+    !goodsReceiptId &&
+    !batch.goodsReceiptId &&
+    String(batch.supplierId || '') === String(supplierId || '') &&
+    (batch.purchaseRatePaise ?? null) === (purchaseRatePaise ?? null);
+
+  if (batch && !canSafelyMergeIntoExisting) {
+    // Preserve immutable historical Batch snapshot: assign collision-safe unique internal batchNumber
+    // while retaining the printed `manufacturerBatchNumber`.
+    const suffixBase = goodsReceiptId
+      ? String(goodsReceiptId).slice(-6).toUpperCase()
+      : purchaseOrderId
+        ? String(purchaseOrderId).slice(-6).toUpperCase()
+        : String(Date.now()).slice(-6);
+    let candidate = `${cleanBatchNo} [${suffixBase}]`;
+    let attempt = 1;
+    while (await Batch.findOne({ productId: product._id, batchNumber: candidate }).session(session)) {
+      attempt += 1;
+      candidate = `${cleanBatchNo} [${suffixBase}-${attempt}]`;
+    }
+    targetBatchNo = candidate;
+    batch = null;
+  }
+
+  if (batch && canSafelyMergeIntoExisting) {
     batch.quantity = (batch.quantity || 0) + acceptedQtyBase;
     batch.availableQuantity = (batch.availableQuantity ?? 0) + acceptedQtyBase;
     batch.receivedQuantity = (batch.receivedQuantity || 0) + acceptedQtyBase;
     batch.freeQuantity = (batch.freeQuantity || 0) + (freeQtyBase || 0);
     batch.damagedQuantity = (batch.damagedQuantity || 0) + (damagedQtyBase || 0);
     batch.rejectedQuantity = (batch.rejectedQuantity || 0) + (rejectedQtyBase || 0);
+    if (!batch.manufacturerBatchNumber) batch.manufacturerBatchNumber = cleanMfgBatchNo;
     if (ownershipType) batch.ownershipType = ownershipType;
     if (companyDealId) batch.companyDealId = companyDealId;
     if (mfgDateObj) batch.manufactureDate = mfgDateObj;
@@ -493,8 +534,13 @@ export async function receiveStockIntoBatch(params: ReceiveStockBatchParams) {
       batch.mrp = fromPaise(mrpPaise);
     }
     if (supplierId) batch.supplierId = supplierId;
+    if (purchaseOrderId) batch.purchaseOrderId = purchaseOrderId;
     if (goodsReceiptId) batch.goodsReceiptId = goodsReceiptId;
     if (receiptId) batch.receiptId = receiptId;
+    if (taxBasis) batch.taxBasis = taxBasis;
+    if (gstPercent != null) batch.gstPercent = gstPercent;
+    if (purchaseDiscountPercent != null) batch.purchaseDiscountPercent = purchaseDiscountPercent;
+    if (purchaseDiscountPaise != null) batch.purchaseDiscountPaise = purchaseDiscountPaise;
     if (purchaseRatePaise != null) {
       batch.purchaseRatePaise = purchaseRatePaise;
       batch.purchaseRate = purchaseRatePaise / 100;
@@ -517,8 +563,10 @@ export async function receiveStockIntoBatch(params: ReceiveStockBatchParams) {
         {
           tenantId,
           productId: product._id,
-          batchNumber: cleanBatchNo,
+          batchNumber: targetBatchNo,
+          manufacturerBatchNumber: cleanMfgBatchNo,
           supplierId: supplierId || undefined,
+          purchaseOrderId: purchaseOrderId || undefined,
           companyDealId: companyDealId || undefined,
           ownershipType,
           goodsReceiptId,
@@ -540,6 +588,10 @@ export async function receiveStockIntoBatch(params: ReceiveStockBatchParams) {
           purchaseRate: purchaseRatePaise != null ? purchaseRatePaise / 100 : undefined,
           unitCostPaise: purchaseRatePaise,
           unitCost: purchaseRatePaise != null ? purchaseRatePaise / 100 : undefined,
+          taxBasis,
+          gstPercent,
+          purchaseDiscountPercent,
+          purchaseDiscountPaise,
           gstPaise,
           gst: gstPaise != null ? gstPaise / 100 : undefined,
           landedCostPaise,
@@ -1020,6 +1072,7 @@ export async function editBatchDetails(params: {
         }
       }
       updates.batchNumber = cleanBatchNo;
+      updates.manufacturerBatchNumber = cleanBatchNo;
     }
 
     let nextMfg: Date | null | undefined = undefined;
@@ -1248,6 +1301,10 @@ export async function correctBatchFinancials(params: {
     batch.lastModifiedBy = editedBy;
     batch.lastModifiedAt = now;
     await batch.save({ session });
+
+    if (batch.goodsReceiptId) {
+      await recomputeProductProcurementSync({ productId: prod._id, session });
+    }
 
     const after = batch.toObject();
     const changedFields = ['purchaseRatePaise', 'landedCostPaise', 'gstPercent', 'taxBasis', 'allocatedExpensePaise', 'purchaseDiscountPercent']

@@ -25,6 +25,16 @@ import { logAudit } from '../utils/auditLog.js';
 import { receiveStockIntoBatch } from './inventoryService.js';
 import { getIstDateKey, nextSequenceNumber } from './sequenceService.js';
 import { ErpError } from './erpErrors.js';
+import { recomputeProductProcurementSync } from './procurementSyncService.js';
+import {
+  computeDueDateFromAnchor,
+  inspectPurchaseOrderDependencies,
+  isQueryReady,
+  recalculatePurchaseOrderPayableState,
+  recalculateSupplierPayableState,
+  recordSupplierPaymentCanonical,
+  resolveExpensePayableParty,
+} from './supplierPayableService.js';
 
 export const PO_CANCELLATION_REASONS = [
   'Incorrect Product / Quantity',
@@ -492,11 +502,14 @@ export async function createPurchaseOrder(params: {
           totalExpectedAmountPaise: computed.totalExpectedAmountPaise,
           totalReceivedAmount: 0,
           totalReceivedAmountPaise: 0,
+          confirmedPayablePaise: 0,
+          committedAmountPaise: 0,
+          supplierReimbursableExpensePaise: 0,
           totalLandedCostPaise: computed.totalExpectedAmountPaise,
           creditNoteAdjustedPaise: 0,
           paidAmount: 0,
           paidAmountPaise: 0,
-          balancePaise: purchaseType === 'consignment' ? 0 : computed.totalExpectedAmountPaise,
+          balancePaise: 0,
           orderDate: orderDate ? new Date(orderDate) : new Date(),
           expectedDeliveryDate: expectedDeliveryDate ? new Date(expectedDeliveryDate) : undefined,
           notes,
@@ -885,7 +898,9 @@ export async function updateDraftPurchaseOrder(params: {
     po.totalExpectedAmount = fromPaise(computed.totalExpectedAmountPaise);
     po.totalExpectedAmountPaise = computed.totalExpectedAmountPaise;
     po.totalLandedCostPaise = computed.totalExpectedAmountPaise;
-    po.balancePaise = po.purchaseType === 'consignment' ? 0 : computed.totalExpectedAmountPaise;
+    po.confirmedPayablePaise = 0;
+    po.committedAmountPaise = 0;
+    po.balancePaise = 0;
     po.status = 'DRAFT';
     po.reconciliationStatus = 'Pending';
     po.updatedBy = updatedBy;
@@ -961,50 +976,45 @@ export async function transitionPurchaseOrderStatus(params: {
         );
       }
 
-      // Guard 1: Prevent direct cancellation if any posted GRN / received quantity exists
-      const [grCount, postedInvCount, pendingInvCount, activePaymentCount, activeExpenseCount] =
-        await Promise.all([
-          GoodsReceipt.countDocuments({ purchaseOrderId: po._id }).session(session),
-          SupplierPurchaseInvoice.countDocuments({
-            purchaseOrderId: po._id,
-            reviewStatus: 'GRN_POSTED',
-          }).session(session),
-          SupplierPurchaseInvoice.countDocuments({
-            purchaseOrderId: po._id,
-            reviewStatus: { $in: ['PENDING_REVIEW', 'DISCREPANCY_REVIEW', 'RESOLVED_READY_TO_POST'] },
-          }).session(session),
-          SupplierPayment.countDocuments({
-            $or: [{ purchaseOrderId: po._id }, { 'poAllocations.purchaseOrderId': po._id }],
-          }).session(session),
-          PurchaseExpense.countDocuments({
-            purchaseOrderId: po._id,
-          }).session(session),
-        ]);
+      // Guard 1: Mandatory dependency checks — never cancel if active GRNs, batches,
+      // unreversed financial transactions, supplier returns, or open invoices exist.
+      const [depReport, pendingInvCount] = await Promise.all([
+        inspectPurchaseOrderDependencies(String(po._id), session),
+        SupplierPurchaseInvoice.countDocuments({
+          purchaseOrderId: po._id,
+          reviewStatus: { $in: ['PENDING_REVIEW', 'DISCREPANCY_REVIEW', 'RESOLVED_READY_TO_POST'] },
+        }).session(session),
+      ]);
 
       const hasReceivedQty = (po.items || []).some(
         (it: any) =>
           Number(it.receivedPackages ?? it.receivedQty ?? 0) > 0 ||
           Number(it.receivedFreeQty ?? 0) > 0
       );
-      if (grCount > 0 || postedInvCount > 0 || hasReceivedQty || Number(po.totalReceivedAmountPaise || 0) > 0) {
+      if (
+        depReport.counts.activeGrns > 0 ||
+        hasReceivedQty ||
+        Number(po.totalReceivedAmountPaise || 0) > 0
+      ) {
         throw new ErpError(
           409,
           'PO_HAS_POSTED_GRN',
-          `Cannot cancel PO ${po.poNumber} because posted Goods Receipts (GRNs) exist. Record a Supplier Return / credit note instead.`
+          `Cannot cancel PO ${po.poNumber} because posted Goods Receipts (GRNs) exist. Reverse eligible GRNs or record a Supplier Return / credit note instead.`
         );
       }
 
       if (
-        activePaymentCount > 0 ||
+        depReport.counts.activePayments > 0 ||
+        depReport.counts.activeExpenses > 0 ||
+        depReport.counts.supplierReturns > 0 ||
         Number(po.paidAmountPaise || 0) > 0 ||
         Number(po.creditNoteAdjustedPaise || 0) > 0 ||
-        activeExpenseCount > 0 ||
         Number(po.allocatedExpenseTotalPaise || 0) > 0
       ) {
         throw new ErpError(
           409,
           'PO_HAS_FINANCIAL_TRANSACTIONS',
-          `Cannot cancel PO ${po.poNumber} because unreversed supplier payments or procurement expense transactions exist on this order.`
+          `Cannot cancel PO ${po.poNumber} because unreversed supplier payments, supplier returns, or procurement expense transactions exist on this order.`
         );
       }
 
@@ -1026,6 +1036,8 @@ export async function transitionPurchaseOrderStatus(params: {
       po.cancelledAt = now;
       po.reconciliationStatus = 'Not Applicable';
       po.hasUnresolvedDiscrepancies = false;
+      po.confirmedPayablePaise = 0;
+      po.committedAmountPaise = 0;
       po.balancePaise = 0;
 
       await po.save({ session });
@@ -1102,7 +1114,10 @@ export async function transitionPurchaseOrderStatus(params: {
     if (params.supplierInvoiceNumber) po.supplierInvoiceNumber = params.supplierInvoiceNumber.trim();
     if (params.supplierInvoiceDate) po.supplierInvoiceDate = new Date(params.supplierInvoiceDate);
 
-    await po.save({ session });
+    await recalculatePurchaseOrderPayableState(po, session);
+    if (isQueryReady(PurchaseOrder, 'find') && isQueryReady(GoodsReceipt, 'find') && isQueryReady(SupplierPayment, 'find')) {
+      await recalculateSupplierPayableState(po.supplierId, session);
+    }
 
     await logAudit({
       tenantId: params.tenantId || 'shop',
@@ -1312,18 +1327,24 @@ export async function receivePurchaseOrderGoods(params: {
           tenantId,
           productId: product._id,
           supplierId: po.supplierId,
+          purchaseOrderId: po._id,
           companyDealId: po.companyDealId,
           ownershipType,
           batchNumber: batchNum,
+          manufacturerBatchNumber: batchNum,
           manufactureDate,
           expiryDate,
-          purchaseDate: po.orderDate || new Date(),
+          purchaseDate: supplierInvoiceDate ? new Date(supplierInvoiceDate) : po.orderDate || new Date(),
           mrpPaise: batchMrpPaise,
           acceptedQtyBase: totalSellableBaseQty,
           freeQtyBase: freeBaseQty,
           damagedQtyBase: damagedBaseQty,
           rejectedQtyBase: rejectedBaseQty,
           purchaseRatePaise: unitBaseCostPaise,
+          taxBasis: poItem.taxBasis === 'inclusive' ? 'inclusive' : 'exclusive',
+          gstPercent: Number(poItem.gstPercent || 0),
+          purchaseDiscountPercent: Number(poItem.discountPercent || 0),
+          purchaseDiscountPaise: itemLinePricing.discountPaise,
           gstPaise: itemLinePricing.gstPaise,
           landedCostPaise: unitBaseCostPaise,
           goodsReceiptId: grId,
@@ -1355,7 +1376,12 @@ export async function receivePurchaseOrderGoods(params: {
         ownershipType,
         acceptedQty,
         freeAcceptedQty,
+        acceptedPackages: acceptedQty,
+        freeAcceptedPackages: freeAcceptedQty,
         acceptedBaseQty: totalSellableBaseQty,
+        packageType: poItem.packageType || product.packageType,
+        packSize: poItem.packSize ?? product.packSize,
+        measurementUnit: poItem.measurementUnit || poItem.unit || product.unit,
         damagedQty,
         rejectedQty,
         missingQty,
@@ -1366,6 +1392,12 @@ export async function receivePurchaseOrderGoods(params: {
         expiryDate: expiryDate ? new Date(expiryDate) : undefined,
         mrpPaise: batchMrpPaise,
         purchaseRatePaise: unitBaseCostPaise,
+        purchaseRatePerPackagePaise: ratePaise,
+        taxBasis: poItem.taxBasis === 'inclusive' ? 'inclusive' : 'exclusive',
+        gstPercent: Number(poItem.gstPercent || 0),
+        discountPercent: Number(poItem.discountPercent || 0),
+        discountPaise: itemLinePricing.discountPaise,
+        hsnCode: poItem.hsnCode || product.hsnCode || undefined,
         unitCostPaise: unitBaseCostPaise,
         landedCostPaise: unitBaseCostPaise,
       });
@@ -1394,6 +1426,11 @@ export async function receivePurchaseOrderGoods(params: {
       { session }
     );
 
+    const receivedProdIds = [...new Set(grItems.map((it) => String(it.productId)))];
+    for (const pid of receivedProdIds) {
+      await recomputeProductProcurementSync({ productId: pid, session });
+    }
+
     const allReceived = po.items.every((it: any) => (it.receivedQty || 0) >= (it.orderedQty || 0));
     po.status = allReceived ? 'RECEIVED' : 'PARTIALLY_RECEIVED';
     po.receivedDate = new Date();
@@ -1401,16 +1438,22 @@ export async function receivePurchaseOrderGoods(params: {
     const nextRecPaise = prevRecPaise + grCostPaise;
     po.totalReceivedAmountPaise = nextRecPaise;
     po.totalReceivedAmount = fromPaise(nextRecPaise);
+    po.confirmedPayablePaise = ownershipType === 'consignment' ? 0 : nextRecPaise;
     if (po.allocatedExpenseTotalPaise != null) {
       po.totalLandedCostPaise = nextRecPaise + (po.allocatedExpenseTotalPaise || 0);
     }
     if (supplierInvoiceNumber) po.supplierInvoiceNumber = supplierInvoiceNumber;
     if (supplierInvoiceDate) po.supplierInvoiceDate = new Date(supplierInvoiceDate);
+    if (!po.paymentDueDate && ownershipType === 'owned') {
+      const supForTerms: any = await Supplier.findById(po.supplierId).session(session);
+      const termsDays = po.paymentTermsDays ?? supForTerms?.paymentTermsDays ?? 0;
+      po.paymentDueDate = computeDueDateFromAnchor(po.supplierInvoiceDate || po.receivedDate || po.orderDate, termsDays);
+    }
     if (allReceived) {
       po.logisticsStatus = 'grn_completed';
       po.grnCompletedAt = new Date();
     }
-    await po.save({ session });
+    await recalculatePurchaseOrderPayableState(po, session);
 
     // Link GRN cleanly to active shipments; only mark shipment grn_completed when full PO received
     const shipments: any[] = await PurchaseShipment.find({
@@ -1436,11 +1479,15 @@ export async function receivePurchaseOrderGoods(params: {
 
     // Owned inward accrues supplier payable; consignment payable accrues only when sold units settle
     if (ownershipType === 'owned' && grCostPaise > 0) {
-      await Supplier.findByIdAndUpdate(
-        po.supplierId,
-        { $inc: { outstandingPayablePaise: grCostPaise } },
-        { session }
-      );
+      if (isQueryReady(GoodsReceipt, 'find') && isQueryReady(SupplierPayment, 'find')) {
+        await recalculateSupplierPayableState(po.supplierId, session);
+      } else {
+        await Supplier.findByIdAndUpdate(
+          po.supplierId,
+          { $inc: { outstandingPayablePaise: grCostPaise } },
+          { session }
+        );
+      }
     }
 
     await logAudit({
@@ -1695,8 +1742,10 @@ export async function addPurchaseOrderExpense(params: {
     | 'other';
   amount: number;
   expenseDate?: string | Date;
+  payableParty?: 'THIRD_PARTY' | 'SUPPLIER' | 'SELF';
   paymentMethod?: 'Cash' | 'UPI' | 'Bank' | 'Cheque' | 'Credit' | 'Paid by Supplier';
   paymentStatus?: 'paid' | 'unpaid' | 'partial';
+  paidAmount?: number | string;
   referenceNumber?: string;
   paidBy?: string;
   notes?: string;
@@ -1726,6 +1775,48 @@ export async function addPurchaseOrderExpense(params: {
     const normalizedPaymentMethod =
       rawPaymentMethod === 'Bank Transfer' ? 'Bank' : (rawPaymentMethod || 'Cash');
 
+    const resolvedPayableParty =
+      params.payableParty || resolveExpensePayableParty({ paymentMethod: normalizedPaymentMethod });
+    if (normalizedPaymentMethod === 'Paid by Supplier' && resolvedPayableParty !== 'SUPPLIER' && !params.payableParty) {
+      throw new ErpError(400, 'PAYABLE_PARTY_REQUIRED', 'Specify payableParty classification for Paid by Supplier expense');
+    }
+
+    let paidAmountPaise = 0;
+    if (params.paidAmount != null) {
+      paidAmountPaise = toPaise(params.paidAmount);
+      if (paidAmountPaise < 0 || paidAmountPaise > amountPaise) {
+        throw new ErpError(400, 'INVALID_PAID_AMOUNT', 'paidAmount must be between 0 and total expense amount');
+      }
+    } else if (params.paymentStatus === 'unpaid' || normalizedPaymentMethod === 'Credit' || resolvedPayableParty === 'SUPPLIER') {
+      paidAmountPaise = 0;
+    } else if (params.paymentStatus === 'partial') {
+      throw new ErpError(400, 'PARTIAL_AMOUNT_REQUIRED', 'paidAmount is required when paymentStatus is partial');
+    } else {
+      paidAmountPaise = amountPaise;
+    }
+
+    const balancePaise = Math.max(0, amountPaise - paidAmountPaise);
+    const derivedPaymentStatus: 'paid' | 'unpaid' | 'partial' =
+      balancePaise === 0 ? (amountPaise === 0 ? (params.paymentStatus || 'paid') : 'paid') : paidAmountPaise > 0 ? 'partial' : 'unpaid';
+
+    const expDate = params.expenseDate ? new Date(params.expenseDate) : new Date();
+    const initialPayments =
+      paidAmountPaise > 0 && ['Cash', 'UPI', 'Bank', 'Cheque'].includes(normalizedPaymentMethod)
+        ? [
+            {
+              paymentEntryId: cleanKey ? `${cleanKey}:init` : `EXP-PAY-INIT-${Date.now()}`,
+              amountPaise: paidAmountPaise,
+              amount: fromPaise(paidAmountPaise),
+              method: normalizedPaymentMethod,
+              referenceNumber: params.referenceNumber,
+              paidAt: expDate,
+              paidBy: params.createdBy,
+              notes: params.notes,
+              status: 'POSTED',
+            },
+          ]
+        : [];
+
     const rawVehicle = params.vehicleDetails;
     const normalizedVehicleDetails =
       typeof rawVehicle === 'string'
@@ -1753,22 +1844,32 @@ export async function addPurchaseOrderExpense(params: {
           purchaseOrderId: po._id,
           ...(params.shipmentId && mongoose.Types.ObjectId.isValid(params.shipmentId) ? { shipmentId: params.shipmentId } : {}),
           category: params.category,
+          payableParty: resolvedPayableParty,
           amountPaise,
           amount: fromPaise(amountPaise),
-          expenseDate: params.expenseDate ? new Date(params.expenseDate) : new Date(),
+          paidAmountPaise,
+          balancePaise,
+          expenseDate: expDate,
           paymentMethod: normalizedPaymentMethod,
-          paymentStatus: params.paymentStatus || 'paid',
+          paymentStatus: derivedPaymentStatus,
+          expensePayments: initialPayments,
           referenceNumber: params.referenceNumber,
           paidBy: params.paidBy,
           notes: params.notes,
           vehicleDetails: safeVehicleDetails,
           attachmentUrl: safeAttachment.attachmentUrl,
+          status: 'ACTIVE',
           ...(cleanKey ? { idempotencyKey: cleanKey } : {}),
           createdBy: params.createdBy,
         },
       ],
       { session }
     );
+
+    if (resolvedPayableParty === 'SUPPLIER') {
+      await recalculatePurchaseOrderPayableState(po, session);
+      await recalculateSupplierPayableState(po.supplierId, session);
+    }
 
     await logAudit({
       tenantId: params.tenantId || 'shop',
@@ -1812,7 +1913,7 @@ export async function allocatePurchaseOrderExpenses(params: {
       throw new ErpError(409, 'PO_CANCELLED', `Cannot allocate expenses on cancelled Purchase Order ${po.poNumber}.`);
     }
 
-    const grs: any[] = await GoodsReceipt.find({ purchaseOrderId: po._id }).session(session);
+    const grs: any[] = await GoodsReceipt.find({ purchaseOrderId: po._id, status: { $nin: ['REVERSED', 'VOIDED'] } }).session(session);
     const batchIds = [...new Set(
       grs.flatMap((gr) => (gr.items || []).map((it: any) => it.batchId).filter(Boolean).map(String))
     )];
@@ -1830,7 +1931,7 @@ export async function allocatePurchaseOrderExpenses(params: {
       throw new ErpError(404, 'BATCHES_NOT_FOUND', 'Linked batches not found for expense allocation.');
     }
 
-    const expFilter: any = { purchaseOrderId: po._id };
+    const expFilter: any = { purchaseOrderId: po._id, status: { $ne: 'REVERSED' } };
     if (Array.isArray(expenseIds) && expenseIds.length > 0) {
       expFilter._id = { $in: expenseIds };
     } else {
@@ -1866,6 +1967,7 @@ export async function allocatePurchaseOrderExpenses(params: {
     const allocatedPerBatch = allocateProRataPaise(totalExpensePaise, weights);
     const batchAllocResults: any[] = [];
 
+    const allocatedProductIds = new Set<string>();
     for (let i = 0; i < batches.length; i++) {
       const b = batches[i];
       const addExpensePaise = allocatedPerBatch[i] || 0;
@@ -1882,17 +1984,7 @@ export async function allocatePurchaseOrderExpenses(params: {
       b.unitCostPaise = newLandedUnitPaise;
       b.unitCost = fromPaise(newLandedUnitPaise);
       await b.save({ session });
-
-      await Product.findByIdAndUpdate(
-        b.productId,
-        {
-          $set: {
-            landedCostPerUnitPaise: newLandedUnitPaise,
-            landedCostPerUnit: fromPaise(newLandedUnitPaise),
-          },
-        },
-        { session }
-      );
+      allocatedProductIds.add(String(b.productId));
 
       batchAllocResults.push({
         batchId: b._id,
@@ -1901,6 +1993,11 @@ export async function allocatePurchaseOrderExpenses(params: {
         totalAllocatedExpensePaise: totalExpForBatch,
         newLandedCostPerUnitPaise: newLandedUnitPaise,
       });
+    }
+
+    // Recompute canonical chronological procurement snapshot (respects newer GRNs & updates latest landed cost; never touches historical sold Invoice COGS)
+    for (const pid of allocatedProductIds) {
+      await recomputeProductProcurementSync({ productId: pid, session });
     }
 
     const now = new Date();
@@ -1961,151 +2058,11 @@ export async function allocatePurchaseOrderExpenses(params: {
 }
 
 /**
- * Record supplier payment with multi-PO / partial / FIFO allocation inside an atomic transaction.
+ * Record supplier payment with multi-PO / partial / FIFO / advance allocation inside an atomic transaction.
+ * Delegates to canonical `recordSupplierPaymentCanonical` so PO-level & Supplier-level share one engine.
  */
-export async function recordSupplierPayment(params: {
-  tenantId?: string;
-  supplierId: string;
-  purchaseOrderId?: string;
-  poAllocations?: Array<{ purchaseOrderId: string; amount?: number | string; amountPaise?: number }>;
-  autoAllocateFifo?: boolean;
-  amount: number | string;
-  method: 'Cash' | 'UPI' | 'Bank' | 'Cheque' | 'Credit Adjustment';
-  referenceNumber?: string;
-  paidAt?: string | Date;
-  notes?: string;
-  idempotencyKey?: string;
-  createdBy: string;
-}) {
-  const tenantId = params.tenantId || 'shop';
-  const cleanKey = params.idempotencyKey ? String(params.idempotencyKey).trim() : undefined;
-
-  return withTransaction(async (session) => {
-    if (cleanKey) {
-      const existing: any = await SupplierPayment.findOne({ idempotencyKey: cleanKey }).session(session);
-      if (existing) return { supplierPayment: existing, _idempotent: true };
-    }
-
-    const supplier: any = await Supplier.findById(params.supplierId).session(session);
-    if (!supplier) throw new ErpError(404, 'SUPPLIER_NOT_FOUND', 'Supplier not found');
-
-    const amountPaise = toPaise(params.amount);
-    if (amountPaise <= 0) throw new ErpError(400, 'INVALID_PAYMENT_AMOUNT', 'Positive payment amount is required');
-
-    const appliedAllocations: Array<{ purchaseOrderId: mongoose.Types.ObjectId; allocatedAmountPaise: number; allocatedAmount: number }> = [];
-
-    const applyToPo = async (poId: string, allocPaise: number) => {
-      const po: any = await PurchaseOrder.findById(poId).session(session);
-      if (!po) throw new ErpError(404, 'PO_NOT_FOUND', `Purchase order not found: ${poId}`);
-      if (String(po.supplierId) !== String(supplier._id)) {
-        throw new ErpError(400, 'SUPPLIER_PO_MISMATCH', 'Purchase order belongs to a different supplier');
-      }
-      if (normalizePoStatus(po.status) === 'CANCELLED') {
-        throw new ErpError(400, 'PO_CANCELLED', `Cannot allocate payment to cancelled PO ${po.poNumber}`);
-      }
-      const expectedPaise = po.totalExpectedAmountPaise ?? toPaise(po.totalExpectedAmount || 0);
-      const prevPaidPaise = po.paidAmountPaise ?? toPaise(po.paidAmount || 0);
-      const creditAdj = po.creditNoteAdjustedPaise || 0;
-      const netTotal = Math.max(0, expectedPaise - creditAdj);
-      const nextPaidPaise = prevPaidPaise + allocPaise;
-      po.paidAmountPaise = nextPaidPaise;
-      po.paidAmount = fromPaise(nextPaidPaise);
-      po.balancePaise = Math.max(0, netTotal - nextPaidPaise);
-      po.paymentStatus = netTotal > 0 && nextPaidPaise >= netTotal ? 'paid' : 'partial';
-      await po.save({ session });
-
-      appliedAllocations.push({
-        purchaseOrderId: po._id,
-        allocatedAmountPaise: allocPaise,
-        allocatedAmount: fromPaise(allocPaise),
-      });
-    };
-
-    if (Array.isArray(params.poAllocations) && params.poAllocations.length > 0) {
-      let allocSum = 0;
-      for (const a of params.poAllocations) {
-        const pPaise =
-          a.amountPaise != null ? Math.round(Number(a.amountPaise)) : toPaise(a.amount ?? 0);
-        if (pPaise <= 0) throw new ErpError(400, 'INVALID_ALLOCATION', 'Each PO allocation amount must be positive');
-        allocSum += pPaise;
-      }
-      if (allocSum > amountPaise) {
-        throw new ErpError(400, 'ALLOCATION_EXCEEDS_PAYMENT', 'Sum of PO allocations exceeds payment amount');
-      }
-      for (const a of params.poAllocations) {
-        const pPaise =
-          a.amountPaise != null ? Math.round(Number(a.amountPaise)) : toPaise(a.amount ?? 0);
-        await applyToPo(a.purchaseOrderId, pPaise);
-      }
-    } else if (params.purchaseOrderId) {
-      await applyToPo(params.purchaseOrderId, amountPaise);
-    } else if (params.autoAllocateFifo !== false) {
-      const openPos: any[] = await PurchaseOrder.find({
-        supplierId: supplier._id,
-        purchaseType: { $ne: 'consignment' },
-        status: { $nin: ['CANCELLED', 'cancelled', 'DRAFT', 'draft'] },
-        paymentStatus: { $in: ['unpaid', 'partial'] },
-      })
-        .sort({ orderDate: 1, createdAt: 1 })
-        .session(session);
-
-      let remaining = amountPaise;
-      for (const po of openPos) {
-        if (remaining <= 0) break;
-        const expected = po.totalExpectedAmountPaise ?? toPaise(po.totalExpectedAmount || 0);
-        const creditAdj = po.creditNoteAdjustedPaise || 0;
-        const paid = po.paidAmountPaise ?? toPaise(po.paidAmount || 0);
-        const due = Math.max(0, expected - creditAdj - paid);
-        if (due <= 0) continue;
-        const take = Math.min(remaining, due);
-        await applyToPo(String(po._id), take);
-        remaining -= take;
-      }
-    }
-
-    const paymentNumber = await nextSequenceNumber('SPAY', { tenantId, dateScope: 'day', session });
-    const [supplierPayment] = await SupplierPayment.create(
-      [
-        {
-          tenantId,
-          paymentNumber,
-          supplierId: supplier._id,
-          purchaseOrderId: appliedAllocations[0]?.purchaseOrderId,
-          poAllocations: appliedAllocations,
-          amountPaise,
-          amount: fromPaise(amountPaise),
-          method: params.method,
-          referenceNumber: params.referenceNumber,
-          paidAt: params.paidAt ? new Date(params.paidAt) : new Date(),
-          notes: params.notes,
-          ...(cleanKey ? { idempotencyKey: cleanKey } : {}),
-          createdBy: params.createdBy,
-        },
-      ],
-      { session }
-    );
-
-    supplier.outstandingPayablePaise = Math.max(0, (supplier.outstandingPayablePaise || 0) - amountPaise);
-    await supplier.save({ session });
-
-    await logAudit({
-      tenantId,
-      action: 'SUPPLIER_PAYMENT',
-      userId: params.createdBy,
-      collection: 'supplierpayments',
-      documentId: supplierPayment._id,
-      before: null,
-      after: supplierPayment.toObject(),
-      session,
-    });
-
-    return {
-      supplierPayment,
-      poAllocations: appliedAllocations,
-      updatedSupplierPayablePaise: supplier.outstandingPayablePaise,
-      _idempotent: false,
-    };
-  });
+export async function recordSupplierPayment(params: Parameters<typeof recordSupplierPaymentCanonical>[0]) {
+  return recordSupplierPaymentCanonical(params);
 }
 
 // ── Phase 3B Logistics & Shipment Lifecycle (strictly separate from inventory qty) ─
