@@ -32,6 +32,7 @@ import { SupplierPurchaseInvoice } from '../models/supplierPurchaseInvoice.js';
 import { SupplierReturn } from '../models/supplierReturn.js';
 import { logAudit } from '../utils/auditLog.js';
 import { fromPaise, toPaise, toPaiseOptional } from '../utils/money.js';
+import { computeBaseUnitsPerPackage } from '../utils/packageConversion.js';
 import { withTransaction } from '../utils/transaction.js';
 import { ErpError } from './erpErrors.js';
 import { nextSequenceNumber } from './sequenceService.js';
@@ -389,53 +390,40 @@ export interface SupplierCanonicalBalances {
   openPoCommitmentPaise: number;
   overduePayablePaise: number;
   pendingVerificationPaymentsPaise: number;
+  totalPurchaseOrders: number;
+  lastPurchaseDate: Date | null;
+  paymentStatus: 'paid' | 'partial' | 'unpaid' | 'overdue' | 'advance';
 }
 
 /**
- * Computes deterministic, non-drifting supplier payable, advance, commitment & overdue totals.
- * Single source of truth used by Supplier Directory, Supplier Profile, Ledger, PO Summaries, and Reports.
+ * Pure single-source-of-truth balance computation shared by Directory, Profile, Ledger, and POs.
  */
-export async function computeSupplierBalancesFromDb(
-  supplierId: string,
-  session?: mongoose.ClientSession | null
-): Promise<SupplierCanonicalBalances> {
-  const supObjId = mongoose.Types.ObjectId.isValid(supplierId)
-    ? new mongoose.Types.ObjectId(supplierId)
-    : supplierId;
+export function computeSupplierBalancesPure(input: {
+  supplierId: string;
+  supplier?: any;
+  pos?: any[];
+  grns?: any[];
+  consSettlements?: any[];
+  returns?: any[];
+  payments?: any[];
+  poExpenses?: any[];
+  hasGrnQuery?: boolean;
+  now?: Date;
+}): SupplierCanonicalBalances {
+  const {
+    supplierId,
+    supplier,
+    pos = [],
+    grns = [],
+    consSettlements = [],
+    returns = [],
+    payments = [],
+    poExpenses = [],
+    hasGrnQuery = true,
+    now = new Date(),
+  } = input;
 
-  const [supplier, pos, grns, consSettlements, returns, payments, expenses] = await Promise.all([
-    isQueryReady(Supplier, 'findById')
-      ? Supplier.findById(supObjId).session(session || null)
-      : Promise.resolve(null),
-    isQueryReady(PurchaseOrder, 'find')
-      ? PurchaseOrder.find({ supplierId: supObjId }).session(session || null)
-      : Promise.resolve([]),
-    isQueryReady(GoodsReceipt, 'find')
-      ? GoodsReceipt.find({ supplierId: supObjId }).session(session || null)
-      : Promise.resolve([]),
-    isQueryReady(ConsignmentSettlement, 'find')
-      ? ConsignmentSettlement.find({ supplierId: supObjId, status: 'settled' }).session(session || null)
-      : Promise.resolve([]),
-    isQueryReady(SupplierReturn, 'find')
-      ? SupplierReturn.find({
-          supplierId: supObjId,
-          status: { $in: ['APPROVED', 'SETTLED'] },
-          adjustedPayablePaise: { $gt: 0 },
-        }).session(session || null)
-      : Promise.resolve([]),
-    isQueryReady(SupplierPayment, 'find')
-      ? SupplierPayment.find({ supplierId: supObjId }).session(session || null)
-      : Promise.resolve([]),
-    Promise.resolve([] as any[]),
-  ]);
-
-  const poIds = (pos as any[]).map((p) => p._id);
-  const allPoExpenses: any[] =
-    poIds.length > 0 && isQueryReady(PurchaseExpense, 'find')
-      ? ((await PurchaseExpense.find({ purchaseOrderId: { $in: poIds } }).session(session || null)) as any[])
-      : (expenses as any[]);
-
-  const activeGrns = (grns as any[]).filter(
+  const activeGrns = grns.filter(
     (g) => g.status !== 'REVERSED' && g.status !== 'VOIDED' && g.ownershipType !== 'consignment'
   );
   const bookedGrnPayablePaise = activeGrns.reduce(
@@ -443,20 +431,18 @@ export async function computeSupplierBalancesFromDb(
     0
   );
 
-  const consignmentSettledPayablePaise = (consSettlements as any[]).reduce(
-    (s, c) => s + Math.max(0, Number(c.totalPayablePaise || 0)),
-    0
-  );
+  const consignmentSettledPayablePaise = consSettlements
+    .filter((c) => c.status === 'settled')
+    .reduce((s, c) => s + Math.max(0, Number(c.totalPayablePaise || 0)), 0);
 
-  const activeExpenses = allPoExpenses.filter((e) => e.status !== 'REVERSED');
+  const activeExpenses = poExpenses.filter((e) => e.status !== 'REVERSED');
   const supplierReimbursableExpensePaise = activeExpenses
     .filter((e) => resolveExpensePayableParty(e) === 'SUPPLIER')
     .reduce((s, e) => s + Math.max(0, Number(e.amountPaise ?? toPaiseOptional(e.amount) ?? 0)), 0);
 
-  const totalReturnsCreditedPaise = (returns as any[]).reduce(
-    (s, r) => s + Math.max(0, Number(r.adjustedPayablePaise || 0)),
-    0
-  );
+  const totalReturnsCreditedPaise = returns
+    .filter((r) => ['APPROVED', 'SETTLED'].includes(String(r.status || '')) && Number(r.adjustedPayablePaise || 0) > 0)
+    .reduce((s, r) => s + Math.max(0, Number(r.adjustedPayablePaise || 0)), 0);
 
   const totalBookedLiabilityPaise =
     bookedGrnPayablePaise + consignmentSettledPayablePaise + supplierReimbursableExpensePaise;
@@ -466,7 +452,7 @@ export async function computeSupplierBalancesFromDb(
   let unallocatedAdvancePaise = 0;
   let pendingVerificationPaymentsPaise = 0;
 
-  for (const sp of payments as any[]) {
+  for (const sp of payments) {
     const spAmt = Math.max(0, Number(sp.amountPaise ?? toPaiseOptional(sp.amount) ?? 0));
     if (isSupplierPaymentConfirmed(sp)) {
       totalConfirmedPaidOverallPaise += spAmt;
@@ -499,25 +485,24 @@ export async function computeSupplierBalancesFromDb(
     totalBookedLiabilityPaise === 0 &&
     totalConfirmedAllocatedPaidPaise === 0 &&
     totalReturnsCreditedPaise === 0 &&
-    Number((supplier as any)?.outstandingPayablePaise || 0) > 0 &&
-    !isQueryReady(GoodsReceipt, 'find')
+    Number(supplier?.outstandingPayablePaise || 0) > 0 &&
+    !hasGrnQuery
   ) {
-    outstandingPayablePaise = Number((supplier as any).outstandingPayablePaise || 0);
+    outstandingPayablePaise = Number(supplier.outstandingPayablePaise || 0);
   }
 
   let openPoCommitmentPaise = 0;
   let overduePayablePaise = 0;
-  const now = new Date();
-  const termsDays = Number((supplier as any)?.paymentTermsDays ?? 0);
+  const termsDays = Number(supplier?.paymentTermsDays ?? 0);
 
-  for (const po of pos as any[]) {
+  for (const po of pos) {
     const breakdown = computePoPayableBreakdownPure({
       po,
       supplierTermsDays: termsDays,
       activeOwnedGrns: activeGrns,
       activeExpenses,
-      activeReturns: returns as any[],
-      supplierPayments: payments as any[],
+      activeReturns: returns,
+      supplierPayments: payments,
       now,
     });
     openPoCommitmentPaise += breakdown.openCommitmentPaise;
@@ -525,6 +510,34 @@ export async function computeSupplierBalancesFromDb(
       overduePayablePaise += breakdown.remainingPayablePaise;
     }
   }
+
+  // Last purchase date from active non-cancelled POs or posted GRNs
+  const purchaseDates: number[] = [];
+  for (const po of pos) {
+    if (normalizeCanonicalPoStatus(po.status) !== 'CANCELLED') {
+      const dt = new Date(po.orderDate || po.createdAt).getTime();
+      if (!Number.isNaN(dt)) purchaseDates.push(dt);
+    }
+  }
+  for (const gr of activeGrns) {
+    const dt = new Date(gr.receiptDate || gr.createdAt).getTime();
+    if (!Number.isNaN(dt)) purchaseDates.push(dt);
+  }
+  const lastPurchaseDate = purchaseDates.length > 0 ? new Date(Math.max(...purchaseDates)) : null;
+
+  const nonCancelledPosCount = pos.filter((p) => normalizeCanonicalPoStatus(p.status) !== 'CANCELLED').length;
+  const paymentStatus: SupplierCanonicalBalances['paymentStatus'] =
+    overduePayablePaise > 0
+      ? 'overdue'
+      : outstandingPayablePaise === 0 && unallocatedAdvancePaise > 0
+        ? 'advance'
+        : outstandingPayablePaise === 0
+          ? totalBookedLiabilityPaise > 0 || totalConfirmedPaidOverallPaise > 0
+            ? 'paid'
+            : 'unpaid'
+          : totalConfirmedAllocatedPaidPaise > 0 || totalReturnsCreditedPaise > 0
+            ? 'partial'
+            : 'unpaid';
 
   return {
     supplierId: String(supplierId),
@@ -541,7 +554,163 @@ export async function computeSupplierBalancesFromDb(
     openPoCommitmentPaise,
     overduePayablePaise,
     pendingVerificationPaymentsPaise,
+    totalPurchaseOrders: nonCancelledPosCount,
+    lastPurchaseDate,
+    paymentStatus,
   };
+}
+
+/**
+ * Computes deterministic, non-drifting supplier payable, advance, commitment & overdue totals.
+ * Single source of truth used by Supplier Directory, Supplier Profile, Ledger, PO Summaries, and Reports.
+ */
+export async function computeSupplierBalancesFromDb(
+  supplierId: string,
+  session?: mongoose.ClientSession | null
+): Promise<SupplierCanonicalBalances> {
+  const supObjId = mongoose.Types.ObjectId.isValid(supplierId)
+    ? new mongoose.Types.ObjectId(supplierId)
+    : supplierId;
+
+  const [supplier, pos, grns, consSettlements, returns, payments] = await Promise.all([
+    isQueryReady(Supplier, 'findById')
+      ? Supplier.findById(supObjId).session(session || null)
+      : Promise.resolve(null),
+    isQueryReady(PurchaseOrder, 'find')
+      ? PurchaseOrder.find({ supplierId: supObjId }).session(session || null)
+      : Promise.resolve([]),
+    isQueryReady(GoodsReceipt, 'find')
+      ? GoodsReceipt.find({ supplierId: supObjId }).session(session || null)
+      : Promise.resolve([]),
+    isQueryReady(ConsignmentSettlement, 'find')
+      ? ConsignmentSettlement.find({ supplierId: supObjId, status: 'settled' }).session(session || null)
+      : Promise.resolve([]),
+    isQueryReady(SupplierReturn, 'find')
+      ? SupplierReturn.find({
+          supplierId: supObjId,
+          status: { $in: ['APPROVED', 'SETTLED'] },
+          adjustedPayablePaise: { $gt: 0 },
+        }).session(session || null)
+      : Promise.resolve([]),
+    isQueryReady(SupplierPayment, 'find')
+      ? SupplierPayment.find({ supplierId: supObjId }).session(session || null)
+      : Promise.resolve([]),
+  ]);
+
+  const poIds = (pos as any[]).map((p) => p._id);
+  const allPoExpenses: any[] =
+    poIds.length > 0 && isQueryReady(PurchaseExpense, 'find')
+      ? ((await PurchaseExpense.find({ purchaseOrderId: { $in: poIds } }).session(session || null)) as any[])
+      : [];
+
+  return computeSupplierBalancesPure({
+    supplierId,
+    supplier,
+    pos: pos as any[],
+    grns: grns as any[],
+    consSettlements: consSettlements as any[],
+    returns: returns as any[],
+    payments: payments as any[],
+    poExpenses: allPoExpenses,
+    hasGrnQuery: isQueryReady(GoodsReceipt, 'find'),
+  });
+}
+
+/**
+ * Batch-computes canonical directory metrics across multiple suppliers in a single pass
+ * using the exact same `computeSupplierBalancesPure` engine (never N*7 query fan-out).
+ */
+export async function computeSupplierDirectoryMetricsBatch(suppliers: any[]): Promise<{
+  bySupplierId: Map<string, SupplierCanonicalBalances>;
+  directoryTotals: {
+    totalBookedPurchasesPaise: number;
+    totalVerifiedPaymentsPaise: number;
+    totalConfirmedAllocatedPaidPaise: number;
+    outstandingPayablePaise: number;
+    overduePayablePaise: number;
+    unallocatedAdvancePaise: number;
+    openPoCommitmentPaise: number;
+  };
+}> {
+  const bySupplierId = new Map<string, SupplierCanonicalBalances>();
+  const totals = {
+    totalBookedPurchasesPaise: 0,
+    totalVerifiedPaymentsPaise: 0,
+    totalConfirmedAllocatedPaidPaise: 0,
+    outstandingPayablePaise: 0,
+    overduePayablePaise: 0,
+    unallocatedAdvancePaise: 0,
+    openPoCommitmentPaise: 0,
+  };
+  if (!suppliers.length) return { bySupplierId, directoryTotals: totals };
+
+  const supIds = suppliers.map((s) => s._id);
+  const hasGrns = isQueryReady(GoodsReceipt, 'find');
+  const [allPos, allGrns, allCons, allReturns, allPayments] = await Promise.all([
+    isQueryReady(PurchaseOrder, 'find') ? PurchaseOrder.find({ supplierId: { $in: supIds } }) : Promise.resolve([]),
+    hasGrns ? GoodsReceipt.find({ supplierId: { $in: supIds } }) : Promise.resolve([]),
+    isQueryReady(ConsignmentSettlement, 'find')
+      ? ConsignmentSettlement.find({ supplierId: { $in: supIds }, status: 'settled' })
+      : Promise.resolve([]),
+    isQueryReady(SupplierReturn, 'find')
+      ? SupplierReturn.find({ supplierId: { $in: supIds }, status: { $in: ['APPROVED', 'SETTLED'] }, adjustedPayablePaise: { $gt: 0 } })
+      : Promise.resolve([]),
+    isQueryReady(SupplierPayment, 'find') ? SupplierPayment.find({ supplierId: { $in: supIds } }) : Promise.resolve([]),
+  ]);
+
+  const poIds = (allPos as any[]).map((p) => p._id);
+  const allExpenses: any[] =
+    poIds.length > 0 && isQueryReady(PurchaseExpense, 'find')
+      ? ((await PurchaseExpense.find({ purchaseOrderId: { $in: poIds } })) as any[])
+      : [];
+
+  const groupBy = (rows: any[], field: string) => {
+    const map = new Map<string, any[]>();
+    for (const r of rows) {
+      const k = String(r[field] || '');
+      if (!k) continue;
+      const arr = map.get(k) || [];
+      arr.push(r);
+      map.set(k, arr);
+    }
+    return map;
+  };
+
+  const posBySup = groupBy(allPos as any[], 'supplierId');
+  const grnsBySup = groupBy(allGrns as any[], 'supplierId');
+  const consBySup = groupBy(allCons as any[], 'supplierId');
+  const retBySup = groupBy(allReturns as any[], 'supplierId');
+  const payBySup = groupBy(allPayments as any[], 'supplierId');
+  const expByPo = groupBy(allExpenses, 'purchaseOrderId');
+  const now = new Date();
+
+  for (const sup of suppliers) {
+    const sid = String(sup._id);
+    const supPos = posBySup.get(sid) || [];
+    const supExps = supPos.flatMap((p) => expByPo.get(String(p._id)) || []);
+    const b = computeSupplierBalancesPure({
+      supplierId: sid,
+      supplier: sup,
+      pos: supPos,
+      grns: grnsBySup.get(sid) || [],
+      consSettlements: consBySup.get(sid) || [],
+      returns: retBySup.get(sid) || [],
+      payments: payBySup.get(sid) || [],
+      poExpenses: supExps,
+      hasGrnQuery: hasGrns,
+      now,
+    });
+    bySupplierId.set(sid, b);
+    totals.totalBookedPurchasesPaise += b.totalBookedLiabilityPaise;
+    totals.totalVerifiedPaymentsPaise += b.totalConfirmedPaidOverallPaise;
+    totals.totalConfirmedAllocatedPaidPaise += b.totalConfirmedAllocatedPaidPaise;
+    totals.outstandingPayablePaise += b.outstandingPayablePaise;
+    totals.overduePayablePaise += b.overduePayablePaise;
+    totals.unallocatedAdvancePaise += b.unallocatedAdvancePaise;
+    totals.openPoCommitmentPaise += b.openPoCommitmentPaise;
+  }
+
+  return { bySupplierId, directoryTotals: totals };
 }
 
 export async function recalculateSupplierPayableState(
@@ -1903,7 +2072,7 @@ export async function allocateSupplierAdvance(params: {
         supplierId: sp.supplierId,
         purchaseType: { $ne: 'consignment' },
         status: { $nin: ['CANCELLED', 'cancelled', 'DRAFT', 'draft'] },
-        paymentStatus: { $in: ['unpaid', 'partial'] },
+        paymentStatus: { $in: ['unpaid', 'partial', 'UNPAID', 'PARTIAL'] },
       })
         .sort({ orderDate: 1, createdAt: 1, _id: 1 })
         .session(session);
@@ -2136,103 +2305,128 @@ export async function buildSupplierLedgerData(params: {
   supplierId: string;
   fromDate?: Date | null;
   toDate?: Date | null;
+  page?: number;
+  limit?: number;
 }) {
   const { supplierId, fromDate, toDate } = params;
   const supplier: any = await Supplier.findById(supplierId);
   if (!supplier) throw new ErpError(404, 'SUPPLIER_NOT_FOUND', 'Supplier not found');
 
   const supObjId = supplier._id;
-  const dateRange =
-    fromDate || toDate
-      ? {
-          ...(fromDate ? { $gte: fromDate } : {}),
-          ...(toDate ? { $lte: toDate } : {}),
-        }
-      : null;
-
-  const grnFilter: any = {
-    supplierId: supObjId,
-    status: { $nin: ['REVERSED', 'VOIDED'] },
-    ownershipType: { $ne: 'consignment' },
-  };
-  const poFilter: any = {
-    supplierId: supObjId,
-    status: { $nin: ['CANCELLED', 'cancelled', 'DRAFT', 'draft'] },
-    purchaseType: { $ne: 'consignment' },
-  };
-  const spFilter: any = { supplierId: supObjId };
-  const srFilter: any = {
-    supplierId: supObjId,
-    status: { $in: ['APPROVED', 'SETTLED'] },
-    adjustedPayablePaise: { $gt: 0 },
-  };
-  const csetFilter: any = { supplierId: supObjId, status: 'settled' };
-
-  if (dateRange) {
-    grnFilter.receiptDate = dateRange;
-    poFilter.orderDate = dateRange;
-    spFilter.paidAt = dateRange;
-    srFilter.approvedAt = dateRange;
-    csetFilter.settlementDate = dateRange;
-  }
-
   const [pos, grns, supplierPayments, returns, consignmentSettlements] = await Promise.all([
-    PurchaseOrder.find(poFilter).sort({ orderDate: 1 }),
-    isQueryReady(GoodsReceipt, 'find') ? GoodsReceipt.find(grnFilter).sort({ receiptDate: 1 }) : Promise.resolve([]),
-    isQueryReady(SupplierPayment, 'find') ? SupplierPayment.find(spFilter).sort({ paidAt: 1 }) : Promise.resolve([]),
-    isQueryReady(SupplierReturn, 'find') ? SupplierReturn.find(srFilter).sort({ approvedAt: 1 }) : Promise.resolve([]),
-    isQueryReady(ConsignmentSettlement, 'find') ? ConsignmentSettlement.find(csetFilter).sort({ settlementDate: 1 }) : Promise.resolve([]),
+    PurchaseOrder.find({ supplierId: supObjId }).sort({ orderDate: 1 }),
+    isQueryReady(GoodsReceipt, 'find')
+      ? GoodsReceipt.find({
+          supplierId: supObjId,
+          status: { $ne: 'VOIDED' },
+          ownershipType: { $ne: 'consignment' },
+        }).sort({ receiptDate: 1 })
+      : Promise.resolve([]),
+    isQueryReady(SupplierPayment, 'find')
+      ? SupplierPayment.find({ supplierId: supObjId }).sort({ paidAt: 1, createdAt: 1 })
+      : Promise.resolve([]),
+    isQueryReady(SupplierReturn, 'find')
+      ? SupplierReturn.find({
+          supplierId: supObjId,
+          status: { $in: ['APPROVED', 'SETTLED'] },
+          adjustedPayablePaise: { $gt: 0 },
+        }).sort({ approvedAt: 1 })
+      : Promise.resolve([]),
+    isQueryReady(ConsignmentSettlement, 'find')
+      ? ConsignmentSettlement.find({ supplierId: supObjId, status: 'settled' }).sort({ settlementDate: 1 })
+      : Promise.resolve([]),
   ]);
 
+  const poById = new Map<string, any>((pos as any[]).map((p) => [String(p._id), p]));
   const poIds = (pos as any[]).map((p) => p._id);
   const allPoExpenses: any[] =
     poIds.length > 0 && isQueryReady(PurchaseExpense, 'find')
-      ? ((await PurchaseExpense.find({
-          purchaseOrderId: { $in: poIds },
-          status: { $ne: 'REVERSED' },
-        })) as any[])
+      ? ((await PurchaseExpense.find({ purchaseOrderId: { $in: poIds } })) as any[])
       : [];
 
   const poNumById = new Map<string, string>((pos as any[]).map((p) => [String(p._id), p.poNumber]));
-  const entries: any[] = [];
+  const lifetimeEntries: any[] = [];
 
   for (const gr of grns as any[]) {
     const amtPaise = Math.max(0, Number(gr.totalExpectedCostPaise || 0));
-    entries.push({
+    const parentPo = poById.get(String(gr.purchaseOrderId));
+    const isOrphan = !parentPo;
+    lifetimeEntries.push({
       type: 'GoodsReceiptPayable',
       direction: 'PAYABLE_CREDIT',
+      sortWeight: 10,
       date: gr.receiptDate || gr.createdAt,
       reference: gr.receiptNumber,
-      poNumber: poNumById.get(String(gr.purchaseOrderId)) || undefined,
+      description: isOrphan
+        ? `Posted GRN ${gr.receiptNumber} [Orphan GRN — Reconciliation Required]${gr.supplierInvoiceNumber ? ` · Inv ${gr.supplierInvoiceNumber}` : ''}`
+        : `Posted GRN against ${parentPo.poNumber}${gr.supplierInvoiceNumber ? ` · Inv ${gr.supplierInvoiceNumber}` : ''}`,
+      poNumber: parentPo?.poNumber,
       supplierInvoiceNumber: gr.supplierInvoiceNumber || undefined,
       purchaseOrderId: gr.purchaseOrderId,
+      isOrphanGrn: isOrphan,
       documentId: gr._id,
       creditPaise: amtPaise,
       debitPaise: 0,
     });
+
+    if (gr.status === 'REVERSED' && gr.reversedAt) {
+      lifetimeEntries.push({
+        type: 'GoodsReceiptReversal',
+        direction: 'PAYABLE_DEBIT',
+        sortWeight: 30,
+        date: gr.reversedAt,
+        reference: `REV-${gr.receiptNumber}`,
+        description: `Audited GRN reversal (${gr.reversalReason || 'Reversed'})`,
+        poNumber: parentPo?.poNumber,
+        purchaseOrderId: gr.purchaseOrderId,
+        documentId: gr._id,
+        creditPaise: 0,
+        debitPaise: amtPaise,
+      });
+    }
   }
 
   for (const exp of allPoExpenses) {
     if (resolveExpensePayableParty(exp) !== 'SUPPLIER') continue;
     const amtPaise = Math.max(0, Number(exp.amountPaise ?? toPaise(exp.amount || 0)));
-    entries.push({
+    const poNum = poNumById.get(String(exp.purchaseOrderId)) || String(exp.purchaseOrderId);
+    lifetimeEntries.push({
       type: 'SupplierReimbursableExpense',
       direction: 'PAYABLE_CREDIT',
+      sortWeight: 15,
       date: exp.expenseDate || exp.createdAt,
-      reference: `${String(exp.category || 'expense').toUpperCase()} (${poNumById.get(String(exp.purchaseOrderId)) || exp.purchaseOrderId})`,
+      reference: `${String(exp.category || 'expense').toUpperCase()} (${poNum})`,
+      description: `Supplier-reimbursable ${exp.category} on ${poNum}${exp.notes ? ` — ${exp.notes}` : ''}`,
       purchaseOrderId: exp.purchaseOrderId,
       documentId: exp._id,
       creditPaise: amtPaise,
       debitPaise: 0,
     });
+
+    if (exp.status === 'REVERSED' && exp.reversedAt) {
+      lifetimeEntries.push({
+        type: 'SupplierExpenseReversal',
+        direction: 'PAYABLE_DEBIT',
+        sortWeight: 30,
+        date: exp.reversedAt,
+        reference: `REV-EXP-${poNum}`,
+        description: `Reversed reimbursable expense (${exp.reversalReason || 'Reversed'})`,
+        purchaseOrderId: exp.purchaseOrderId,
+        documentId: exp._id,
+        creditPaise: 0,
+        debitPaise: amtPaise,
+      });
+    }
   }
 
   for (const cs of consignmentSettlements as any[]) {
-    entries.push({
+    lifetimeEntries.push({
       type: 'ConsignmentSettlement',
       direction: 'PAYABLE_CREDIT',
+      sortWeight: 15,
       date: cs.settlementDate || cs.createdAt,
       reference: cs.settlementNumber,
+      description: `Consignment settlement ${cs.settlementNumber}`,
       documentId: cs._id,
       creditPaise: cs.totalPayablePaise || 0,
       debitPaise: 0,
@@ -2240,71 +2434,230 @@ export async function buildSupplierLedgerData(params: {
   }
 
   for (const sp of supplierPayments as any[]) {
-    if (!isSupplierPaymentConfirmed(sp)) continue;
     const amtPaise = sp.amountPaise ?? toPaise(sp.amount || 0);
-    const unalloc = Number(sp.unallocatedAmountPaise || 0);
-    const liabilitySettled =
-      sp.unallocatedAmountPaise != null
-        ? Math.max(0, amtPaise - unalloc)
-        : sp.allocationMode === 'advance' && (!Array.isArray(sp.poAllocations) || sp.poAllocations.length === 0)
-          ? 0
-          : amtPaise;
+    const paidDate = new Date(sp.paidAt || sp.createdAt);
+    const paidMs = paidDate.getTime();
+    const ref = sp.paymentNumber || sp.referenceNumber || String(sp._id);
 
-    entries.push({
-      type: unalloc > 0 && liabilitySettled === 0 ? 'SupplierAdvance' : 'SupplierPayment',
-      direction: 'PAYABLE_DEBIT',
-      date: sp.paidAt || sp.createdAt,
-      reference: sp.paymentNumber || sp.referenceNumber || String(sp._id),
-      method: sp.method,
-      allocatedAmountPaise: liabilitySettled,
-      unallocatedAdvancePaise: unalloc,
-      totalCashOutflowPaise: amtPaise,
-      poAllocations: sp.poAllocations || [],
-      documentId: sp._id,
-      creditPaise: 0,
-      debitPaise: liabilitySettled,
-    });
+    if (isSupplierPaymentConfirmed(sp)) {
+      const unallocNow = Number(sp.unallocatedAmountPaise || 0);
+      const allocs = Array.isArray(sp.poAllocations) ? sp.poAllocations.filter((a: any) => a.status !== 'REVERSED') : [];
+
+      if (allocs.length > 0) {
+        const initialAllocs: any[] = [];
+        const laterAllocs: any[] = [];
+        for (const a of allocs) {
+          const allocMs = a.allocatedAt ? new Date(a.allocatedAt).getTime() : paidMs;
+          if (!Number.isNaN(allocMs) && allocMs - paidMs > 60_000) {
+            laterAllocs.push(a);
+          } else {
+            initialAllocs.push(a);
+          }
+        }
+
+        const initialDebit = initialAllocs.reduce((s, a) => s + Math.max(0, Number(a.allocatedAmountPaise || 0)), 0);
+        const laterDebit = laterAllocs.reduce((s, a) => s + Math.max(0, Number(a.allocatedAmountPaise || 0)), 0);
+        const initialAdvanceParked = Math.max(0, amtPaise - initialDebit);
+
+        if (initialDebit > 0) {
+          lifetimeEntries.push({
+            type: 'SupplierPayment',
+            direction: 'PAYABLE_DEBIT',
+            sortWeight: 20,
+            date: paidDate,
+            reference: ref,
+            description: `${sp.method} payment allocated (${initialAllocs.map((a) => a.poNumber || poNumById.get(String(a.purchaseOrderId)) || 'PO').join(', ')})${sp.referenceNumber ? ` · Ref ${sp.referenceNumber}` : ''}`,
+            method: sp.method,
+            allocatedAmountPaise: initialDebit,
+            unallocatedAdvancePaise: 0,
+            totalCashOutflowPaise: amtPaise,
+            poAllocations: initialAllocs,
+            documentId: sp._id,
+            creditPaise: 0,
+            debitPaise: initialDebit,
+          });
+        }
+
+        if (initialAdvanceParked > 0) {
+          lifetimeEntries.push({
+            type: 'SupplierAdvance',
+            direction: 'ADVANCE_PARKED',
+            sortWeight: 21,
+            date: paidDate,
+            reference: ref,
+            description: `${sp.method} supplier advance parked (unallocated: ₹${fromPaise(unallocNow)} remaining)`,
+            method: sp.method,
+            allocatedAmountPaise: 0,
+            unallocatedAdvancePaise: unallocNow,
+            advanceParkedPaise: initialAdvanceParked,
+            advanceConsumedLaterPaise: laterDebit,
+            totalCashOutflowPaise: initialDebit === 0 ? amtPaise : initialAdvanceParked,
+            poAllocations: [],
+            documentId: sp._id,
+            creditPaise: 0,
+            debitPaise: 0,
+          });
+        }
+
+        for (const lAlloc of laterAllocs) {
+          const aAmt = Math.max(0, Number(lAlloc.allocatedAmountPaise || 0));
+          const targetPoNum = lAlloc.poNumber || poNumById.get(String(lAlloc.purchaseOrderId)) || 'PO';
+          lifetimeEntries.push({
+            type: 'AdvanceAllocation',
+            direction: 'PAYABLE_DEBIT',
+            sortWeight: 25,
+            date: lAlloc.allocatedAt || paidDate,
+            reference: `${ref} (${lAlloc.allocationEntryId || 'ADV'})`,
+            description: `Advance applied to ${targetPoNum} from ${ref} (zero new cash outflow)`,
+            method: sp.method,
+            allocatedAmountPaise: aAmt,
+            unallocatedAdvancePaise: 0,
+            totalCashOutflowPaise: 0,
+            poAllocations: [lAlloc],
+            documentId: sp._id,
+            creditPaise: 0,
+            debitPaise: aAmt,
+          });
+        }
+      } else {
+        const liabilitySettled =
+          sp.unallocatedAmountPaise != null
+            ? Math.max(0, amtPaise - unallocNow)
+            : sp.allocationMode === 'advance'
+              ? 0
+              : amtPaise;
+        const isAdvOnly = unallocNow > 0 && liabilitySettled === 0;
+        lifetimeEntries.push({
+          type: isAdvOnly ? 'SupplierAdvance' : 'SupplierPayment',
+          direction: isAdvOnly ? 'ADVANCE_PARKED' : 'PAYABLE_DEBIT',
+          sortWeight: 20,
+          date: paidDate,
+          reference: ref,
+          description: isAdvOnly
+            ? `${sp.method} unallocated supplier advance${sp.referenceNumber ? ` · Ref ${sp.referenceNumber}` : ''}`
+            : `${sp.method} payment${sp.referenceNumber ? ` · Ref ${sp.referenceNumber}` : ''}`,
+          method: sp.method,
+          allocatedAmountPaise: liabilitySettled,
+          unallocatedAdvancePaise: unallocNow,
+          advanceParkedPaise: unallocNow,
+          totalCashOutflowPaise: amtPaise,
+          poAllocations: sp.poAllocations || [],
+          documentId: sp._id,
+          creditPaise: 0,
+          debitPaise: liabilitySettled,
+        });
+      }
+    } else if (
+      (sp.verificationStatus === 'REVERSED' ||
+        (sp.chequeClearanceStatus === 'BOUNCED' && sp.verificationStatus === 'REJECTED')) &&
+      Boolean(
+        sp.verifiedAt ||
+          (sp.statusHistory || []).some((h: any) => h?.toStatus === 'VERIFIED' || h?.action === 'VERIFIED')
+      )
+    ) {
+      const revAllocs = (sp.poAllocations || []).filter((a: any) => Number(a.allocatedAmountPaise || 0) > 0);
+      const revSum = revAllocs.reduce((s: number, a: any) => s + Number(a.allocatedAmountPaise || 0), 0);
+      if (revSum > 0) {
+        lifetimeEntries.push({
+          type: 'SupplierPaymentReversed',
+          direction: 'PAYABLE_DEBIT',
+          sortWeight: 20,
+          date: paidDate,
+          reference: ref,
+          description: `${sp.method} payment (later reversed/bounced)${sp.referenceNumber ? ` · Ref ${sp.referenceNumber}` : ''}`,
+          method: sp.method,
+          allocatedAmountPaise: revSum,
+          unallocatedAdvancePaise: 0,
+          totalCashOutflowPaise: amtPaise,
+          poAllocations: revAllocs,
+          documentId: sp._id,
+          creditPaise: 0,
+          debitPaise: revSum,
+        });
+        lifetimeEntries.push({
+          type: 'SupplierPaymentReversal',
+          direction: 'PAYABLE_CREDIT',
+          sortWeight: 30,
+          date: sp.reversedAt || sp.rejectedAt || sp.updatedAt || paidDate,
+          reference: sp.reversalEntryRef || `REV-${ref}`,
+          description: `${sp.chequeClearanceStatus === 'BOUNCED' ? 'Cheque bounced' : 'Payment reversed'}: ${sp.reversalReason || sp.chequeBounceReason || sp.rejectionReason || 'Reversal'}`,
+          method: sp.method,
+          totalCashOutflowPaise: 0,
+          documentId: sp._id,
+          creditPaise: revSum,
+          debitPaise: 0,
+        });
+      }
+    }
   }
 
   for (const sr of returns as any[]) {
-    entries.push({
+    const dt = sr.creditNoteDate || sr.approvedAt || sr.createdAt;
+    lifetimeEntries.push({
       type: 'SupplierReturnCreditNote',
       direction: 'PAYABLE_DEBIT',
-      date: sr.approvedAt || sr.createdAt,
+      sortWeight: 22,
+      date: dt,
       reference: sr.creditNoteNumber || sr.returnNumber,
+      description: `Supplier return credit note (${sr.reasonCategory || 'return'})${sr.reason ? ` — ${sr.reason}` : ''}`,
       documentId: sr._id,
       creditPaise: 0,
       debitPaise: sr.adjustedPayablePaise || 0,
     });
   }
 
-  entries.sort((a, b) => new Date(a.date).getTime() - new Date(b.date).getTime());
+  lifetimeEntries.sort((a, b) => {
+    const diff = new Date(a.date).getTime() - new Date(b.date).getTime();
+    if (diff !== 0) return diff;
+    return (a.sortWeight || 0) - (b.sortWeight || 0);
+  });
 
   let runningBalancePaise = 0;
-  for (const row of entries) {
+  for (const row of lifetimeEntries) {
     runningBalancePaise += (row.creditPaise || 0) - (row.debitPaise || 0);
     row.balanceAfterPaise = runningBalancePaise;
     row.balanceAfter = fromPaise(runningBalancePaise);
   }
 
-  const canonicalBalances = dateRange
-    ? null
-    : await computeSupplierBalancesFromDb(String(supplier._id));
+  const fromMs = fromDate && !Number.isNaN(fromDate.getTime()) ? fromDate.getTime() : null;
+  const toMs = toDate && !Number.isNaN(toDate.getTime()) ? toDate.getTime() : null;
 
-  const totalBookedPaise = entries.reduce((s, r) => s + (r.creditPaise || 0), 0);
-  const totalPaidAppliedPaise = entries
-    .filter((r) => r.type === 'SupplierPayment' || r.type === 'SupplierAdvance')
-    .reduce((s, r) => s + (r.debitPaise || 0), 0);
-  const totalAdvancesPaise = entries
-    .filter((r) => r.type === 'SupplierPayment' || r.type === 'SupplierAdvance')
-    .reduce((s, r) => s + (r.unallocatedAdvancePaise || 0), 0);
-  const totalReturnsCreditedPaise = entries
-    .filter((r) => r.type === 'SupplierReturnCreditNote')
-    .reduce((s, r) => s + (r.debitPaise || 0), 0);
+  let openingBalancePaise = 0;
+  const periodEntries: any[] = [];
+  for (const row of lifetimeEntries) {
+    const t = new Date(row.date).getTime();
+    if (fromMs !== null && t < fromMs) {
+      openingBalancePaise = row.balanceAfterPaise;
+      continue;
+    }
+    if (toMs !== null && t > toMs) {
+      continue;
+    }
+    periodEntries.push(row);
+  }
 
-  const outstandingPaise = canonicalBalances
-    ? canonicalBalances.outstandingPayablePaise
-    : Math.max(0, totalBookedPaise - totalPaidAppliedPaise - totalReturnsCreditedPaise);
+  const closingBalancePaise =
+    periodEntries.length > 0
+      ? periodEntries[periodEntries.length - 1].balanceAfterPaise
+      : openingBalancePaise;
+
+  const periodCreditsPaise = periodEntries.reduce((s, r) => s + (r.creditPaise || 0), 0);
+  const periodDebitsPaise = periodEntries.reduce((s, r) => s + (r.debitPaise || 0), 0);
+  const periodAdvancesPaise = periodEntries
+    .filter((r) => r.type === 'SupplierAdvance')
+    .reduce((s, r) => s + Number(r.advanceParkedPaise ?? r.unallocatedAdvancePaise ?? 0), 0);
+
+  const canonicalBalances = await computeSupplierBalancesFromDb(String(supplier._id));
+
+  const pageNum = Math.max(1, Number(params.page || 1));
+  const pageLimit = Math.min(500, Math.max(1, Number(params.limit || 200)));
+  const totalPeriodEntries = periodEntries.length;
+  const totalPages = Math.max(1, Math.ceil(totalPeriodEntries / pageLimit));
+  const sliceStart = (pageNum - 1) * pageLimit;
+  const pagedEntries =
+    params.page != null || params.limit != null
+      ? periodEntries.slice(sliceStart, sliceStart + pageLimit)
+      : periodEntries;
 
   const purchasesSummary = (pos as any[]).map((po) => {
     const b = computePoPayableBreakdownPure({
@@ -2336,38 +2689,609 @@ export async function buildSupplierLedgerData(params: {
     };
   });
 
+  const activeNonRevGrns = (grns as any[]).filter((g) => g.status !== 'REVERSED');
+  const totalBookedLifetime = canonicalBalances.bookedGrnPayablePaise;
+
   return {
     supplierId: supplier._id,
     supplierName: supplier.name,
-    entries,
+    supplierCode: supplier.code,
+    entries: pagedEntries,
+    allEntriesCount: totalPeriodEntries,
+    pagination: {
+      page: pageNum,
+      limit: pageLimit,
+      total: totalPeriodEntries,
+      totalPages,
+    },
+    openingBalancePaise,
+    openingBalance: fromPaise(openingBalancePaise),
+    closingBalancePaise,
+    closingBalance: fromPaise(closingBalancePaise),
+    periodCreditsPaise,
+    periodDebitsPaise,
+    periodAdvancesPaise,
+    orphanGrnsCount: activeNonRevGrns.filter((g) => !poById.has(String(g.purchaseOrderId))).length,
     purchases: purchasesSummary,
     payments: supplierPayments,
     returns,
     consignmentSettlements,
-    totalPurchased: fromPaise(canonicalBalances ? canonicalBalances.bookedGrnPayablePaise : totalBookedPaise),
-    totalPurchasedPaise: canonicalBalances ? canonicalBalances.bookedGrnPayablePaise : totalBookedPaise,
-    totalConsignmentSettled: fromPaise(
-      canonicalBalances ? canonicalBalances.consignmentSettledPayablePaise : (consignmentSettlements as any[]).reduce((s, c) => s + (c.totalPayablePaise || 0), 0)
-    ),
-    totalConsignmentSettledPaise: canonicalBalances
-      ? canonicalBalances.consignmentSettledPayablePaise
-      : (consignmentSettlements as any[]).reduce((s, c) => s + (c.totalPayablePaise || 0), 0),
-    totalSupplierReimbursableExpensePaise: canonicalBalances?.supplierReimbursableExpensePaise ?? 0,
-    totalPaid: fromPaise(canonicalBalances ? canonicalBalances.totalConfirmedAllocatedPaidPaise : totalPaidAppliedPaise),
-    totalPaidPaise: canonicalBalances ? canonicalBalances.totalConfirmedAllocatedPaidPaise : totalPaidAppliedPaise,
-    totalConfirmedPaidOverallPaise: canonicalBalances
-      ? canonicalBalances.totalConfirmedPaidOverallPaise
-      : totalPaidAppliedPaise + totalAdvancesPaise,
-    totalReturnsCredited: fromPaise(totalReturnsCreditedPaise),
-    totalReturnsCreditedPaise,
-    unallocatedAdvancePaise: canonicalBalances ? canonicalBalances.unallocatedAdvancePaise : totalAdvancesPaise,
-    unallocatedAdvance: fromPaise(canonicalBalances ? canonicalBalances.unallocatedAdvancePaise : totalAdvancesPaise),
-    openPoCommitmentPaise: canonicalBalances?.openPoCommitmentPaise ?? 0,
-    openPoCommitment: fromPaise(canonicalBalances?.openPoCommitmentPaise ?? 0),
-    overduePayablePaise: canonicalBalances?.overduePayablePaise ?? 0,
-    overduePayable: fromPaise(canonicalBalances?.overduePayablePaise ?? 0),
-    pendingVerificationPaymentsPaise: canonicalBalances?.pendingVerificationPaymentsPaise ?? 0,
-    outstanding: fromPaise(outstandingPaise),
-    outstandingPaise,
+    totalPurchased: fromPaise(totalBookedLifetime),
+    totalPurchasedPaise: totalBookedLifetime,
+    totalConsignmentSettled: fromPaise(canonicalBalances.consignmentSettledPayablePaise),
+    totalConsignmentSettledPaise: canonicalBalances.consignmentSettledPayablePaise,
+    totalSupplierReimbursableExpensePaise: canonicalBalances.supplierReimbursableExpensePaise,
+    totalPaid: fromPaise(canonicalBalances.totalConfirmedAllocatedPaidPaise),
+    totalPaidPaise: canonicalBalances.totalConfirmedAllocatedPaidPaise,
+    totalConfirmedPaidOverallPaise: canonicalBalances.totalConfirmedPaidOverallPaise,
+    totalReturnsCredited: fromPaise(canonicalBalances.totalReturnsCreditedPaise),
+    totalReturnsCreditedPaise: canonicalBalances.totalReturnsCreditedPaise,
+    unallocatedAdvancePaise: canonicalBalances.unallocatedAdvancePaise,
+    unallocatedAdvance: fromPaise(canonicalBalances.unallocatedAdvancePaise),
+    openPoCommitmentPaise: canonicalBalances.openPoCommitmentPaise,
+    openPoCommitment: fromPaise(canonicalBalances.openPoCommitmentPaise),
+    overduePayablePaise: canonicalBalances.overduePayablePaise,
+    overduePayable: fromPaise(canonicalBalances.overduePayablePaise),
+    pendingVerificationPaymentsPaise: canonicalBalances.pendingVerificationPaymentsPaise,
+    outstanding: fromPaise(canonicalBalances.outstandingPayablePaise),
+    outstandingPaise: canonicalBalances.outstandingPayablePaise,
   };
 }
+
+/**
+ * Supplier-specific Purchase Orders + Unresolved Orphan GRNs (Option B visibility).
+ */
+export async function getSupplierPurchasesWithOrphans(params: {
+  supplierId: string;
+  status?: string;
+  fromDate?: Date | null;
+  toDate?: Date | null;
+  isFinancial: boolean;
+}) {
+  const { supplierId, status, fromDate, toDate, isFinancial } = params;
+  const supplier: any = await Supplier.findById(supplierId);
+  if (!supplier) throw new ErpError(404, 'SUPPLIER_NOT_FOUND', 'Supplier not found');
+
+  const poQuery: any = { supplierId: supplier._id };
+  if (status) poQuery.status = status;
+
+  const [pos, grns, payments, returns] = await Promise.all([
+    PurchaseOrder.find(poQuery).sort({ orderDate: -1, createdAt: -1 }),
+    isQueryReady(GoodsReceipt, 'find')
+      ? GoodsReceipt.find({ supplierId: supplier._id }).sort({ receiptDate: -1 })
+      : Promise.resolve([]),
+    isFinancial && isQueryReady(SupplierPayment, 'find')
+      ? SupplierPayment.find({ supplierId: supplier._id })
+      : Promise.resolve([]),
+    isFinancial && isQueryReady(SupplierReturn, 'find')
+      ? SupplierReturn.find({ supplierId: supplier._id })
+      : Promise.resolve([]),
+  ]);
+
+  const allSupPos = status ? await PurchaseOrder.find({ supplierId: supplier._id }) : pos;
+  const allPoIdSet = new Set((allSupPos as any[]).map((p) => String(p._id)));
+
+  const poIds = (pos as any[]).map((p) => p._id);
+  const poExpenses: any[] =
+    isFinancial && poIds.length > 0 && isQueryReady(PurchaseExpense, 'find')
+      ? ((await PurchaseExpense.find({ purchaseOrderId: { $in: poIds } })) as any[])
+      : [];
+
+  const fromMs = fromDate && !Number.isNaN(fromDate.getTime()) ? fromDate.getTime() : null;
+  const toMs = toDate && !Number.isNaN(toDate.getTime()) ? toDate.getTime() : null;
+
+  const filteredPos = (pos as any[]).filter((po) => {
+    const dt = new Date(po.orderDate || po.createdAt).getTime();
+    if (fromMs !== null && dt < fromMs) return false;
+    if (toMs !== null && dt > toMs) return false;
+    return true;
+  });
+
+  const now = new Date();
+  const enrichedPos = filteredPos.map((po) => {
+    const plain = typeof po.toObject === 'function' ? po.toObject() : { ...po };
+    const orderedQtyTotal = (plain.items || []).reduce(
+      (s: number, it: any) => s + Number(it.orderedPackages ?? it.orderedQty ?? 0),
+      0
+    );
+    const receivedQtyTotal = (plain.items || []).reduce(
+      (s: number, it: any) => s + Number(it.receivedPackages ?? it.receivedQty ?? 0),
+      0
+    );
+    if (!isFinancial) {
+      return {
+        _id: plain._id,
+        poNumber: plain.poNumber,
+        orderDate: plain.orderDate || plain.createdAt,
+        status: plain.status,
+        purchaseType: plain.purchaseType,
+        orderedQtyTotal,
+        receivedQtyTotal,
+        reconciliationStatus: plain.reconciliationStatus,
+      };
+    }
+
+    const breakdown = computePoPayableBreakdownPure({
+      po: plain,
+      supplierTermsDays: supplier.paymentTermsDays ?? 0,
+      activeOwnedGrns: grns as any[],
+      activeExpenses: poExpenses,
+      activeReturns: returns as any[],
+      supplierPayments: payments as any[],
+      now,
+    });
+    const totalExpensesPaise =
+      breakdown.thirdPartyExpensesPaise + breakdown.supplierReimbursableExpensePaise;
+    return {
+      _id: plain._id,
+      poNumber: plain.poNumber,
+      orderDate: plain.orderDate || plain.createdAt,
+      status: plain.status,
+      purchaseType: plain.purchaseType,
+      supplierInvoiceNumber: plain.supplierInvoiceNumber,
+      orderedQtyTotal,
+      receivedQtyTotal,
+      confirmedPayablePaise: breakdown.totalSupplierPayablePaise,
+      confirmedProductPayablePaise: breakdown.confirmedProductPayablePaise,
+      expensesPaise: totalExpensesPaise,
+      thirdPartyExpensesPaise: breakdown.thirdPartyExpensesPaise,
+      supplierReimbursableExpensePaise: breakdown.supplierReimbursableExpensePaise,
+      landedCostPaise: breakdown.totalLandedCostPaise,
+      paidAmountPaise: breakdown.paidAmountPaise,
+      remainingPayablePaise: breakdown.remainingPayablePaise,
+      pendingVerificationAmountPaise: breakdown.pendingVerificationAmountPaise,
+      paymentDueDate: breakdown.paymentDueDate,
+      isOverdue: breakdown.isOverdue,
+      overdueDays: breakdown.overdueDays,
+      paymentStatus: breakdown.paymentStatus,
+    };
+  });
+
+  // Unresolved orphan GRNs: active GRNs whose parent PurchaseOrder no longer exists
+  const orphanGrnDocs = (grns as any[]).filter(
+    (gr) =>
+      gr.status !== 'REVERSED' &&
+      gr.status !== 'VOIDED' &&
+      !allPoIdSet.has(String(gr.purchaseOrderId))
+  );
+  const orphanGrnIds = orphanGrnDocs.map((g) => g._id);
+  const orphanBatches: any[] =
+    orphanGrnIds.length > 0 && isQueryReady(Batch, 'find')
+      ? ((await Batch.find({ goodsReceiptId: { $in: orphanGrnIds } })) as any[])
+      : [];
+  const batchesByGrnId = new Map<string, any[]>();
+  for (const b of orphanBatches) {
+    const k = String(b.goodsReceiptId);
+    const arr = batchesByGrnId.get(k) || [];
+    arr.push(b);
+    batchesByGrnId.set(k, arr);
+  }
+
+  const orphanGrns = orphanGrnDocs.map((gr) => {
+    const linked = batchesByGrnId.get(String(gr._id)) || [];
+    return {
+      _id: gr._id,
+      receiptNumber: gr.receiptNumber,
+      missingPurchaseOrderId: gr.purchaseOrderId,
+      receiptDate: gr.receiptDate || gr.createdAt,
+      supplierInvoiceNumber: gr.supplierInvoiceNumber,
+      ownershipType: gr.ownershipType,
+      totalAcceptedQty: gr.totalAcceptedQty,
+      ...(isFinancial ? { totalExpectedCostPaise: Number(gr.totalExpectedCostPaise || 0) } : {}),
+      reconciliationRequired: true,
+      reconciliationNote: 'Parent Purchase Order record missing — retained under Option B pending Phase 6 historical reconciliation.',
+      batches: linked.map((b) => ({
+        _id: b._id,
+        batchNumber: b.batchNumber,
+        productName: (gr.items || []).find((i: any) => String(i.batchId) === String(b._id))?.productName,
+        availableQuantity: b.availableQuantity ?? b.quantity,
+      })),
+    };
+  });
+
+  return { purchaseOrders: enrichedPos, orphanGrns };
+}
+
+/**
+ * Authoritative supplier-specific Product Catalog & Purchase Rate History from posted GRNs/POs/Batches.
+ * Never fabricates missing rates or coerces missing values to zero.
+ */
+export async function getSupplierProductsWithRateHistory(params: {
+  supplierId: string;
+  q?: string;
+  isFinancial: boolean;
+}) {
+  const { supplierId, q, isFinancial } = params;
+  const supplier: any = await Supplier.findById(supplierId);
+  if (!supplier) throw new ErpError(404, 'SUPPLIER_NOT_FOUND', 'Supplier not found');
+
+  const orConditions: any[] = [{ preferredSupplierId: supplier._id }, { supplierIds: supplier._id }];
+  if (Array.isArray(supplier.companyIds) && supplier.companyIds.length > 0) {
+    orConditions.push({ companyId: { $in: supplier.companyIds } });
+  }
+
+  const [mappedProducts, grns, pos] = await Promise.all([
+    Product.find({ isActive: true, $or: orConditions }).sort({ category: 1, name: 1 }),
+    isQueryReady(GoodsReceipt, 'find')
+      ? GoodsReceipt.find({
+          supplierId: supplier._id,
+          status: { $nin: ['REVERSED', 'VOIDED'] },
+        }).sort({ receiptDate: 1, createdAt: 1 })
+      : Promise.resolve([]),
+    isQueryReady(PurchaseOrder, 'find') ? PurchaseOrder.find({ supplierId: supplier._id }) : Promise.resolve([]),
+  ]);
+
+  // Also include any product referenced in posted GRNs even if not explicitly mapped on Product doc
+  const grProductIds = new Set<string>();
+  const grIds: any[] = [];
+  for (const gr of grns as any[]) {
+    grIds.push(gr._id);
+    for (const it of gr.items || []) {
+      if (it.productId) grProductIds.add(String(it.productId));
+    }
+  }
+  const extraIds = [...grProductIds].filter(
+    (pid) => !(mappedProducts as any[]).some((p) => String(p._id) === pid)
+  );
+  const extraProducts: any[] =
+    extraIds.length > 0 ? ((await Product.find({ _id: { $in: extraIds } })) as any[]) : [];
+  const allProducts = [...(mappedProducts as any[]), ...extraProducts];
+
+  const batches: any[] =
+    grIds.length > 0 && isQueryReady(Batch, 'find')
+      ? ((await Batch.find({ goodsReceiptId: { $in: grIds } })) as any[])
+      : [];
+  const batchById = new Map<string, any>(batches.map((b) => [String(b._id), b]));
+  const poById = new Map<string, any>((pos as any[]).map((p) => [String(p._id), p]));
+
+  type ReceiptObs = {
+    date: Date;
+    ratePerPkgPaise: number | null;
+    mrpPaise: number | null;
+    discountPercent: number | null;
+    landedPerPkgPaise: number | null;
+    acceptedPackages: number;
+    baseQty: number;
+  };
+  const obsByProdId = new Map<string, ReceiptObs[]>();
+
+  for (const gr of grns as any[]) {
+    const po = poById.get(String(gr.purchaseOrderId));
+    const receiptDate = new Date(gr.receiptDate || gr.createdAt);
+    for (const grIt of gr.items || []) {
+      const pid = String(grIt.productId || '');
+      if (!pid) continue;
+      const prod = allProducts.find((p) => String(p._id) === pid);
+      const baseUnitsPerPkg = computeBaseUnitsPerPackage(prod || grIt);
+      const poItem = po
+        ? (po.items || []).find(
+            (x: any) => String(x._id) === String(grIt.purchaseItemId || '') || String(x.productId) === pid
+          )
+        : null;
+      const batch =
+        (grIt.batchId ? batchById.get(String(grIt.batchId)) : null) ||
+        batches.find(
+          (b: any) =>
+            String(b.goodsReceiptId) === String(gr._id) &&
+            String(b.productId) === pid &&
+            (!grIt.batchNumber || b.batchNumber === grIt.batchNumber)
+        ) ||
+        null;
+
+      const acceptedPkgs = Number(grIt.acceptedPackages ?? grIt.acceptedQty ?? 0);
+      const baseQty = Number(grIt.acceptedBaseQty ?? acceptedPkgs * baseUnitsPerPkg);
+
+      let ratePerPkgPaise: number | null = null;
+      if (poItem?.ratePerPackagePaise != null && Number(poItem.ratePerPackagePaise) > 0) {
+        ratePerPkgPaise = Number(poItem.ratePerPackagePaise);
+      } else if (poItem?.ratePaise != null && Number(poItem.ratePaise) > 0) {
+        ratePerPkgPaise = Number(poItem.ratePaise);
+      } else if (batch?.purchaseRatePaise != null && Number(batch.purchaseRatePaise) > 0) {
+        ratePerPkgPaise = Math.round(Number(batch.purchaseRatePaise) * Math.max(1, baseUnitsPerPkg));
+      } else if (grIt.purchaseRatePaise != null && Number(grIt.purchaseRatePaise) > 0) {
+        ratePerPkgPaise = Math.round(Number(grIt.purchaseRatePaise) * Math.max(1, baseUnitsPerPkg));
+      }
+
+      let landedPerPkgPaise: number | null = null;
+      if (batch?.landedCostPaise != null && Number(batch.landedCostPaise) > 0) {
+        landedPerPkgPaise = Math.round(Number(batch.landedCostPaise) * Math.max(1, baseUnitsPerPkg));
+      } else if (grIt.landedCostPaise != null && Number(grIt.landedCostPaise) > 0) {
+        landedPerPkgPaise = Math.round(Number(grIt.landedCostPaise) * Math.max(1, baseUnitsPerPkg));
+      }
+
+      const mrpPaise: number | null =
+        grIt.mrpPaise != null && Number(grIt.mrpPaise) > 0
+          ? Number(grIt.mrpPaise)
+          : batch?.mrpPaise != null && Number(batch.mrpPaise) > 0
+            ? Number(batch.mrpPaise)
+            : poItem?.mrpPaise != null && Number(poItem.mrpPaise) > 0
+              ? Number(poItem.mrpPaise)
+              : null;
+
+      const discountPercent: number | null =
+        poItem?.discountPercent != null
+          ? Number(poItem.discountPercent)
+          : batch?.purchaseDiscountPercent != null
+            ? Number(batch.purchaseDiscountPercent)
+            : null;
+
+      const list = obsByProdId.get(pid) || [];
+      list.push({
+        date: receiptDate,
+        ratePerPkgPaise,
+        mrpPaise,
+        discountPercent,
+        landedPerPkgPaise,
+        acceptedPackages: acceptedPkgs,
+        baseQty,
+      });
+      obsByProdId.set(pid, list);
+    }
+  }
+
+  let rows = allProducts.map((p: any) => {
+    const plain = typeof p.toObject === 'function' ? p.toObject() : { ...p };
+    const pid = String(plain._id);
+    const obs = (obsByProdId.get(pid) || []).sort((a, b) => a.date.getTime() - b.date.getTime());
+    const totalPurchasedPackages = obs.reduce((s, o) => s + o.acceptedPackages, 0);
+    const totalPurchasedBaseQty = obs.reduce((s, o) => s + o.baseQty, 0);
+    const lastObs = obs.length > 0 ? obs[obs.length - 1] : null;
+    const prevObs = obs.length > 1 ? obs[obs.length - 2] : null;
+
+    const latestRatePaise = lastObs?.ratePerPkgPaise ?? null;
+    const previousRatePaise = prevObs?.ratePerPkgPaise ?? null;
+    const rateDiffPaise =
+      latestRatePaise != null && previousRatePaise != null ? latestRatePaise - previousRatePaise : null;
+    const rateDiffPercent =
+      rateDiffPaise != null && previousRatePaise != null && previousRatePaise > 0
+        ? Math.round((rateDiffPaise / previousRatePaise) * 10000) / 100
+        : null;
+
+    const baseRow: any = {
+      _id: plain._id,
+      name: plain.name,
+      sku: plain.sku || plain.code,
+      code: plain.code,
+      brand: plain.brand || plain.company,
+      company: plain.company,
+      category: plain.category,
+      packageType: plain.packageType || 'Bag',
+      packSize: plain.packSize ?? 1,
+      measurementUnit: plain.measurementUnit || plain.unit || plain.baseStockUnit || 'kg',
+      baseStockUnit: plain.baseStockUnit || 'kg',
+      lastPurchaseDate: lastObs ? lastObs.date : null,
+      totalPurchasedPackages: Math.round(totalPurchasedPackages * 1000) / 1000,
+      totalPurchasedBaseQty: Math.round(totalPurchasedBaseQty * 1000) / 1000,
+      receiptCount: obs.length,
+    };
+
+    if (isFinancial) {
+      baseRow.latestPurchaseRatePaise = latestRatePaise;
+      baseRow.previousPurchaseRatePaise = previousRatePaise;
+      baseRow.rateDiffPaise = rateDiffPaise;
+      baseRow.rateDiffPercent = rateDiffPercent;
+      baseRow.latestMrpPaise = lastObs?.mrpPaise ?? null;
+      baseRow.purchaseDiscountPercent = lastObs?.discountPercent ?? null;
+      baseRow.latestBatchLandedCostPaise = lastObs?.landedPerPkgPaise ?? null;
+    }
+
+    return baseRow;
+  });
+
+  if (q && q.trim()) {
+    const rx = new RegExp(q.trim(), 'i');
+    rows = rows.filter(
+      (r) => rx.test(r.name || '') || rx.test(r.sku || '') || rx.test(r.code || '') || rx.test(r.brand || '') || rx.test(r.category || '')
+    );
+  }
+
+  return rows;
+}
+
+/**
+ * Date-wise posted procurement history for a single product supplied by `supplierId`.
+ */
+export async function getSupplierProductPurchaseHistory(params: {
+  supplierId: string;
+  productId: string;
+  isFinancial: boolean;
+}) {
+  const { supplierId, productId, isFinancial } = params;
+  const [supplier, product, grns, pos] = await Promise.all([
+    Supplier.findById(supplierId),
+    Product.findById(productId),
+    isQueryReady(GoodsReceipt, 'find')
+      ? GoodsReceipt.find({
+          supplierId,
+          status: { $nin: ['REVERSED', 'VOIDED'] },
+        }).sort({ receiptDate: -1, createdAt: -1 })
+      : Promise.resolve([]),
+    isQueryReady(PurchaseOrder, 'find') ? PurchaseOrder.find({ supplierId }) : Promise.resolve([]),
+  ]);
+
+  if (!supplier) throw new ErpError(404, 'SUPPLIER_NOT_FOUND', 'Supplier not found');
+  if (!product) throw new ErpError(404, 'PRODUCT_NOT_FOUND', 'Product not found');
+
+  const poById = new Map<string, any>((pos as any[]).map((p) => [String(p._id), p]));
+  const grIds = (grns as any[]).map((g) => g._id);
+  const batches: any[] =
+    grIds.length > 0 && isQueryReady(Batch, 'find')
+      ? ((await Batch.find({ goodsReceiptId: { $in: grIds }, productId: product._id })) as any[])
+      : [];
+  const batchById = new Map<string, any>(batches.map((b) => [String(b._id), b]));
+  const baseUnitsPerPkg = computeBaseUnitsPerPackage(product as any);
+
+  const history: any[] = [];
+  for (const gr of grns as any[]) {
+    const po = poById.get(String(gr.purchaseOrderId));
+    for (const grIt of gr.items || []) {
+      if (String(grIt.productId) !== String(productId)) continue;
+      const batch =
+        (grIt.batchId ? batchById.get(String(grIt.batchId)) : null) ||
+        batches.find(
+          (b: any) =>
+            String(b.goodsReceiptId) === String(gr._id) &&
+            (!grIt.batchNumber || b.batchNumber === grIt.batchNumber)
+        ) ||
+        null;
+      const poItem = po
+        ? (po.items || []).find(
+            (x: any) => String(x._id) === String(grIt.purchaseItemId || '') || String(x.productId) === String(productId)
+          )
+        : null;
+
+      const acceptedPkgs = Number(grIt.acceptedPackages ?? grIt.acceptedQty ?? 0);
+      const freePkgs = Number(grIt.freeAcceptedPackages ?? grIt.freeAcceptedQty ?? 0);
+      const baseQty = Number(grIt.acceptedBaseQty ?? acceptedPkgs * baseUnitsPerPkg);
+
+      const row: any = {
+        goodsReceiptId: gr._id,
+        receiptNumber: gr.receiptNumber,
+        date: gr.receiptDate || gr.createdAt,
+        purchaseOrderId: po?._id || gr.purchaseOrderId,
+        poNumber: po?.poNumber || null,
+        isOrphanGrn: !po,
+        supplierInvoiceNumber: gr.supplierInvoiceNumber || po?.supplierInvoiceNumber || null,
+        batchId: batch?._id || grIt.batchId || null,
+        batchNumber: grIt.batchNumber || batch?.batchNumber || null,
+        acceptedPackages: acceptedPkgs,
+        freeAcceptedPackages: freePkgs,
+        baseQty,
+        packageType: (product as any).packageType || grIt.packageType || 'Bag',
+        baseStockUnit: (product as any).baseStockUnit || grIt.unit || 'kg',
+        manufactureDate: grIt.manufactureDate || batch?.manufactureDate || null,
+        expiryDate: grIt.expiryDate || batch?.expiryDate || null,
+      };
+
+      if (isFinancial) {
+        let actualRatePaise: number | null = null;
+        if (poItem?.ratePerPackagePaise != null && Number(poItem.ratePerPackagePaise) > 0) {
+          actualRatePaise = Number(poItem.ratePerPackagePaise);
+        } else if (poItem?.ratePaise != null && Number(poItem.ratePaise) > 0) {
+          actualRatePaise = Number(poItem.ratePaise);
+        } else if (batch?.purchaseRatePaise != null && Number(batch.purchaseRatePaise) > 0) {
+          actualRatePaise = Math.round(Number(batch.purchaseRatePaise) * Math.max(1, baseUnitsPerPkg));
+        } else if (grIt.purchaseRatePaise != null && Number(grIt.purchaseRatePaise) > 0) {
+          actualRatePaise = Math.round(Number(grIt.purchaseRatePaise) * Math.max(1, baseUnitsPerPkg));
+        }
+
+        const landedCostPerPkgPaise =
+          batch?.landedCostPaise != null && Number(batch.landedCostPaise) > 0
+            ? Math.round(Number(batch.landedCostPaise) * Math.max(1, baseUnitsPerPkg))
+            : grIt.landedCostPaise != null && Number(grIt.landedCostPaise) > 0
+              ? Math.round(Number(grIt.landedCostPaise) * Math.max(1, baseUnitsPerPkg))
+              : null;
+
+        row.actualRatePerPkgPaise = actualRatePaise;
+        row.gstPercent = poItem?.gstPercent ?? batch?.gstPercent ?? null;
+        row.taxBasis = poItem?.taxBasis ?? batch?.taxBasis ?? null;
+        row.discountPercent = poItem?.discountPercent ?? batch?.purchaseDiscountPercent ?? null;
+        row.mrpPaise = grIt.mrpPaise ?? batch?.mrpPaise ?? poItem?.mrpPaise ?? null;
+        row.allocatedExpenseSharePaise = batch?.allocatedExpensePaise != null ? Number(batch.allocatedExpensePaise) : null;
+        row.landedCostPerPkgPaise = landedCostPerPkgPaise;
+      }
+
+      history.push(row);
+    }
+  }
+
+  return { supplierId: supplier._id, supplierName: supplier.name, productId: product._id, productName: (product as any).name, history };
+}
+
+/**
+ * Aggregated canonical document list for Supplier Documents tab (with RBAC redaction).
+ */
+export async function getSupplierDocumentsList(params: { supplierId: string; isFinancial: boolean }) {
+  const { supplierId, isFinancial } = params;
+  const supplier: any = await Supplier.findById(supplierId);
+  if (!supplier) throw new ErpError(404, 'SUPPLIER_NOT_FOUND', 'Supplier not found');
+
+  const [pos, grns, supInvs, payments, returns] = await Promise.all([
+    isQueryReady(PurchaseOrder, 'find') ? PurchaseOrder.find({ supplierId: supplier._id }).sort({ orderDate: -1 }) : Promise.resolve([]),
+    isQueryReady(GoodsReceipt, 'find') ? GoodsReceipt.find({ supplierId: supplier._id }).sort({ receiptDate: -1 }) : Promise.resolve([]),
+    isQueryReady(SupplierPurchaseInvoice, 'find') ? SupplierPurchaseInvoice.find({ supplierId: supplier._id }).sort({ createdAt: -1 }) : Promise.resolve([]),
+    isFinancial && isQueryReady(SupplierPayment, 'find')
+      ? SupplierPayment.find({ supplierId: supplier._id }).sort({ paidAt: -1 })
+      : Promise.resolve([]),
+    isQueryReady(SupplierReturn, 'find') ? SupplierReturn.find({ supplierId: supplier._id }).sort({ createdAt: -1 }) : Promise.resolve([]),
+  ]);
+
+  const docs: any[] = [];
+  for (const ag of supplier.documents || []) {
+    if (!isFinancial && String(ag.type || '').toUpperCase().includes('BANK')) continue;
+    docs.push({
+      id: ag._id || `${ag.name}-${ag.uploadedAt}`,
+      category: 'SUPPLIER_AGREEMENT',
+      title: ag.name,
+      reference: ag.type || 'AGREEMENT',
+      date: ag.uploadedAt,
+      url: ag.url,
+      notes: ag.notes,
+      uploadedBy: ag.uploadedBy,
+    });
+  }
+  for (const po of pos as any[]) {
+    docs.push({
+      id: String(po._id),
+      category: 'PURCHASE_ORDER',
+      title: `Purchase Order ${po.poNumber}`,
+      reference: po.poNumber,
+      date: po.orderDate || po.createdAt,
+      status: po.status,
+      purchaseOrderId: String(po._id),
+    });
+  }
+  for (const gr of grns as any[]) {
+    docs.push({
+      id: String(gr._id),
+      category: 'GOODS_RECEIPT',
+      title: `Goods Receipt ${gr.receiptNumber}`,
+      reference: gr.receiptNumber,
+      date: gr.receiptDate || gr.createdAt,
+      status: gr.status || 'POSTED',
+      purchaseOrderId: String(gr.purchaseOrderId),
+      supplierInvoiceNumber: gr.supplierInvoiceNumber,
+    });
+  }
+  for (const inv of supInvs as any[]) {
+    docs.push({
+      id: String(inv._id),
+      category: 'SUPPLIER_INVOICE',
+      title: `Supplier Invoice ${inv.invoiceNumber || inv.submissionNumber}`,
+      reference: inv.invoiceNumber || inv.submissionNumber,
+      date: inv.invoiceDate || inv.createdAt,
+      status: inv.reviewStatus,
+      purchaseOrderId: String(inv.purchaseOrderId),
+      ...(isFinancial ? { url: inv.attachmentUrl } : {}),
+    });
+  }
+  if (isFinancial) {
+    for (const sp of payments as any[]) {
+      if (!sp.proofUrl && !sp.proofName) continue;
+      docs.push({
+        id: String(sp._id),
+        category: 'PAYMENT_RECEIPT',
+        title: `Payment Proof — ${sp.paymentNumber} (${sp.proofName || sp.proofType})`,
+        reference: sp.paymentNumber,
+        date: sp.paidAt || sp.createdAt,
+        status: sp.verificationStatus || 'VERIFIED',
+        url: sp.proofUrl,
+      });
+    }
+  }
+  for (const sr of returns as any[]) {
+    docs.push({
+      id: String(sr._id),
+      category: 'CREDIT_NOTE',
+      title: `Return / Credit Note ${sr.creditNoteNumber || sr.returnNumber}`,
+      reference: sr.creditNoteNumber || sr.returnNumber,
+      date: sr.creditNoteDate || sr.createdAt,
+      status: sr.status,
+      ...(isFinancial ? { amountPaise: sr.adjustedPayablePaise || sr.totalCreditAmountPaise || 0 } : {}),
+    });
+  }
+
+  docs.sort((a, b) => new Date(b.date || 0).getTime() - new Date(a.date || 0).getTime());
+  return { supplierId: supplier._id, documents: docs };
+}
+

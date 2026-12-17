@@ -32,16 +32,23 @@ import {
 import { fromPaise, toPaise, toPaiseOptional } from '../utils/money.js';
 import { AuditLog, logAudit } from '../utils/auditLog.js';
 import { recordSupplierPayment } from '../services/procurementService.js';
+import { CompanyMaster } from '../models/companyMaster.js';
 import {
   allocateSupplierAdvance,
   buildSupplierLedgerData,
   computeSupplierBalancesFromDb,
+  computeSupplierDirectoryMetricsBatch,
+  getSupplierDocumentsList,
+  getSupplierProductPurchaseHistory,
+  getSupplierProductsWithRateHistory,
+  getSupplierPurchasesWithOrphans,
   isQueryReady,
   rejectSupplierPayment,
   reverseSupplierPayment,
   updateSupplierChequeStatus,
   verifySupplierPayment,
 } from '../services/supplierPayableService.js';
+import { generateSupplierStatementPdfBuffer } from '../services/supplierStatementPdfService.js';
 import {
   approveAndExecuteSupplierReturn,
   createSupplierReturn,
@@ -51,6 +58,52 @@ import { sendErpError } from '../services/erpErrors.js';
 
 const router = express.Router();
 router.use(authenticate);
+
+function parseIstBound(raw: unknown, endOfDay: boolean): Date | null {
+  if (!raw) return null;
+  const s = String(raw).trim();
+  if (!s) return null;
+  const dt = /^\d{4}-\d{2}-\d{2}$/.test(s)
+    ? new Date(`${s}${endOfDay ? 'T23:59:59.999+05:30' : 'T00:00:00.000+05:30'}`)
+    : new Date(s);
+  return Number.isNaN(dt.getTime()) ? null : dt;
+}
+
+async function resolveSupplierCompanyMap(suppliers: any[]): Promise<Map<string, { _id: string; name: string; code?: string }>> {
+  const map = new Map<string, { _id: string; name: string; code?: string }>();
+  if (!isQueryReady(CompanyMaster, 'find') || !Array.isArray(suppliers) || suppliers.length === 0) {
+    return map;
+  }
+  const idSet = new Set<string>();
+  for (const s of suppliers) {
+    if (Array.isArray(s?.companyIds)) {
+      for (const cid of s.companyIds) {
+        const key = String(cid?._id || cid || '');
+        if (mongoose.Types.ObjectId.isValid(key)) idSet.add(key);
+      }
+    }
+  }
+  if (idSet.size === 0) return map;
+  const companies = await CompanyMaster.find({ _id: { $in: Array.from(idSet) } })
+    .select('_id name code')
+    .lean();
+  for (const c of companies as any[]) {
+    map.set(String(c._id), { _id: String(c._id), name: c.name, code: c.code });
+  }
+  return map;
+}
+
+function attachCompaniesToSupplier(item: any, companyMap: Map<string, { _id: string; name: string; code?: string }>) {
+  const cids = Array.isArray(item?.companyIds) ? item.companyIds : [];
+  const companies = cids
+    .map((cid: any) => companyMap.get(String(cid?._id || cid || '')))
+    .filter(Boolean) as Array<{ _id: string; name: string; code?: string }>;
+  return {
+    ...item,
+    companies,
+    companyNames: companies.map((c) => c.name),
+  };
+}
 
 // ── Supplier Payment Global & Verification Routes (MUST precede /:id) ────────
 
@@ -389,54 +442,217 @@ router.post(
   }
 );
 
-// ── GET / — search, filter & paginate suppliers (financial fields stripped) ─
+// ── GET / — search, filter, sort, metrics & paginate suppliers ────────────────
 
 router.get('/', requirePermission('purchases:view'), async (req: any, res) => {
   try {
-    const filter: any = {};
-    if (req.query.isActive !== 'all') {
-      filter.isActive = req.query.isActive === 'false' ? false : true;
-    }
-    if (req.query.supplierType) filter.supplierType = req.query.supplierType;
-    if (req.query.companyId) filter.companyIds = req.query.companyId;
-    if (req.query.q) {
-      const regex = new RegExp(String(req.query.q).trim(), 'i');
-      filter.$or = [{ name: regex }, { code: regex }, { phoneNumber: regex }, { city: regex }];
-    }
+    const financialAccess = isFinancialAuthorized(req.user?.role);
+    const isActiveParam = req.query.isActive !== undefined ? String(req.query.isActive) : 'true';
+    const supplierTypeParam = req.query.supplierType ? String(req.query.supplierType) : '';
+    const companyIdParam = req.query.companyId ? String(req.query.companyId) : '';
+    const qParam = req.query.q ? String(req.query.q).trim() : '';
+    const paymentStatusParam = req.query.paymentStatus ? String(req.query.paymentStatus).toUpperCase() : '';
+    const sortBy = req.query.sortBy ? String(req.query.sortBy) : 'name';
+    const sortDir = String(req.query.sortDir || 'asc').toLowerCase() === 'desc' ? -1 : 1;
 
     const limit = Math.min(500, Math.max(1, Number(req.query.limit) || 200));
     const page = Math.max(1, Number(req.query.page) || 1);
     const paginate = req.query.paginate === 'true' || req.query.page !== undefined;
 
+    const filter: any = {};
+    if (isActiveParam !== 'all') {
+      filter.isActive = isActiveParam === 'false' ? false : true;
+    }
+    if (supplierTypeParam) filter.supplierType = supplierTypeParam;
+    if (companyIdParam) filter.companyIds = companyIdParam;
+    if (qParam) {
+      const regex = new RegExp(qParam, 'i');
+      const orClauses: any[] = [
+        { name: regex },
+        { code: regex },
+        { phoneNumber: regex },
+        { city: regex },
+        { state: regex },
+      ];
+      if (financialAccess) {
+        orClauses.push({ gstin: regex });
+      }
+      filter.$or = orClauses;
+    }
+
+    const canBatchMetrics =
+      isQueryReady(PurchaseOrder, 'find') &&
+      isQueryReady(GoodsReceipt, 'find') &&
+      isQueryReady(SupplierPayment, 'find');
+
+    if (paginate) {
+      // Load full active/inactive set once when paginated so directory KPI totals & financial sort/filter match canonical DB state.
+      const allSuppliersRaw = await Supplier.find({}).sort({ name: 1 });
+      const metricsResult = canBatchMetrics
+        ? await computeSupplierDirectoryMetricsBatch(allSuppliersRaw).catch(() => null)
+        : null;
+      const companyMap = await resolveSupplierCompanyMap(allSuppliersRaw).catch(() => new Map());
+
+      const qLower = qParam.toLowerCase();
+      const filteredRaw = (allSuppliersRaw as any[]).filter((sup: any) => {
+        if (isActiveParam !== 'all') {
+          const wantActive = isActiveParam !== 'false';
+          if ((sup.isActive !== false) !== wantActive) return false;
+        }
+        if (supplierTypeParam && sup.supplierType !== supplierTypeParam) return false;
+        if (companyIdParam) {
+          const cids = Array.isArray(sup.companyIds) ? sup.companyIds.map((c: any) => String(c)) : [];
+          if (!cids.includes(companyIdParam)) return false;
+        }
+        if (qLower) {
+          const companiesForSup = (Array.isArray(sup.companyIds) ? sup.companyIds : [])
+            .map((cid: any) => companyMap.get(String(cid))?.name || '')
+            .join(' ');
+          const haystack = [
+            sup.name,
+            sup.code,
+            sup.phoneNumber,
+            sup.city,
+            sup.state,
+            sup.address,
+            companiesForSup,
+            financialAccess ? sup.gstin : '',
+          ]
+            .filter(Boolean)
+            .join(' ')
+            .toLowerCase();
+          if (!haystack.includes(qLower)) return false;
+        }
+        if (financialAccess && paymentStatusParam && paymentStatusParam !== 'ALL') {
+          const b = metricsResult?.bySupplierId.get(String(sup._id));
+          if (paymentStatusParam === 'OVERDUE') {
+            if (!b || b.overduePayablePaise <= 0) return false;
+          } else if ((b?.paymentStatus || 'NO_DUES') !== paymentStatusParam) {
+            return false;
+          }
+        }
+        return true;
+      });
+
+      // Enrich filtered set before sorting & slicing
+      const enrichedAll = filteredRaw.map((sup: any) => {
+        const serialized = attachCompaniesToSupplier(serializeSupplier(sup, req.user?.role), companyMap);
+        const b = metricsResult?.bySupplierId.get(String(sup._id));
+        if (!b) return serialized;
+        const baseFields = {
+          ...serialized,
+          totalPurchaseOrders: b.totalPurchaseOrders,
+          lastPurchaseDate: b.lastPurchaseDate,
+        };
+        if (!financialAccess) return baseFields;
+        return {
+          ...baseFields,
+          totalBookedPurchasesPaise: b.bookedGrnPayablePaise,
+          totalVerifiedPaymentsPaise: b.totalConfirmedPaidOverallPaise,
+          totalConfirmedAllocatedPaidPaise: b.totalConfirmedAllocatedPaidPaise,
+          totalReturnsCreditedPaise: b.totalReturnsCreditedPaise,
+          outstandingPayablePaise: b.outstandingPayablePaise,
+          unallocatedAdvancePaise: b.unallocatedAdvancePaise,
+          openPoCommitmentPaise: b.openPoCommitmentPaise,
+          overduePayablePaise: b.overduePayablePaise,
+          pendingVerificationPaymentsPaise: b.pendingVerificationPaymentsPaise,
+          paymentStatus: b.paymentStatus,
+        };
+      });
+
+      enrichedAll.sort((a: any, b: any) => {
+        let cmp = 0;
+        if (sortBy === 'code') {
+          cmp = String(a.code || '').localeCompare(String(b.code || ''));
+        } else if (sortBy === 'lastPurchaseDate') {
+          const ta = a.lastPurchaseDate ? new Date(a.lastPurchaseDate).getTime() : 0;
+          const tb = b.lastPurchaseDate ? new Date(b.lastPurchaseDate).getTime() : 0;
+          cmp = ta - tb;
+        } else if (sortBy === 'totalPurchaseOrders') {
+          cmp = Number(a.totalPurchaseOrders || 0) - Number(b.totalPurchaseOrders || 0);
+        } else if (financialAccess && sortBy === 'outstanding') {
+          cmp = Number(a.outstandingPayablePaise || 0) - Number(b.outstandingPayablePaise || 0);
+        } else if (financialAccess && sortBy === 'purchased') {
+          cmp = Number(a.totalBookedPurchasesPaise || 0) - Number(b.totalBookedPurchasesPaise || 0);
+        } else if (financialAccess && sortBy === 'paid') {
+          cmp = Number(a.totalVerifiedPaymentsPaise || 0) - Number(b.totalVerifiedPaymentsPaise || 0);
+        } else {
+          cmp = String(a.name || '').localeCompare(String(b.name || ''));
+        }
+        return cmp !== 0 ? cmp * sortDir : String(a.name || '').localeCompare(String(b.name || ''));
+      });
+
+      const total = enrichedAll.length;
+      const items = enrichedAll.slice((page - 1) * limit, (page - 1) * limit + limit);
+      const totals = metricsResult?.directoryTotals;
+      const activeSuppliersCount = (allSuppliersRaw as any[]).filter((s: any) => s.isActive !== false).length;
+      const inactiveSuppliersCount = allSuppliersRaw.length - activeSuppliersCount;
+      const summary = {
+        totalSuppliers: allSuppliersRaw.length,
+        activeSuppliers: activeSuppliersCount,
+        inactiveSuppliers: inactiveSuppliersCount,
+        ...(financialAccess && totals
+          ? {
+              totalBookedPurchasesPaise: totals.totalBookedPurchasesPaise,
+              totalVerifiedPaymentsPaise: totals.totalVerifiedPaymentsPaise,
+              outstandingPayablePaise: totals.outstandingPayablePaise,
+              overduePayablePaise: totals.overduePayablePaise,
+              unallocatedAdvancePaise: totals.unallocatedAdvancePaise,
+              openPoCommitmentPaise: totals.openPoCommitmentPaise,
+            }
+          : {}),
+      };
+
+      res.setHeader('X-Total-Count', String(total));
+      return res.json({
+        items,
+        total,
+        page,
+        limit,
+        totalPages: Math.max(1, Math.ceil(total / limit)),
+        summary,
+      });
+    }
+
     const [suppliers, total] = await Promise.all([
       Supplier.find(filter)
         .sort({ name: 1 })
-        .skip(paginate ? (page - 1) * limit : 0)
+        .skip(0)
         .limit(limit),
       Supplier.countDocuments(filter),
     ]);
 
-    let items = serializeSuppliers(suppliers, req.user?.role);
-    if (isFinancialAuthorized(req.user?.role) && isQueryReady(GoodsReceipt, 'find') && isQueryReady(SupplierPayment, 'find')) {
-      const enriched = await Promise.all(
-        items.map(async (item: any) => {
-          const b = await computeSupplierBalancesFromDb(String(item._id)).catch(() => null);
+    const companyMap = await resolveSupplierCompanyMap(suppliers).catch(() => new Map());
+    let items = serializeSuppliers(suppliers, req.user?.role).map((s: any) =>
+      attachCompaniesToSupplier(s, companyMap)
+    );
+    if (canBatchMetrics) {
+      const batchMetrics = await computeSupplierDirectoryMetricsBatch(suppliers).catch(() => null);
+      if (batchMetrics) {
+        items = items.map((item: any) => {
+          const b = batchMetrics.bySupplierId.get(String(item._id));
           if (!b) return item;
-          return {
+          const op = {
             ...item,
+            totalPurchaseOrders: b.totalPurchaseOrders,
+            lastPurchaseDate: b.lastPurchaseDate,
+          };
+          if (!financialAccess) return op;
+          return {
+            ...op,
+            totalBookedPurchasesPaise: b.bookedGrnPayablePaise,
+            totalVerifiedPaymentsPaise: b.totalConfirmedPaidOverallPaise,
+            totalConfirmedAllocatedPaidPaise: b.totalConfirmedAllocatedPaidPaise,
             outstandingPayablePaise: b.outstandingPayablePaise,
             unallocatedAdvancePaise: b.unallocatedAdvancePaise,
             openPoCommitmentPaise: b.openPoCommitmentPaise,
             overduePayablePaise: b.overduePayablePaise,
+            paymentStatus: b.paymentStatus,
           };
-        })
-      );
-      items = enriched;
+        });
+      }
     }
     res.setHeader('X-Total-Count', String(total));
-    if (paginate) {
-      return res.json({ items, total, page, limit, totalPages: Math.max(1, Math.ceil(total / limit)) });
-    }
     res.json(items);
   } catch (err) {
     sendErpError(res, err, '[suppliers GET]');
@@ -447,15 +663,30 @@ router.get('/:id', requirePermission('purchases:view'), async (req: any, res) =>
   try {
     const supplier = await Supplier.findById(req.params.id);
     if (!supplier) return res.status(404).json({ error: 'Supplier not found' });
-    const serialized = serializeSupplier(supplier, req.user?.role);
-    if (isFinancialAuthorized(req.user?.role) && isQueryReady(GoodsReceipt, 'find') && isQueryReady(SupplierPayment, 'find')) {
+    const companyMap = await resolveSupplierCompanyMap([supplier]).catch(() => new Map());
+    const serialized = attachCompaniesToSupplier(serializeSupplier(supplier, req.user?.role), companyMap);
+    const financialAccess = isFinancialAuthorized(req.user?.role);
+
+    if (isQueryReady(PurchaseOrder, 'find') && isQueryReady(GoodsReceipt, 'find') && isQueryReady(SupplierPayment, 'find')) {
       const b = await computeSupplierBalancesFromDb(String(supplier._id)).catch(() => null);
       if (b) {
         Object.assign(serialized, {
-          outstandingPayablePaise: b.outstandingPayablePaise,
-          unallocatedAdvancePaise: b.unallocatedAdvancePaise,
-          openPoCommitmentPaise: b.openPoCommitmentPaise,
-          overduePayablePaise: b.overduePayablePaise,
+          totalPurchaseOrders: b.totalPurchaseOrders,
+          lastPurchaseDate: b.lastPurchaseDate,
+          ...(financialAccess
+            ? {
+                totalBookedPurchasesPaise: b.bookedGrnPayablePaise,
+                totalVerifiedPaymentsPaise: b.totalConfirmedPaidOverallPaise,
+                totalConfirmedAllocatedPaidPaise: b.totalConfirmedAllocatedPaidPaise,
+                totalReturnsCreditedPaise: b.totalReturnsCreditedPaise,
+                outstandingPayablePaise: b.outstandingPayablePaise,
+                unallocatedAdvancePaise: b.unallocatedAdvancePaise,
+                openPoCommitmentPaise: b.openPoCommitmentPaise,
+                overduePayablePaise: b.overduePayablePaise,
+                pendingVerificationPaymentsPaise: b.pendingVerificationPaymentsPaise,
+                paymentStatus: b.paymentStatus,
+              }
+            : {}),
         });
       }
     }
@@ -465,46 +696,70 @@ router.get('/:id', requirePermission('purchases:view'), async (req: any, res) =>
   }
 });
 
-// ── GET /:id/products — products mapped to this supplier ──────────────────────
+// ── GET /:id/products — products & purchase rate history for this supplier ────
 
 router.get('/:id/products', requirePermission('purchases:view'), async (req: any, res) => {
   try {
     const supplier: any = await Supplier.findById(req.params.id);
     if (!supplier) return res.status(404).json({ error: 'Supplier not found' });
 
-    const orConditions: any[] = [
-      { preferredSupplierId: supplier._id },
-      { supplierIds: supplier._id },
-    ];
-    if (Array.isArray(supplier.companyIds) && supplier.companyIds.length > 0) {
-      orConditions.push({ companyId: { $in: supplier.companyIds } });
-    }
-
-    const products = await Product.find({
-      isActive: true,
-      $or: orConditions,
-    }).sort({ category: 1, name: 1 });
+    const financialAccess = isFinancialAuthorized(req.user?.role);
+    const products = await getSupplierProductsWithRateHistory({
+      supplierId: String(supplier._id),
+      q: req.query.q ? String(req.query.q) : undefined,
+      isFinancial: financialAccess,
+    });
 
     res.json({
       supplier: serializeSupplier(supplier, req.user?.role),
       totalProducts: products.length,
-      products: serializeProducts(products, req.user?.role),
+      products,
     });
   } catch (err) {
     sendErpError(res, err, '[suppliers products GET]');
   }
 });
 
-// ── GET /:id/purchases — purchase history for this supplier ──────────────────
+// ── GET /:id/products/:productId/history — date-wise PO/GRN/Batch rate history
+
+router.get('/:id/products/:productId/history', requirePermission('purchases:view'), async (req: any, res) => {
+  try {
+    const data = await getSupplierProductPurchaseHistory({
+      supplierId: req.params.id,
+      productId: req.params.productId,
+      isFinancial: isFinancialAuthorized(req.user?.role),
+    });
+    res.json(data);
+  } catch (err) {
+    sendErpError(res, err, '[suppliers product history GET]');
+  }
+});
+
+// ── GET /:id/purchases — purchase history & orphan GRNs for this supplier ────
 
 router.get('/:id/purchases', requireAnyAdmin, requirePermission('purchases:view'), async (req: any, res) => {
   try {
+    const fromDate = parseIstBound(req.query.from, false);
+    const toDate = parseIstBound(req.query.to, true);
+    const enriched = req.query.enriched === 'true';
+
+    if (enriched) {
+      const result = await getSupplierPurchasesWithOrphans({
+        supplierId: req.params.id,
+        status: req.query.status ? String(req.query.status) : undefined,
+        fromDate,
+        toDate,
+        isFinancial: isFinancialAuthorized(req.user?.role),
+      });
+      return res.json(result);
+    }
+
     const filter: any = { supplierId: req.params.id };
     if (req.query.status) filter.status = req.query.status;
-    if (req.query.from || req.query.to) {
+    if (fromDate || toDate) {
       filter.orderDate = {};
-      if (req.query.from) filter.orderDate.$gte = new Date(String(req.query.from));
-      if (req.query.to) filter.orderDate.$lte = new Date(String(req.query.to));
+      if (fromDate) filter.orderDate.$gte = fromDate;
+      if (toDate) filter.orderDate.$lte = toDate;
     }
 
     const pos = await PurchaseOrder.find(filter).sort({ orderDate: -1 });
@@ -518,16 +773,116 @@ router.get('/:id/purchases', requireAnyAdmin, requirePermission('purchases:view'
 
 router.get('/:id/ledger', requireAnyAdmin, requireFinancialAccess, requirePermission('purchases:rates:view'), async (req, res) => {
   try {
-    const fromDate = req.query.from ? new Date(String(req.query.from)) : null;
-    const toDate = req.query.to ? new Date(String(req.query.to)) : null;
+    const fromDate = parseIstBound(req.query.from, false);
+    const toDate = parseIstBound(req.query.to, true);
+    const page = req.query.page !== undefined ? Math.max(1, Number(req.query.page) || 1) : undefined;
+    const limit = req.query.limit !== undefined ? Math.min(200, Math.max(1, Number(req.query.limit) || 50)) : undefined;
+
     const data = await buildSupplierLedgerData({
       supplierId: req.params.id,
       fromDate,
       toDate,
+      page,
+      limit,
     });
     res.json(data);
   } catch (err) {
     sendErpError(res, err, '[suppliers ledger]');
+  }
+});
+
+// ── GET /:id/statement.pdf — A4 printable supplier financial statement PDF ───
+
+router.get('/:id/statement.pdf', requireAnyAdmin, requireFinancialAccess, requirePermission('purchases:rates:view'), async (req: any, res) => {
+  try {
+    const supplier = await Supplier.findById(req.params.id);
+    if (!supplier) return res.status(404).json({ error: 'Supplier not found' });
+
+    const fromDate = parseIstBound(req.query.from, false);
+    const toDate = parseIstBound(req.query.to, true);
+    const ledgerData = await buildSupplierLedgerData({
+      supplierId: req.params.id,
+      fromDate,
+      toDate,
+    });
+
+    const pdfBuffer = await generateSupplierStatementPdfBuffer({
+      supplier: serializeSupplier(supplier, req.user?.role),
+      ledgerData,
+      fromDate: req.query.from ? String(req.query.from) : undefined,
+      toDate: req.query.to ? String(req.query.to) : undefined,
+    });
+
+    const safeCode = String(supplier.code || supplier._id).replace(/[^a-zA-Z0-9_-]/g, '');
+    res.setHeader('Content-Type', 'application/pdf');
+    res.setHeader('Content-Disposition', `inline; filename="supplier-statement-${safeCode}.pdf"`);
+    res.setHeader('Cache-Control', 'no-store');
+    res.send(pdfBuffer);
+  } catch (err) {
+    sendErpError(res, err, '[suppliers statement.pdf]');
+  }
+});
+
+// ── GET / POST /:id/documents — supplier agreements & procurement docs ───────
+
+router.get('/:id/documents', requirePermission('purchases:view'), async (req: any, res) => {
+  try {
+    const data = await getSupplierDocumentsList({
+      supplierId: req.params.id,
+      isFinancial: isFinancialAuthorized(req.user?.role),
+    });
+    res.json(data);
+  } catch (err) {
+    sendErpError(res, err, '[suppliers documents GET]');
+  }
+});
+
+router.post('/:id/documents', requireAnyAdmin, requirePermission('purchases:create'), async (req: any, res) => {
+  try {
+    const supplier: any = await Supplier.findById(req.params.id);
+    if (!supplier) return res.status(404).json({ error: 'Supplier not found' });
+
+    const title = String(req.body?.title || '').trim();
+    const documentType = String(req.body?.documentType || 'agreement').trim() || 'agreement';
+    const url = req.body?.url ? String(req.body.url).trim() : '';
+    const notes = req.body?.notes ? String(req.body.notes).trim() : '';
+    if (!title) {
+      return res.status(400).json({ error: 'Document title is required' });
+    }
+
+    const docEntry = {
+      title,
+      documentType,
+      url: url || undefined,
+      notes: notes || undefined,
+      uploadedBy: req.user?.username || req.user?.email || 'admin',
+      uploadedAt: new Date(),
+    };
+    supplier.documents = Array.isArray(supplier.documents) ? supplier.documents : [];
+    supplier.documents.push(docEntry);
+    await supplier.save();
+
+    await logAudit({
+      tenantId: supplier.tenantId || 'shop',
+      action: 'SUPPLIER_DOCUMENT_ADDED',
+      userId: String(req.user?.id || req.user?._id || req.user?.username || 'admin'),
+      collection: 'suppliers',
+      documentId: supplier._id,
+      before: null,
+      after: docEntry,
+      metadata: { userRole: req.user?.role, title },
+    });
+
+    const list = await getSupplierDocumentsList({
+      supplierId: String(supplier._id),
+      isFinancial: isFinancialAuthorized(req.user?.role),
+    });
+    res.status(201).json({
+      document: supplier.documents[supplier.documents.length - 1],
+      ...list,
+    });
+  } catch (err) {
+    sendErpError(res, err, '[suppliers documents POST]');
   }
 });
 
@@ -540,13 +895,13 @@ router.post(
   requireAnyPermission('purchases:payments:verify', 'purchases:rates:view'),
   async (req: any, res) => {
     try {
-      const { paymentId, poAllocations, autoAllocateFifo } = req.body || {};
+      const { paymentId, poAllocations, allocations, autoAllocateFifo } = req.body || {};
       if (!paymentId) return res.status(400).json({ error: 'paymentId is required' });
       const result = await allocateSupplierAdvance({
         tenantId: req.user.tenantId || 'shop',
         supplierId: req.params.id,
         paymentId,
-        poAllocations,
+        poAllocations: poAllocations ?? allocations,
         autoAllocateFifo,
         actorId: req.user.id,
         actorName: req.user.name || req.user.email,
