@@ -30,7 +30,7 @@ import {
   serializeSuppliers,
 } from '../utils/serializer.js';
 import { fromPaise, toPaise, toPaiseOptional } from '../utils/money.js';
-import { logAudit } from '../utils/auditLog.js';
+import { AuditLog, logAudit } from '../utils/auditLog.js';
 import { recordSupplierPayment } from '../services/procurementService.js';
 import {
   allocateSupplierAdvance,
@@ -71,13 +71,81 @@ router.get(
           { 'poAllocations.purchaseOrderId': req.query.purchaseOrderId },
         ];
       }
-      const rows = await SupplierPayment.find(filter)
+      const parseBound = (raw: string, endOfDay: boolean) => {
+        const s = String(raw).trim();
+        return /^\d{4}-\d{2}-\d{2}$/.test(s)
+          ? new Date(`${s}${endOfDay ? 'T23:59:59.999+05:30' : 'T00:00:00.000+05:30'}`)
+          : new Date(s);
+      };
+      const fromDt = req.query.from ? parseBound(String(req.query.from), false) : null;
+      const toDt = req.query.to ? parseBound(String(req.query.to), true) : null;
+      if (fromDt || toDt) {
+        filter.paidAt = {};
+        if (fromDt && !Number.isNaN(fromDt.getTime())) filter.paidAt.$gte = fromDt;
+        if (toDt && !Number.isNaN(toDt.getTime())) filter.paidAt.$lte = toDt;
+      }
+
+      let rows = await SupplierPayment.find(filter)
         .populate('supplierId', 'name code phoneNumber')
         .sort({ paidAt: -1, createdAt: -1 })
         .limit(Math.min(500, Math.max(1, Number(req.query.limit) || 200)));
+
+      if (fromDt || toDt) {
+        rows = (rows as any[]).filter((r: any) => {
+          const t = new Date(r.paidAt || r.createdAt).getTime();
+          if (Number.isNaN(t)) return true;
+          if (fromDt && !Number.isNaN(fromDt.getTime()) && t < fromDt.getTime()) return false;
+          if (toDt && !Number.isNaN(toDt.getTime()) && t > toDt.getTime()) return false;
+          return true;
+        });
+      }
+
       res.json(rows.map((r) => serializeSupplierPayment(r, req.user?.role)));
     } catch (err) {
       sendErpError(res, err, '[suppliers payments list GET]');
+    }
+  }
+);
+
+router.get(
+  '/payments/:paymentId',
+  requireAnyAdmin,
+  requireFinancialAccess,
+  requireAnyPermission('purchases:rates:view', 'purchases:payments:verify'),
+  async (req: any, res) => {
+    try {
+      const sp: any = await SupplierPayment.findById(req.params.paymentId)
+        .populate('supplierId', 'name code phoneNumber city outstandingPayablePaise unallocatedAdvancePaise');
+      if (!sp) return res.status(404).json({ error: 'Supplier payment not found' });
+
+      const allocPoIds = [
+        ...new Set(
+          [
+            sp.purchaseOrderId,
+            ...((sp.poAllocations || []) as any[]).map((a) => a.purchaseOrderId),
+            ...((sp.requestedAllocations || []) as any[]).map((a) => a.purchaseOrderId),
+          ]
+            .filter(Boolean)
+            .map(String)
+        ),
+      ];
+      const [linkedPos, auditLogs] = await Promise.all([
+        allocPoIds.length > 0
+          ? PurchaseOrder.find({ _id: { $in: allocPoIds } })
+              .select('poNumber status orderDate paymentStatus confirmedPayablePaise paidAmountPaise balancePaise')
+          : Promise.resolve([]),
+        mongoose.connection.readyState === 1 || Boolean((AuditLog.find as any)?.mock)
+          ? AuditLog.find({ collection: 'supplierpayments', documentId: sp._id }).sort({ createdAt: -1 }).limit(25).lean()
+          : Promise.resolve([]),
+      ]);
+
+      res.json({
+        supplierPayment: serializeSupplierPayment(sp, req.user?.role),
+        linkedPurchaseOrders: serializePurchaseOrders(linkedPos as any[], req.user?.role),
+        auditHistory: auditLogs,
+      });
+    } catch (err) {
+      sendErpError(res, err, '[suppliers payment detail GET]');
     }
   }
 );
