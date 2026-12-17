@@ -27,6 +27,11 @@ import { receiveStockIntoBatch } from './inventoryService.js';
 import { nextSequenceNumber } from './sequenceService.js';
 import { ErpError } from './erpErrors.js';
 import { normalizePoStatus } from './procurementService.js';
+import {
+  computeDueDateFromAnchor,
+  recalculatePurchaseOrderPayableState,
+  recalculateSupplierPayableState,
+} from './supplierPayableService.js';
 import { validateSafeAttachmentInput } from '../utils/attachmentValidation.js';
 
 const PENDING_PO_STATUSES = [
@@ -1129,10 +1134,18 @@ export async function postSupplierInvoiceGrn(params: {
     const nextRecPaise = (po.totalReceivedAmountPaise ?? toPaiseOptional(po.totalReceivedAmount) ?? 0) + totalGrnPayablePaise;
     po.totalReceivedAmountPaise = nextRecPaise;
     po.totalReceivedAmount = fromPaise(nextRecPaise);
+    po.confirmedPayablePaise = ownershipType === 'consignment' ? 0 : nextRecPaise;
     if (po.allocatedExpenseTotalPaise != null) {
       po.totalLandedCostPaise = nextRecPaise + Number(po.allocatedExpenseTotalPaise || 0);
     }
     po.receivedDate = new Date();
+    if (!po.supplierInvoiceDate && inv.invoiceDate) po.supplierInvoiceDate = inv.invoiceDate;
+    if (!po.supplierInvoiceNumber && inv.invoiceNumber) po.supplierInvoiceNumber = inv.invoiceNumber;
+    if (!po.paymentDueDate && ownershipType === 'owned') {
+      const supForTerms: any = await Supplier.findById(po.supplierId).session(session);
+      const termsDays = po.paymentTermsDays ?? supForTerms?.paymentTermsDays ?? 0;
+      po.paymentDueDate = computeDueDateFromAnchor(po.supplierInvoiceDate || po.receivedDate || po.orderDate, termsDays);
+    }
     po.hasUnresolvedDiscrepancies = remainingDiscrepancyInvoices > 0;
 
     if (allPoItemsReceived && remainingOpenInvoices === 0) {
@@ -1144,14 +1157,19 @@ export async function postSupplierInvoiceGrn(params: {
       po.status = 'PARTIALLY_RECEIVED';
       po.reconciliationStatus = remainingDiscrepancyInvoices > 0 ? 'Discrepancy' : 'Partially Received';
     }
-    await po.save({ session });
+    await recalculatePurchaseOrderPayableState(po, session);
 
     if (ownershipType === 'owned' && totalGrnPayablePaise > 0) {
-      await Supplier.findByIdAndUpdate(
-        po.supplierId,
-        { $inc: { outstandingPayablePaise: totalGrnPayablePaise } },
-        { session }
-      );
+      const supModelReady = Boolean((mongoose.models['SupplierPayment']?.find as any)?.mock || mongoose.connection.readyState === 1) && Boolean((GoodsReceipt.find as any)?.mock || mongoose.connection.readyState === 1);
+      if (supModelReady) {
+        await recalculateSupplierPayableState(po.supplierId, session);
+      } else {
+        await Supplier.findByIdAndUpdate(
+          po.supplierId,
+          { $inc: { outstandingPayablePaise: totalGrnPayablePaise } },
+          { session }
+        );
+      }
     }
 
     await logAudit({

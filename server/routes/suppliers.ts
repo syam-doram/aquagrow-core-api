@@ -5,6 +5,7 @@
 import express from 'express';
 import mongoose from 'mongoose';
 import { Supplier } from '../models/supplier.js';
+import { GoodsReceipt } from '../models/goodsReceipt.js';
 import { PurchaseOrder } from '../models/purchaseOrder.js';
 import { SupplierPayment } from '../models/supplierPayment.js';
 import { SupplierReturn } from '../models/supplierReturn.js';
@@ -13,21 +14,34 @@ import { Batch, Product } from '../db.js';
 import {
   authenticate,
   requireAnyAdmin,
+  requireAnyPermission,
   requireFinancialAccess,
   requirePermission,
   requireSuperAdmin,
 } from '../middleware/auth.js';
 import {
+  isFinancialAuthorized,
   serializeBatches,
   serializeProducts,
   serializePurchaseOrders,
   serializeSupplier,
+  serializeSupplierPayment,
   serializeSupplierReturn,
   serializeSuppliers,
 } from '../utils/serializer.js';
 import { fromPaise, toPaise, toPaiseOptional } from '../utils/money.js';
 import { logAudit } from '../utils/auditLog.js';
 import { recordSupplierPayment } from '../services/procurementService.js';
+import {
+  allocateSupplierAdvance,
+  buildSupplierLedgerData,
+  computeSupplierBalancesFromDb,
+  isQueryReady,
+  rejectSupplierPayment,
+  reverseSupplierPayment,
+  updateSupplierChequeStatus,
+  verifySupplierPayment,
+} from '../services/supplierPayableService.js';
 import {
   approveAndExecuteSupplierReturn,
   createSupplierReturn,
@@ -37,6 +51,131 @@ import { sendErpError } from '../services/erpErrors.js';
 
 const router = express.Router();
 router.use(authenticate);
+
+// ── Supplier Payment Global & Verification Routes (MUST precede /:id) ────────
+
+router.get(
+  '/payments',
+  requireAnyAdmin,
+  requireFinancialAccess,
+  requireAnyPermission('purchases:rates:view', 'purchases:payments:verify'),
+  async (req: any, res) => {
+    try {
+      const filter: any = {};
+      if (req.query.supplierId) filter.supplierId = req.query.supplierId;
+      if (req.query.verificationStatus) filter.verificationStatus = req.query.verificationStatus;
+      if (req.query.method) filter.method = req.query.method;
+      if (req.query.purchaseOrderId) {
+        filter.$or = [
+          { purchaseOrderId: req.query.purchaseOrderId },
+          { 'poAllocations.purchaseOrderId': req.query.purchaseOrderId },
+        ];
+      }
+      const rows = await SupplierPayment.find(filter)
+        .populate('supplierId', 'name code phoneNumber')
+        .sort({ paidAt: -1, createdAt: -1 })
+        .limit(Math.min(500, Math.max(1, Number(req.query.limit) || 200)));
+      res.json(rows.map((r) => serializeSupplierPayment(r, req.user?.role)));
+    } catch (err) {
+      sendErpError(res, err, '[suppliers payments list GET]');
+    }
+  }
+);
+
+router.post(
+  '/payments/:paymentId/verify',
+  requireAnyAdmin,
+  requireFinancialAccess,
+  requireAnyPermission('purchases:payments:verify', 'purchases:rates:view'),
+  async (req: any, res) => {
+    try {
+      const result = await verifySupplierPayment({
+        tenantId: req.user.tenantId || 'shop',
+        paymentId: req.params.paymentId,
+        poAllocations: req.body?.poAllocations,
+        allowAdvanceOnExcess: req.body?.allowAdvanceOnExcess,
+        notes: req.body?.notes,
+        actorId: req.user.id,
+        actorName: req.user.name || req.user.email,
+        actorRole: req.user.role,
+      });
+      res.json(result);
+    } catch (err) {
+      sendErpError(res, err, '[suppliers payment verify POST]');
+    }
+  }
+);
+
+router.post(
+  '/payments/:paymentId/reject',
+  requireAnyAdmin,
+  requireFinancialAccess,
+  requireAnyPermission('purchases:payments:verify', 'purchases:rates:view'),
+  async (req: any, res) => {
+    try {
+      const result = await rejectSupplierPayment({
+        tenantId: req.user.tenantId || 'shop',
+        paymentId: req.params.paymentId,
+        reason: req.body?.reason,
+        actorId: req.user.id,
+        actorName: req.user.name || req.user.email,
+        actorRole: req.user.role,
+      });
+      res.json(result);
+    } catch (err) {
+      sendErpError(res, err, '[suppliers payment reject POST]');
+    }
+  }
+);
+
+router.put(
+  '/payments/:paymentId/cheque-status',
+  requireAnyAdmin,
+  requireFinancialAccess,
+  requireAnyPermission('purchases:payments:verify', 'purchases:rates:view'),
+  async (req: any, res) => {
+    try {
+      const status = req.body?.chequeClearanceStatus;
+      if (!['CLEARED', 'BOUNCED'].includes(status)) {
+        return res.status(400).json({ error: 'chequeClearanceStatus must be CLEARED or BOUNCED' });
+      }
+      const result = await updateSupplierChequeStatus({
+        tenantId: req.user.tenantId || 'shop',
+        paymentId: req.params.paymentId,
+        chequeClearanceStatus: status,
+        reason: req.body?.chequeBounceReason ?? req.body?.reason,
+        actorId: req.user.id,
+        actorName: req.user.name || req.user.email,
+        actorRole: req.user.role,
+      });
+      res.json(result);
+    } catch (err) {
+      sendErpError(res, err, '[suppliers cheque status PUT]');
+    }
+  }
+);
+
+router.post(
+  '/payments/:paymentId/reverse',
+  requireAnyAdmin,
+  requireFinancialAccess,
+  requireAnyPermission('purchases:payments:reverse', 'purchases:rates:view'),
+  async (req: any, res) => {
+    try {
+      const result = await reverseSupplierPayment({
+        tenantId: req.user.tenantId || 'shop',
+        paymentId: req.params.paymentId,
+        reason: req.body?.reason,
+        actorId: req.user.id,
+        actorName: req.user.name || req.user.email,
+        actorRole: req.user.role,
+      });
+      res.json(result);
+    } catch (err) {
+      sendErpError(res, err, '[suppliers payment reverse POST]');
+    }
+  }
+);
 
 // ── Static / Consignment / Supplier-Return routes (MUST precede /:id) ─────────
 
@@ -209,7 +348,23 @@ router.get('/', requirePermission('purchases:view'), async (req: any, res) => {
       Supplier.countDocuments(filter),
     ]);
 
-    const items = serializeSuppliers(suppliers, req.user?.role);
+    let items = serializeSuppliers(suppliers, req.user?.role);
+    if (isFinancialAuthorized(req.user?.role) && isQueryReady(GoodsReceipt, 'find') && isQueryReady(SupplierPayment, 'find')) {
+      const enriched = await Promise.all(
+        items.map(async (item: any) => {
+          const b = await computeSupplierBalancesFromDb(String(item._id)).catch(() => null);
+          if (!b) return item;
+          return {
+            ...item,
+            outstandingPayablePaise: b.outstandingPayablePaise,
+            unallocatedAdvancePaise: b.unallocatedAdvancePaise,
+            openPoCommitmentPaise: b.openPoCommitmentPaise,
+            overduePayablePaise: b.overduePayablePaise,
+          };
+        })
+      );
+      items = enriched;
+    }
     res.setHeader('X-Total-Count', String(total));
     if (paginate) {
       return res.json({ items, total, page, limit, totalPages: Math.max(1, Math.ceil(total / limit)) });
@@ -224,7 +379,19 @@ router.get('/:id', requirePermission('purchases:view'), async (req: any, res) =>
   try {
     const supplier = await Supplier.findById(req.params.id);
     if (!supplier) return res.status(404).json({ error: 'Supplier not found' });
-    res.json(serializeSupplier(supplier, req.user?.role));
+    const serialized = serializeSupplier(supplier, req.user?.role);
+    if (isFinancialAuthorized(req.user?.role) && isQueryReady(GoodsReceipt, 'find') && isQueryReady(SupplierPayment, 'find')) {
+      const b = await computeSupplierBalancesFromDb(String(supplier._id)).catch(() => null);
+      if (b) {
+        Object.assign(serialized, {
+          outstandingPayablePaise: b.outstandingPayablePaise,
+          unallocatedAdvancePaise: b.unallocatedAdvancePaise,
+          openPoCommitmentPaise: b.openPoCommitmentPaise,
+          overduePayablePaise: b.overduePayablePaise,
+        });
+      }
+    }
+    res.json(serialized);
   } catch (err) {
     sendErpError(res, err, '[suppliers GET/:id]');
   }
@@ -283,186 +450,121 @@ router.get('/:id/purchases', requireAnyAdmin, requirePermission('purchases:view'
 
 router.get('/:id/ledger', requireAnyAdmin, requireFinancialAccess, requirePermission('purchases:rates:view'), async (req, res) => {
   try {
-    const supplier = await Supplier.findById(req.params.id);
-    if (!supplier) return res.status(404).json({ error: 'Supplier not found' });
-
     const fromDate = req.query.from ? new Date(String(req.query.from)) : null;
     const toDate = req.query.to ? new Date(String(req.query.to)) : null;
-
-    const poFilter: any = {
+    const data = await buildSupplierLedgerData({
       supplierId: req.params.id,
-      status: { $nin: ['CANCELLED', 'cancelled', 'DRAFT', 'draft'] },
-      purchaseType: { $ne: 'consignment' },
-    };
-    const spFilter: any = { supplierId: req.params.id };
-    const srFilter: any = { supplierId: req.params.id, status: { $in: ['APPROVED', 'SETTLED'] }, adjustedPayablePaise: { $gt: 0 } };
-    const csetFilter: any = { supplierId: req.params.id, status: 'settled' };
-
-    if (fromDate || toDate) {
-      const range = {
-        ...(fromDate ? { $gte: fromDate } : {}),
-        ...(toDate ? { $lte: toDate } : {}),
-      };
-      poFilter.orderDate = range;
-      spFilter.paidAt = range;
-      srFilter.approvedAt = range;
-      csetFilter.settlementDate = range;
-    }
-
-    const [pos, supplierPayments, returns, consignmentSettlements] = await Promise.all([
-      PurchaseOrder.find(poFilter)
-        .select('poNumber orderDate totalExpectedAmount totalExpectedAmountPaise totalReceivedAmountPaise paidAmountPaise paymentStatus status')
-        .sort({ orderDate: 1 }),
-      SupplierPayment.find(spFilter).sort({ paidAt: 1 }),
-      SupplierReturn.find(srFilter).sort({ approvedAt: 1 }),
-      ConsignmentSettlement.find(csetFilter).sort({ settlementDate: 1 }),
-    ]);
-
-    const entries: any[] = [];
-    for (const po of pos as any[]) {
-      const amtPaise = po.totalExpectedAmountPaise ?? toPaise(po.totalExpectedAmount || 0);
-      entries.push({
-        type: 'PurchaseOrder',
-        direction: 'PAYABLE_CREDIT',
-        date: po.orderDate,
-        reference: po.poNumber,
-        documentId: po._id,
-        creditPaise: amtPaise,
-        debitPaise: 0,
-      });
-    }
-    for (const cs of consignmentSettlements as any[]) {
-      entries.push({
-        type: 'ConsignmentSettlement',
-        direction: 'PAYABLE_CREDIT',
-        date: cs.settlementDate || cs.createdAt,
-        reference: cs.settlementNumber,
-        documentId: cs._id,
-        creditPaise: cs.totalPayablePaise || 0,
-        debitPaise: 0,
-      });
-    }
-    for (const sp of supplierPayments as any[]) {
-      const amtPaise = sp.amountPaise ?? toPaise(sp.amount || 0);
-      entries.push({
-        type: 'SupplierPayment',
-        direction: 'PAYABLE_DEBIT',
-        date: sp.paidAt || sp.createdAt,
-        reference: sp.paymentNumber || sp.referenceNumber || String(sp._id),
-        method: sp.method,
-        documentId: sp._id,
-        creditPaise: 0,
-        debitPaise: amtPaise,
-      });
-    }
-    for (const sr of returns as any[]) {
-      entries.push({
-        type: 'SupplierReturnCreditNote',
-        direction: 'PAYABLE_DEBIT',
-        date: sr.approvedAt || sr.createdAt,
-        reference: sr.creditNoteNumber || sr.returnNumber,
-        documentId: sr._id,
-        creditPaise: 0,
-        debitPaise: sr.adjustedPayablePaise || 0,
-      });
-    }
-
-    entries.sort((a, b) => new Date(a.date).getTime() - new Date(b.date).getTime());
-
-    let runningBalancePaise = 0;
-    for (const row of entries) {
-      runningBalancePaise += (row.creditPaise || 0) - (row.debitPaise || 0);
-      row.balanceAfterPaise = runningBalancePaise;
-      row.balanceAfter = fromPaise(runningBalancePaise);
-    }
-
-    const totalPurchasedPaise = pos.reduce(
-      (sum, po: any) => sum + (po.totalExpectedAmountPaise ?? toPaise(po.totalExpectedAmount || 0)),
-      0
-    );
-    const totalConsignmentSettledPaise = consignmentSettlements.reduce(
-      (sum, c: any) => sum + (c.totalPayablePaise || 0),
-      0
-    );
-    const totalPaymentsPaise = supplierPayments.reduce(
-      (sum, sp: any) => sum + (sp.amountPaise ?? toPaise(sp.amount || 0)),
-      0
-    );
-    const totalReturnsCreditedPaise = returns.reduce(
-      (sum, r: any) => sum + (r.adjustedPayablePaise || 0),
-      0
-    );
-    const totalPaidPaise = totalPaymentsPaise;
-    const outstandingPaise =
-      totalPurchasedPaise + totalConsignmentSettledPaise - totalPaidPaise - totalReturnsCreditedPaise;
-
-    res.json({
-      supplierId: supplier._id,
-      supplierName: supplier.name,
-      entries,
-      purchases: pos.map((po: any) => ({
-        _id: po._id,
-        poNumber: po.poNumber,
-        orderDate: po.orderDate,
-        totalExpectedAmount: po.totalExpectedAmount,
-        totalExpectedAmountPaise: po.totalExpectedAmountPaise ?? toPaise(po.totalExpectedAmount || 0),
-        paidAmountPaise: po.paidAmountPaise ?? 0,
-        paymentStatus: po.paymentStatus,
-        status: po.status,
-      })),
-      payments: supplierPayments,
-      returns,
-      consignmentSettlements,
-      totalPurchased: fromPaise(totalPurchasedPaise),
-      totalConsignmentSettled: fromPaise(totalConsignmentSettledPaise),
-      totalPaid: fromPaise(totalPaidPaise),
-      totalReturnsCredited: fromPaise(totalReturnsCreditedPaise),
-      outstanding: fromPaise(outstandingPaise),
-      totalPurchasedPaise,
-      totalConsignmentSettledPaise,
-      totalPaidPaise,
-      totalReturnsCreditedPaise,
-      outstandingPaise,
+      fromDate,
+      toDate,
     });
+    res.json(data);
   } catch (err) {
     sendErpError(res, err, '[suppliers ledger]');
   }
 });
 
-// ── POST /:id/payments — multi-PO / partial / FIFO supplier payment ──────────
+// ── POST /:id/advances/allocate — apply existing unallocated advance to POs ─
 
-router.post('/:id/payments', requireAnyAdmin, requireFinancialAccess, requirePermission('purchases:rates:view'), async (req: any, res) => {
-  try {
-    const {
-      purchaseOrderId,
-      poAllocations,
-      autoAllocateFifo,
-      amount,
-      method,
-      referenceNumber,
-      paidAt,
-      notes,
-      idempotencyKey,
-    } = req.body;
-    const result = await recordSupplierPayment({
-      tenantId: req.user.tenantId || 'shop',
-      supplierId: req.params.id,
-      purchaseOrderId,
-      poAllocations,
-      autoAllocateFifo,
-      amount,
-      method,
-      referenceNumber,
-      paidAt,
-      notes,
-      idempotencyKey: idempotencyKey || req.headers['idempotency-key'],
-      createdBy: req.user.id,
-    });
-    res.status(result._idempotent ? 200 : 201).json(result);
-  } catch (err) {
-    sendErpError(res, err, '[suppliers payments POST]');
+router.post(
+  '/:id/advances/allocate',
+  requireAnyAdmin,
+  requireFinancialAccess,
+  requireAnyPermission('purchases:payments:verify', 'purchases:rates:view'),
+  async (req: any, res) => {
+    try {
+      const { paymentId, poAllocations, autoAllocateFifo } = req.body || {};
+      if (!paymentId) return res.status(400).json({ error: 'paymentId is required' });
+      const result = await allocateSupplierAdvance({
+        tenantId: req.user.tenantId || 'shop',
+        supplierId: req.params.id,
+        paymentId,
+        poAllocations,
+        autoAllocateFifo,
+        actorId: req.user.id,
+        actorName: req.user.name || req.user.email,
+        actorRole: req.user.role,
+      });
+      res.json(result);
+    } catch (err) {
+      sendErpError(res, err, '[suppliers advance allocate POST]');
+    }
   }
-});
+);
+
+// ── POST /:id/payments — multi-PO / partial / FIFO / advance supplier payment ─
+
+router.post(
+  '/:id/payments',
+  requireAnyPermission('purchases:rates:view', 'purchases:payments:verify', 'purchases:payments:submit'),
+  async (req: any, res) => {
+    try {
+      const perms: Set<string> = req.userPermissions || new Set();
+      const canVerifyImmediate =
+        isFinancialAuthorized(req.user?.role) &&
+        (perms.has('purchases:rates:view') || perms.has('purchases:payments:verify'));
+
+      const {
+        purchaseOrderId,
+        poAllocations,
+        autoAllocateFifo,
+        allocationMode,
+        allowAdvanceOnExcess,
+        amount,
+        method,
+        referenceNumber,
+        chequeNumber,
+        chequeDate,
+        chequeBankName,
+        chequeClearedImmediate,
+        proofType,
+        proofUrl,
+        proofName,
+        paidAt,
+        notes,
+        submitForVerification,
+        idempotencyKey,
+      } = req.body;
+      const result = await recordSupplierPayment({
+        tenantId: req.user.tenantId || 'shop',
+        supplierId: req.params.id,
+        purchaseOrderId,
+        poAllocations,
+        autoAllocateFifo,
+        allocationMode,
+        allowAdvanceOnExcess,
+        amount,
+        method,
+        referenceNumber,
+        chequeNumber,
+        chequeDate,
+        chequeBankName,
+        chequeClearedImmediate: canVerifyImmediate ? Boolean(chequeClearedImmediate) : false,
+        proofType,
+        proofUrl,
+        proofName,
+        paidAt,
+        notes,
+        submitForVerification: canVerifyImmediate ? Boolean(submitForVerification) : true,
+        actorIsFinancialAuthorized: canVerifyImmediate,
+        idempotencyKey: idempotencyKey || req.headers['idempotency-key'],
+        createdBy: req.user.id,
+        createdByName: req.user.name || req.user.email,
+        createdByRole: req.user.role,
+      });
+
+      if (!canVerifyImmediate) {
+        return res.status(result._idempotent ? 200 : 201).json({
+          supplierPayment: serializeSupplierPayment(result.supplierPayment, req.user?.role),
+          pendingVerification: true,
+          _idempotent: result._idempotent,
+        });
+      }
+      res.status(result._idempotent ? 200 : 201).json(result);
+    } catch (err) {
+      sendErpError(res, err, '[suppliers payments POST]');
+    }
+  }
+);
 
 // ── POST / — create supplier ─────────────────────────────────────────────────
 

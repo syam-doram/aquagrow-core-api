@@ -310,6 +310,9 @@ export function serializePurchaseOrder(po: any, userRole?: string): any {
     delete doc.orderDiscountPaise;
     delete doc.gstTotalPaise;
     delete doc.allocatedExpenseTotalPaise;
+    delete doc.supplierReimbursableExpensePaise;
+    delete doc.confirmedPayablePaise;
+    delete doc.committedAmountPaise;
     delete doc.totalExpectedAmount;
     delete doc.totalExpectedAmountPaise;
     delete doc.totalReceivedAmount;
@@ -321,6 +324,7 @@ export function serializePurchaseOrder(po: any, userRole?: string): any {
     delete doc.balancePaise;
     delete doc.paymentStatus;
     delete doc.paymentTermsDays;
+    delete doc.paymentDueDate;
     delete doc.companyDealId;
     if (Array.isArray(doc.items)) {
       doc.items = doc.items.map((item: any) => {
@@ -376,6 +380,9 @@ export function serializeSupplier(supplier: any, userRole?: string): any {
     delete doc.bankDetails;
     delete doc.creditLimitPaise;
     delete doc.outstandingPayablePaise;
+    delete doc.unallocatedAdvancePaise;
+    delete doc.openPoCommitmentPaise;
+    delete doc.overduePayablePaise;
     delete doc.paymentTermsDays;
   }
 
@@ -620,10 +627,29 @@ export function serializePurchaseExpense(exp: any, userRole?: string): any {
   if (!isFinancialAuthorized(userRole)) {
     delete doc.amount;
     delete doc.amountPaise;
+    delete doc.paidAmountPaise;
+    delete doc.balancePaise;
+    delete doc.payableParty;
+    delete doc.expensePayments;
     delete doc.paymentMethod;
     delete doc.paymentStatus;
     delete doc.referenceNumber;
     delete doc.attachmentUrl;
+  }
+  return doc;
+}
+
+export function serializeSupplierPayment(payment: any, userRole?: string): any {
+  if (!payment) return null;
+  const doc = toPlainObject(payment);
+  if (!isFinancialAuthorized(userRole)) {
+    delete doc.poAllocations;
+    delete doc.requestedAllocations;
+    delete doc.allocatedAmountPaise;
+    delete doc.allocatedAmount;
+    delete doc.unallocatedAmountPaise;
+    delete doc.unallocatedAmount;
+    delete doc.proofUrl;
   }
   return doc;
 }

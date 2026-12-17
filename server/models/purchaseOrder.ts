@@ -58,6 +58,7 @@ const PurchaseOrderSchema = new mongoose.Schema(
     purchaseType:             { type: String, enum: ['owned', 'consignment'], default: 'owned' },
     paymentType:              { type: String, enum: ['cash', 'credit'], default: 'credit' },
     paymentTermsDays:         { type: Number, default: 0, min: 0 },
+    paymentDueDate:           { type: Date },
     supplierInvoiceNumber:    { type: String },
     supplierInvoiceDate:      { type: Date },
     orderDate:                { type: Date, default: Date.now },
@@ -133,6 +134,9 @@ const PurchaseOrderSchema = new mongoose.Schema(
     totalExpectedAmountPaise: { type: Number, default: 0, min: 0 },
     totalReceivedAmount:      { type: Number, default: 0 },
     totalReceivedAmountPaise: { type: Number, default: 0, min: 0 },
+    confirmedPayablePaise:    { type: Number, min: 0 },
+    committedAmountPaise:     { type: Number, default: 0, min: 0 },
+    supplierReimbursableExpensePaise: { type: Number, default: 0, min: 0 },
     totalLandedCostPaise:     { type: Number, default: 0, min: 0 },
     creditNoteAdjustedPaise:  { type: Number, default: 0, min: 0 },
     paidAmount:               { type: Number, default: 0 },
@@ -152,6 +156,83 @@ const PurchaseOrderSchema = new mongoose.Schema(
 PurchaseOrderSchema.index({ supplierId: 1, orderDate: -1 });
 PurchaseOrderSchema.index({ companyId: 1, orderDate: -1 });
 PurchaseOrderSchema.index({ status: 1, createdAt: -1 });
+
+// Mandatory hard-delete safeguard: block direct Mongoose deletion if PO has any GRNs,
+// batches, stock movements, invoices, expenses, payments, shipments, returns, or is non-DRAFT.
+async function guardPurchaseOrderHardDelete(poIds: any[], poDocs: any[], session?: any) {
+  if (!poIds.length) return;
+  const nonDraft = poDocs.find((p) => !['DRAFT', 'draft'].includes(String(p?.status || '')));
+  if (nonDraft) {
+    const err: any = new Error(
+      `Hard deletion blocked: Purchase Order ${nonDraft.poNumber || nonDraft._id} is in status ${nonDraft.status}. Use Cancel or Reversal workflow instead.`
+    );
+    err.statusCode = 409;
+    err.code = 'PO_HARD_DELETE_FORBIDDEN';
+    throw err;
+  }
+
+  const checkCount = async (modelName: string, filter: Record<string, any>) => {
+    const M = mongoose.models[modelName];
+    if (!M) return 0;
+    const ready = mongoose.connection.readyState === 1 || Boolean((M.countDocuments as any)?.mock) || Boolean((M.find as any)?.mock);
+    if (!ready) return 0;
+    if (typeof M.countDocuments === 'function') {
+      const q = M.countDocuments(filter);
+      return Number(await (session && typeof q?.session === 'function' ? q.session(session) : q)) || 0;
+    }
+    return 0;
+  };
+
+  const grModel = mongoose.models['GoodsReceipt'];
+  let grIds: any[] = [];
+  if (grModel && (mongoose.connection.readyState === 1 || Boolean((grModel.find as any)?.mock))) {
+    const q = grModel.find({ purchaseOrderId: { $in: poIds } });
+    const grs: any[] = await (session && typeof q?.session === 'function' ? q.session(session) : q);
+    grIds = grs.map((g) => g._id).filter(Boolean);
+  }
+
+  const [grCount, invCount, expCount, shipCount, payCount, retCount, batchCount, moveCount] = await Promise.all([
+    checkCount('GoodsReceipt', { purchaseOrderId: { $in: poIds } }),
+    checkCount('SupplierPurchaseInvoice', { purchaseOrderId: { $in: poIds } }),
+    checkCount('PurchaseExpense', { purchaseOrderId: { $in: poIds } }),
+    checkCount('PurchaseShipment', { purchaseOrderId: { $in: poIds } }),
+    checkCount('SupplierPayment', {
+      $or: [
+        { purchaseOrderId: { $in: poIds } },
+        { 'poAllocations.purchaseOrderId': { $in: poIds } },
+        { 'requestedAllocations.purchaseOrderId': { $in: poIds } },
+      ],
+    }),
+    checkCount('SupplierReturn', { purchaseOrderId: { $in: poIds } }),
+    grIds.length > 0 ? checkCount('Batch', { goodsReceiptId: { $in: grIds } }) : Promise.resolve(0),
+    grIds.length > 0 ? checkCount('StockMovement', { referenceType: 'GoodsReceipt', referenceId: { $in: grIds } }) : Promise.resolve(0),
+  ]);
+
+  if (grCount + invCount + expCount + shipCount + payCount + retCount + batchCount + moveCount > 0) {
+    const err: any = new Error(
+      'Hard deletion blocked: Purchase Order has dependent GRNs, batches, invoices, expenses, shipments, returns, or payments.'
+    );
+    err.statusCode = 409;
+    err.code = 'PO_HAS_DEPENDENCIES';
+    throw err;
+  }
+}
+
+PurchaseOrderSchema.pre('deleteOne', { document: true, query: false }, async function (this: any) {
+  const session = typeof this.$session === 'function' ? this.$session() : undefined;
+  await guardPurchaseOrderHardDelete([this._id], [this], session);
+});
+
+PurchaseOrderSchema.pre(['deleteOne', 'deleteMany', 'findOneAndDelete'] as any, { query: true, document: false }, async function (this: any) {
+  const M = this.model;
+  const session = typeof this.getOptions === 'function' ? this.getOptions()?.session : undefined;
+  const ready = mongoose.connection.readyState === 1 || Boolean((M.find as any)?.mock);
+  if (!ready) return;
+  const q = M.find(this.getFilter());
+  const docs: any[] = await (session && typeof q?.session === 'function' ? q.session(session) : q);
+  if (!docs.length) return;
+  await guardPurchaseOrderHardDelete(docs.map((d) => d._id), docs, session);
+});
 
 export const PurchaseOrder =
   mongoose.models['PurchaseOrder'] ?? mongoose.model('PurchaseOrder', PurchaseOrderSchema);

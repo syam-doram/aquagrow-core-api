@@ -35,6 +35,9 @@ export const ALL_SYSTEM_PERMISSIONS = [
   'purchases:expenses',
   'purchases:rates:view',    // sensitive wholesale supplier rates
   'purchases:logistics:manage', // vehicle, driver, loaded/arrived/unloaded shipment lifecycle
+  'purchases:payments:submit',  // explicit permission allowing staff submission as PENDING_VERIFICATION only
+  'purchases:payments:verify',  // financial admin verification & cheque clearance of supplier payments
+  'purchases:payments:reverse', // financial admin audited supplier payment & GRN reversal
   // Farmers & Cultures
   'farmers:view',
   'farmers:create',
@@ -94,6 +97,7 @@ export const DEFAULT_ROLE_PERMISSIONS: Record<string, string[]> = {
     'products:view', 'products:rates:view', 'products:pricing:manage',
     'sales:view', 'sales:return', 'sales:cancel',
     'purchases:view', 'purchases:rates:view', 'purchases:expenses',
+    'purchases:payments:submit', 'purchases:payments:verify', 'purchases:payments:reverse',
     'farmers:view', 'farmers:credit:manage', 'cultures:manage',
     'orders:view', 'dayclose:approve', 'harvests:view', 'harvests:review',
     'buyer_payments:view', 'buyer_payments:create', 'buyer_payments:verify',

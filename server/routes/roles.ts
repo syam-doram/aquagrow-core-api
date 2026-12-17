@@ -32,6 +32,8 @@ const FINANCIAL_ONLY_PERMISSIONS = new Set<string>([
   'products:rates:view',
   'purchases:rates:view',
   'purchases:expenses',
+  'purchases:payments:verify',
+  'purchases:payments:reverse',
   'buyers:finance:manage',
   'buyer_payments:verify',
   'buyer_payments:reject',

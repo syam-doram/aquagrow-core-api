@@ -878,7 +878,7 @@ router.get(
         ShopPayrollPayment.find({ dateKey: { $gte: range.fromStr, $lte: range.toStr } }).lean(),
         ShopAttendance.find({ dateKey: { $gte: range.fromStr, $lte: range.toStr } }).lean(),
         ShopFarmer.find({ active: { $ne: false } }).select('currentOutstandingPaise creditBalance').lean(),
-        Supplier.find({ isActive: { $ne: false } }).select('currentBalancePaise').lean(),
+        Supplier.find({ isActive: { $ne: false } }).select('outstandingPayablePaise unallocatedAdvancePaise openPoCommitmentPaise').lean(),
       ]);
 
       let grossBilledSalesPaise = 0;
@@ -941,7 +941,7 @@ router.get(
         0
       );
       const outstandingSupplierPayablePaise = (suppliers as any[]).reduce(
-        (s, sp) => s + Number(sp.currentBalancePaise || 0),
+        (s, sp) => s + Number(sp.outstandingPayablePaise ?? sp.currentBalancePaise ?? 0),
         0
       );
 
