@@ -14,6 +14,7 @@ import {
   createExpenseCategory,
   createGeneralExpense,
   listExpenseCategories,
+  recordGeneralExpensePayment,
   rejectGeneralExpense,
   reverseOrAdjustGeneralExpense,
 } from '../services/expenseService.js';
@@ -173,6 +174,8 @@ router.post(
         amount: req.body?.amount,
         amountPaise: req.body?.amountPaise,
         paymentMethod: req.body?.paymentMethod,
+        financialAccountId: req.body?.financialAccountId,
+        chequeCleared: Boolean(req.body?.chequeCleared),
         paymentStatus: req.body?.paymentStatus,
         paidAmount: req.body?.paidAmount,
         paidAmountPaise: req.body?.paidAmountPaise,
@@ -194,6 +197,30 @@ router.post(
     }
   }
 );
+
+// ── POST /:id/pay — partial/full follow-up settlement of approved expense ─────
+router.post('/:id/pay', requirePermission('finance:expenses:manage'), async (req: any, res) => {
+  try {
+    const result = await recordGeneralExpensePayment({
+      tenantId: req.user?.tenantId || 'shop',
+      expenseId: req.params.id,
+      amount: req.body?.amount,
+      amountPaise: req.body?.amountPaise,
+      paymentMethod: req.body?.paymentMethod,
+      financialAccountId: req.body?.financialAccountId,
+      chequeCleared: Boolean(req.body?.chequeCleared),
+      paymentDate: req.body?.paymentDate,
+      referenceNumber: req.body?.referenceNumber,
+      notes: req.body?.notes,
+      idempotencyKey: req.body?.idempotencyKey || req.get('Idempotency-Key'),
+      paidBy: req.user.id,
+      paidByName: req.user.name,
+    });
+    res.json(result);
+  } catch (e) {
+    sendErpError(res, e, '[ShopExpenses] POST /:id/pay');
+  }
+});
 
 // ── PUT /:id/approve ─────────────────────────────────────────────────────────
 router.put('/:id/approve', requirePermission('finance:expenses:manage'), async (req: any, res) => {

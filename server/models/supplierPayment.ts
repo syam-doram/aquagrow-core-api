@@ -54,6 +54,8 @@ const SupplierPaymentSchema = new mongoose.Schema(
     unallocatedAmountPaise:{ type: Number, default: 0, min: 0 },
     unallocatedAmount:     { type: Number, default: 0, min: 0 },
     method:                { type: String, enum: ['Cash', 'UPI', 'Bank', 'Cheque', 'Credit Adjustment'], required: true },
+    financialAccountId:    { type: mongoose.Schema.Types.ObjectId, ref: 'FinancialAccount' },
+    financialAccountName:  { type: String, trim: true },
     referenceNumber:       { type: String, trim: true },
     chequeNumber:          { type: String, trim: true },
     chequeDate:            { type: Date },

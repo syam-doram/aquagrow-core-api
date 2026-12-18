@@ -69,11 +69,16 @@ export const ALL_SYSTEM_PERMISSIONS = [
   'buyers:create',
   'buyers:edit',
   'buyers:finance:manage',
-  // Finance, Expenses & Reports
+  // Finance, Cash/Bank, Expenses & Reports
   'finance:ledger:view',
   'finance:reports:view',
   'finance:profit:view',
   'finance:expenses:manage',
+  'finance:accounts:view',
+  'finance:accounts:manage',
+  'finance:transfers:manage',
+  'finance:entries:manage',
+  'dayclose:reopen',
   // Administration & Shop HRMS
   'staff:manage',
   'attendance:view',
@@ -104,6 +109,8 @@ export const DEFAULT_ROLE_PERMISSIONS: Record<string, string[]> = {
     'buyer_payments:reject', 'buyer_payments:allocate', 'buyer_payments:reverse',
     'buyers:view', 'buyers:edit', 'buyers:finance:manage',
     'finance:ledger:view', 'finance:reports:view', 'finance:profit:view', 'finance:expenses:manage',
+    'finance:accounts:view', 'finance:accounts:manage', 'finance:transfers:manage', 'finance:entries:manage',
+    'dayclose:reopen',
     'attendance:view', 'payroll:view', 'payroll:manage',
     'audit:view',
   ],

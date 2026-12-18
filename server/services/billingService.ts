@@ -40,11 +40,13 @@ import {
 } from './farmerCreditService.js';
 import { nextSequenceNumber } from './sequenceService.js';
 import { ErpError } from './erpErrors.js';
+import { postFinancialTransaction } from './cashBankService.js';
 
 export interface PaymentAllocationSlice {
   method: 'Cash' | 'UPI' | 'Bank';
   amountPaise: number;
   amount: number;
+  financialAccountId?: string;
   transactionId?: string;
   notes?: string;
 }
@@ -87,6 +89,7 @@ export function normalizeSalePaymentInput(paymentInput: any, totalAmountPaise: n
         method: mode,
         amountPaise: amtPaise,
         amount: fromPaise(amtPaise),
+        ...(rawSlice.financialAccountId ? { financialAccountId: String(rawSlice.financialAccountId).trim() } : {}),
         transactionId: rawSlice.transactionId ? String(rawSlice.transactionId).trim() : undefined,
         notes: rawSlice.notes ? String(rawSlice.notes).trim() : undefined,
       });
@@ -131,6 +134,7 @@ export function normalizeSalePaymentInput(paymentInput: any, totalAmountPaise: n
           method: effectiveMode,
           amountPaise: paidPaise,
           amount: fromPaise(paidPaise),
+          ...(paymentInput.financialAccountId ? { financialAccountId: String(paymentInput.financialAccountId).trim() } : {}),
           transactionId: paymentInput.details?.transactionId ? String(paymentInput.details.transactionId) : undefined,
         });
       }
@@ -797,12 +801,42 @@ export async function createSaleInvoice(params: CreateSaleInvoiceParams) {
               },
             ],
             notes: `Payment on invoice ${invoiceNumber}`,
+            ...(payment?.financialAccountId ? { financialAccountId: payment.financialAccountId } : {}),
             createdBy,
           },
         ],
         { session }
       );
       createdPayments.push(pmt);
+
+      // Post each Cash / UPI / Bank slice into canonical Cash & Bank Money Movement Register
+      for (let sIdx = 0; sIdx < allocations.length; sIdx++) {
+        const sl = allocations[sIdx];
+        if (!sl || sl.amountPaise <= 0) continue;
+        await postFinancialTransaction(
+          {
+            tenantId,
+            transactionDate: invoice.createdAt || new Date(),
+            postingDate: new Date(),
+            sourceModule: 'SALE_PAYMENT',
+            sourceId: String(pmt._id),
+            sourceNumber: `${invoiceNumber} / ${paymentNumber}`,
+            sourceEventKey: `slice:${sIdx}`,
+            financialAccountId: sl.financialAccountId || payment?.financialAccountId,
+            direction: 'MONEY_IN',
+            amountPaise: sl.amountPaise,
+            paymentMethod: sl.method,
+            referenceNumber: sl.transactionId || payment?.details?.transactionId,
+            counterpartyType: 'FARMER',
+            counterpartyId: effectiveFarmerKey,
+            counterpartyName: registeredFarmer?.name || walkInCustomer?.name || 'Walk-in Customer',
+            notes: sl.notes || `Sale invoice ${invoiceNumber} (${sl.method})`,
+            recordedBy: createdBy,
+            verifiedBy: createdBy,
+          },
+          session
+        );
+      }
 
       if (!isWalkIn) {
         runningBalancePaise -= paidAmountPaise;
@@ -911,6 +945,7 @@ export interface RecordPaymentParams {
   amount?: number | string;
   amountPaise?: number;
   method?: string;
+  financialAccountId?: string;
   allocations?: any[];
   details?: Record<string, string>;
   notes?: string;
@@ -976,11 +1011,12 @@ export async function recordPaymentOrCreditCollection(params: RecordPaymentParam
 
     const farmer = await requireShopFarmer(String(effectiveFarmerId), session);
 
-    const paymentNormalized = normalizeSalePaymentInput(
+      const paymentNormalized = normalizeSalePaymentInput(
       {
         amount: params.amount,
         amountPaise: params.amountPaise,
         method: params.method || 'Cash',
+        financialAccountId: params.financialAccountId,
         allocations: params.allocations,
         details,
       },
@@ -1078,12 +1114,42 @@ export async function recordPaymentOrCreditCollection(params: RecordPaymentParam
           invoiceAllocations,
           details: details || (notes ? { notes } : {}),
           notes: notes || (targetInvoice ? `Payment for ${targetInvoice.invoiceNumber || targetInvoice._id}` : 'Credit collection'),
+          ...(params.financialAccountId ? { financialAccountId: params.financialAccountId } : {}),
           ...(cleanKey ? { idempotencyKey: cleanKey } : {}),
           createdBy,
         },
       ],
       { session }
     );
+
+    const recSlices = paymentNormalized.allocations;
+    for (let sIdx = 0; sIdx < recSlices.length; sIdx++) {
+      const sl = recSlices[sIdx];
+      if (!sl || sl.amountPaise <= 0) continue;
+      await postFinancialTransaction(
+        {
+          tenantId,
+          transactionDate: paymentDoc.createdAt || new Date(),
+          postingDate: new Date(),
+          sourceModule: 'FARMER_CREDIT_RECOVERY',
+          sourceId: String(paymentDoc._id),
+          sourceNumber: paymentNumber,
+          sourceEventKey: `slice:${sIdx}`,
+          financialAccountId: sl.financialAccountId || params.financialAccountId,
+          direction: 'MONEY_IN',
+          amountPaise: sl.amountPaise,
+          paymentMethod: sl.method,
+          referenceNumber: sl.transactionId || details?.transactionId || details?.utr,
+          counterpartyType: 'FARMER',
+          counterpartyId: String(farmer._id),
+          counterpartyName: farmer.name,
+          notes: notes || `Farmer credit collection ${paymentNumber} (${sl.method})`,
+          recordedBy: createdBy,
+          verifiedBy: createdBy,
+        },
+        session
+      );
+    }
 
     const prevCreditPaise = getFarmerOutstandingPaise(farmer);
     const nextCreditPaise = Math.max(0, prevCreditPaise - amtPaise);
@@ -1151,12 +1217,13 @@ export async function createSaleReturn(params: {
   invoiceId: string;
   items: Array<{ productId: string; quantity: number; condition?: 'resalable' | 'damaged' | 'expired'; batchId?: string }>;
   refundMethod?: 'Cash' | 'Credit Adjustment' | 'UPI' | 'Bank';
+  financialAccountId?: string;
   reason?: string;
   approvedBy?: string;
   idempotencyKey?: string;
   createdBy: string;
 }) {
-  const { tenantId = 'shop', invoiceId, items, refundMethod = 'Credit Adjustment', reason, approvedBy, idempotencyKey, createdBy } = params;
+  const { tenantId = 'shop', invoiceId, items, refundMethod = 'Credit Adjustment', financialAccountId, reason, approvedBy, idempotencyKey, createdBy } = params;
   if (!Array.isArray(items) || items.length === 0) {
     throw new ErpError(400, 'INVALID_RETURN', 'Return items array is required.');
   }
@@ -1393,6 +1460,7 @@ export async function createSaleReturn(params: {
           totalRefund: fromPaise(totalRefundPaise),
           totalRefundPaise,
           refundMethod,
+          ...(financialAccountId ? { financialAccountId } : {}),
           refundStatus: 'processed',
           approvedBy: approvedBy || createdBy,
           approvedAt: new Date(),
@@ -1404,6 +1472,31 @@ export async function createSaleReturn(params: {
       ],
       { session }
     );
+
+    if (totalRefundPaise > 0 && ['Cash', 'UPI', 'Bank'].includes(refundMethod)) {
+      await postFinancialTransaction(
+        {
+          tenantId,
+          transactionDate: saleReturn.createdAt || new Date(),
+          postingDate: new Date(),
+          sourceModule: 'SALE_REFUND',
+          sourceId: String(saleReturn._id),
+          sourceNumber: returnNumber,
+          sourceEventKey: 'refund:processed',
+          financialAccountId,
+          direction: 'MONEY_OUT',
+          amountPaise: totalRefundPaise,
+          paymentMethod: refundMethod as 'Cash' | 'UPI' | 'Bank',
+          counterpartyType: 'FARMER',
+          counterpartyId: String(invoice.farmerId),
+          counterpartyName: farmer?.name || invoice.walkInCustomer?.name || 'Customer Refund',
+          notes: reason || `Sales Return ${returnNumber} refund (${refundMethod})`,
+          recordedBy: createdBy,
+          verifiedBy: approvedBy || createdBy,
+        },
+        session
+      );
+    }
 
     await logAudit({
       tenantId,

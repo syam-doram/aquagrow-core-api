@@ -21,6 +21,7 @@ import {
   nextSequenceNumber,
 } from './sequenceService.js';
 import { ErpError } from './erpErrors.js';
+import { postFinancialTransaction } from './cashBankService.js';
 
 function computeWorkingHours(checkInAt?: Date | string, checkOutAt?: Date | string): number {
   if (!checkInAt || !checkOutAt) return 0;
@@ -563,12 +564,13 @@ export async function recordSalaryAdvance(params: {
   amountPaise?: number;
   dateKey?: string;
   paymentMethod?: 'Cash' | 'UPI' | 'Bank' | 'Cheque';
+  financialAccountId?: string;
   referenceNumber?: string;
   notes?: string;
   idempotencyKey?: string;
   createdBy: string;
 }) {
-  const { tenantId = 'shop', staffId, paymentMethod = 'Cash', referenceNumber, notes, idempotencyKey, createdBy } = params;
+  const { tenantId = 'shop', staffId, paymentMethod = 'Cash', financialAccountId, referenceNumber, notes, idempotencyKey, createdBy } = params;
   const amtP = params.amountPaise != null ? Math.round(Number(params.amountPaise)) : toPaiseOptional(params.amount) ?? 0;
   if (!Number.isFinite(amtP) || amtP <= 0) throw new ErpError(400, 'INVALID_ADVANCE_AMOUNT', 'Advance amount must be > 0');
 
@@ -596,6 +598,7 @@ export async function recordSalaryAdvance(params: {
           recoveredPaise: 0,
           remainingPaise: amtP,
           paymentMethod,
+          ...(financialAccountId ? { financialAccountId } : {}),
           referenceNumber: referenceNumber?.trim(),
           notes: notes?.trim(),
           status: 'pending_recovery',
@@ -605,6 +608,32 @@ export async function recordSalaryAdvance(params: {
       ],
       { session }
     );
+
+    if (['Cash', 'UPI', 'Bank'].includes(paymentMethod)) {
+      await postFinancialTransaction(
+        {
+          tenantId,
+          transactionDate: adv.advanceDate || new Date(),
+          postingDate: new Date(),
+          sourceModule: 'PAYROLL_ADVANCE',
+          sourceId: String(adv._id),
+          sourceNumber: advanceNumber,
+          sourceEventKey: 'salary_advance:paid',
+          financialAccountId,
+          direction: 'MONEY_OUT',
+          amountPaise: amtP,
+          paymentMethod,
+          referenceNumber,
+          counterpartyType: 'STAFF',
+          counterpartyId: String(staff._id),
+          counterpartyName: staff.name,
+          notes: notes || `Staff salary advance ${advanceNumber} (${staff.name})`,
+          recordedBy: createdBy,
+          verifiedBy: createdBy,
+        },
+        session
+      );
+    }
 
     await logAudit({
       tenantId,
@@ -867,13 +896,14 @@ export async function recordPayrollPayment(params: {
   amount?: number;
   amountPaise?: number;
   paymentMethod?: 'Cash' | 'UPI' | 'Bank' | 'Cheque';
+  financialAccountId?: string;
   dateKey?: string;
   referenceNumber?: string;
   notes?: string;
   idempotencyKey?: string;
   createdBy: string;
 }) {
-  const { tenantId = 'shop', payrollId, paymentMethod = 'Bank', referenceNumber, notes, idempotencyKey, createdBy } = params;
+  const { tenantId = 'shop', payrollId, paymentMethod = 'Bank', financialAccountId, referenceNumber, notes, idempotencyKey, createdBy } = params;
   const payP = params.amountPaise != null ? Math.round(Number(params.amountPaise)) : toPaiseOptional(params.amount) ?? 0;
   if (!Number.isFinite(payP) || payP <= 0) {
     throw new ErpError(400, 'INVALID_PAYMENT_AMOUNT', 'Salary payment amount must be > 0');
@@ -920,6 +950,7 @@ export async function recordPayrollPayment(params: {
           amountPaise: payP,
           amount: fromPaise(payP),
           paymentMethod,
+          ...(financialAccountId ? { financialAccountId } : {}),
           referenceNumber: referenceNumber?.trim(),
           notes: notes?.trim(),
           ...(cleanKey ? { idempotencyKey: cleanKey } : {}),
@@ -928,6 +959,32 @@ export async function recordPayrollPayment(params: {
       ],
       { session }
     );
+
+    if (['Cash', 'UPI', 'Bank'].includes(paymentMethod)) {
+      await postFinancialTransaction(
+        {
+          tenantId,
+          transactionDate: payment.paidAt || new Date(),
+          postingDate: new Date(),
+          sourceModule: 'PAYROLL_SALARY',
+          sourceId: String(payment._id),
+          sourceNumber: paymentNumber,
+          sourceEventKey: 'payroll:paid',
+          financialAccountId,
+          direction: 'MONEY_OUT',
+          amountPaise: payP,
+          paymentMethod,
+          referenceNumber,
+          counterpartyType: 'STAFF',
+          counterpartyId: String(payroll.staffId),
+          counterpartyName: payroll.staffName,
+          notes: notes || `Salary payout ${paymentNumber} (${payroll.monthKey})`,
+          recordedBy: createdBy,
+          verifiedBy: createdBy,
+        },
+        session
+      );
+    }
 
     const nextPaid = Number(payroll.paidAmountPaise || 0) + payP;
     const nextPending = Math.max(0, Number(payroll.netPayablePaise) - nextPaid);

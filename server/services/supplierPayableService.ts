@@ -37,6 +37,7 @@ import { withTransaction } from '../utils/transaction.js';
 import { ErpError } from './erpErrors.js';
 import { nextSequenceNumber } from './sequenceService.js';
 import { recomputeProductProcurementSync } from './procurementSyncService.js';
+import { postFinancialTransaction, reverseFinancialTransactionsBySource } from './cashBankService.js';
 
 export type CanonicalPoStatus =
   | 'DRAFT'
@@ -1235,6 +1236,7 @@ export interface RecordSupplierPaymentInput {
   allowAdvanceOnExcess?: boolean;
   amount: number | string;
   method: 'Cash' | 'UPI' | 'Bank' | 'Cheque' | 'Credit Adjustment';
+  financialAccountId?: string;
   referenceNumber?: string;
   chequeNumber?: string;
   chequeDate?: string | Date;
@@ -1512,6 +1514,7 @@ export async function recordSupplierPaymentCanonical(params: RecordSupplierPayme
           unallocatedAmountPaise: isConfirmedNow ? unallocatedAmountPaise : 0,
           unallocatedAmount: isConfirmedNow ? fromPaise(unallocatedAmountPaise) : 0,
           method: params.method,
+          ...(params.financialAccountId ? { financialAccountId: params.financialAccountId } : {}),
           referenceNumber: params.referenceNumber,
           chequeNumber: params.chequeNumber,
           chequeDate: params.chequeDate ? new Date(params.chequeDate) : undefined,
@@ -1618,6 +1621,40 @@ export async function recordSupplierPaymentCanonical(params: RecordSupplierPayme
         supplier.unallocatedAdvancePaise = (supplier.unallocatedAdvancePaise || 0) + unallocatedAmountPaise;
         await supplier.save({ session });
       }
+
+      if (['Cash', 'UPI', 'Bank', 'Cheque'].includes(params.method)) {
+        await postFinancialTransaction(
+          {
+            tenantId,
+            transactionDate: supplierPayment.paidAt || now,
+            postingDate: now,
+            sourceModule: allocatedSum === 0 ? 'SUPPLIER_ADVANCE' : 'SUPPLIER_PAYMENT',
+            sourceId: String(supplierPayment._id),
+            sourceNumber: paymentNumber,
+            sourceEventKey: 'spay:confirmed',
+            financialAccountId: params.financialAccountId,
+            direction: 'MONEY_OUT',
+            amountPaise,
+            paymentMethod: params.method as 'Cash' | 'UPI' | 'Bank' | 'Cheque',
+            referenceNumber: params.referenceNumber || params.chequeNumber,
+            utrNumber: params.referenceNumber,
+            counterpartyType: 'SUPPLIER',
+            counterpartyId: String(supplier._id),
+            counterpartyName: supplier.name,
+            notes:
+              params.notes ||
+              (allocatedSum === 0
+                ? `Supplier advance ${paymentNumber}`
+                : `Supplier payment ${paymentNumber}`),
+            recordedBy: params.createdBy,
+            recordedByName: params.createdByName,
+            verifiedBy: params.createdBy,
+            verifiedByName: params.createdByName,
+            verifiedAt: now,
+          },
+          session
+        );
+      }
     }
 
     await logAudit({
@@ -1710,8 +1747,46 @@ export async function updateSupplierChequeStatus(params: {
         await recalculatePurchaseOrderPayableState(a.purchaseOrderId, session);
       }
       await recalculateSupplierPayableState(sp.supplierId, session);
+      await reverseFinancialTransactionsBySource({
+        tenantId,
+        sourceId: String(sp._id),
+        sourceModules: ['SUPPLIER_PAYMENT', 'SUPPLIER_ADVANCE'],
+        reason: `Cheque bounced: ${String(reason).trim()}`,
+        reversedBy: actorId,
+        reversedByName: actorName,
+        session,
+      });
     } else {
       await sp.save({ session });
+      if (chequeClearanceStatus === 'CLEARED' && sp.verificationStatus === 'VERIFIED') {
+        const sup: any = await Supplier.findById(sp.supplierId).select('name').session(session);
+        await postFinancialTransaction(
+          {
+            tenantId,
+            transactionDate: now,
+            postingDate: now,
+            sourceModule: Number(sp.allocatedAmountPaise || 0) === 0 ? 'SUPPLIER_ADVANCE' : 'SUPPLIER_PAYMENT',
+            sourceId: String(sp._id),
+            sourceNumber: sp.paymentNumber,
+            sourceEventKey: 'spay:confirmed',
+            financialAccountId: sp.financialAccountId ? String(sp.financialAccountId) : undefined,
+            direction: 'MONEY_OUT',
+            amountPaise: sp.amountPaise,
+            paymentMethod: 'Cheque',
+            referenceNumber: sp.chequeNumber || sp.referenceNumber,
+            counterpartyType: 'SUPPLIER',
+            counterpartyId: String(sp.supplierId),
+            counterpartyName: sup?.name || 'Supplier Cheque Cleared',
+            notes: `Cleared cheque ${sp.chequeNumber || ''} (${sp.paymentNumber})`,
+            recordedBy: sp.createdBy,
+            recordedByName: sp.createdByName,
+            verifiedBy: actorId,
+            verifiedByName: actorName,
+            verifiedAt: now,
+          },
+          session
+        );
+      }
     }
 
     await logAudit({
@@ -1735,6 +1810,7 @@ export async function verifySupplierPayment(params: {
   paymentId: string;
   poAllocations?: Array<{ purchaseOrderId: string; amount?: number | string; amountPaise?: number; notes?: string }>;
   allowAdvanceOnExcess?: boolean;
+  financialAccountId?: string;
   notes?: string;
   actorId: string;
   actorName?: string;
@@ -1851,6 +1927,36 @@ export async function verifySupplierPayment(params: {
       await recalculatePurchaseOrderPayableState(a.purchaseOrderId, session);
     }
     const supBalances = await recalculateSupplierPayableState(supplier, session);
+
+    if (['Cash', 'UPI', 'Bank', 'Cheque'].includes(String(sp.method))) {
+      await postFinancialTransaction(
+        {
+          tenantId,
+          transactionDate: sp.paidAt || now,
+          postingDate: now,
+          sourceModule: allocatedSum === 0 ? 'SUPPLIER_ADVANCE' : 'SUPPLIER_PAYMENT',
+          sourceId: String(sp._id),
+          sourceNumber: sp.paymentNumber,
+          sourceEventKey: 'spay:confirmed',
+          financialAccountId: params.financialAccountId || (sp.financialAccountId ? String(sp.financialAccountId) : undefined),
+          direction: 'MONEY_OUT',
+          amountPaise: totalAmountPaise,
+          paymentMethod: sp.method,
+          referenceNumber: sp.referenceNumber || sp.chequeNumber,
+          utrNumber: sp.referenceNumber,
+          counterpartyType: 'SUPPLIER',
+          counterpartyId: String(supplier._id),
+          counterpartyName: supplier.name,
+          notes: params.notes || sp.notes || `Verified supplier payment ${sp.paymentNumber}`,
+          recordedBy: sp.createdBy,
+          recordedByName: sp.createdByName,
+          verifiedBy: actorId,
+          verifiedByName: actorName,
+          verifiedAt: now,
+        },
+        session
+      );
+    }
 
     await logAudit({
       tenantId,
@@ -1987,6 +2093,15 @@ export async function reverseSupplierPayment(params: {
       await recalculatePurchaseOrderPayableState(poId, session);
     }
     const supBalances = await recalculateSupplierPayableState(sp.supplierId, session);
+    await reverseFinancialTransactionsBySource({
+      tenantId,
+      sourceId: String(sp._id),
+      sourceModules: ['SUPPLIER_PAYMENT', 'SUPPLIER_ADVANCE'],
+      reason: cleanReason,
+      reversedBy: actorId,
+      reversedByName: actorName,
+      session,
+    });
 
     await logAudit({
       tenantId,
@@ -2168,6 +2283,8 @@ export async function recordPurchaseExpensePayment(params: {
   expenseId: string;
   amount: number | string;
   method: 'Cash' | 'UPI' | 'Bank' | 'Cheque';
+  financialAccountId?: string;
+  chequeCleared?: boolean;
   referenceNumber?: string;
   paidAt?: string | Date;
   notes?: string;
@@ -2217,6 +2334,7 @@ export async function recordPurchaseExpensePayment(params: {
       amountPaise: payPaise,
       amount: fromPaise(payPaise),
       method,
+      ...(params.financialAccountId ? { financialAccountId: params.financialAccountId } : {}),
       referenceNumber,
       paidAt: paidAt ? new Date(paidAt) : new Date(),
       paidBy,
@@ -2229,6 +2347,33 @@ export async function recordPurchaseExpensePayment(params: {
     exp.paymentMethod = method;
     if (referenceNumber) exp.referenceNumber = referenceNumber;
     await exp.save({ session });
+
+    if (['Cash', 'UPI', 'Bank'].includes(method) || (method === 'Cheque' && params.chequeCleared === true)) {
+      const poDoc: any = await PurchaseOrder.findById(purchaseOrderId).select('poNumber supplierId supplierName').session(session);
+      await postFinancialTransaction(
+        {
+          tenantId,
+          transactionDate: paidAt ? new Date(paidAt) : new Date(),
+          postingDate: new Date(),
+          sourceModule: 'PROCUREMENT_EXPENSE',
+          sourceId: String(exp._id),
+          sourceNumber: poDoc ? `${poDoc.poNumber} (${exp.category})` : `PEXP-${exp._id}`,
+          sourceEventKey: entryId,
+          financialAccountId: params.financialAccountId,
+          direction: 'MONEY_OUT',
+          amountPaise: payPaise,
+          paymentMethod: method,
+          referenceNumber,
+          counterpartyType: exp.payableParty === 'SUPPLIER' ? 'SUPPLIER' : 'TRANSPORTER_OR_VENDOR',
+          counterpartyId: exp.payableParty === 'SUPPLIER' ? String(poDoc?.supplierId || '') : undefined,
+          counterpartyName: exp.payableParty === 'SUPPLIER' ? poDoc?.supplierName : (exp.paidBy || 'Logistics / Transport'),
+          notes: notes || `${poDoc?.poNumber || ''} ${exp.category} payment`,
+          recordedBy: paidBy,
+          verifiedBy: paidBy,
+        },
+        session
+      );
+    }
 
     await logAudit({
       tenantId,
@@ -2290,6 +2435,14 @@ export async function reversePurchaseExpense(params: {
       await recalculatePurchaseOrderPayableState(po, session);
       await recalculateSupplierPayableState(po.supplierId, session);
     }
+    await reverseFinancialTransactionsBySource({
+      tenantId,
+      sourceId: String(exp._id),
+      sourceModule: 'PROCUREMENT_EXPENSE',
+      reason: cleanReason,
+      reversedBy,
+      session,
+    });
 
     await logAudit({
       tenantId,

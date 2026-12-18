@@ -205,13 +205,14 @@ router.post('/', requirePermission('sales:create'), async (req: any, res) => {
 
 router.post('/:id/payment', requirePermission('sales:create'), async (req: any, res) => {
   try {
-    const { amount, amountPaise, method, allocations, details, notes, idempotencyKey } = req.body;
+    const { amount, amountPaise, method, financialAccountId, allocations, details, notes, idempotencyKey } = req.body;
     const result = await recordPaymentOrCreditCollection({
       tenantId: req.user.tenantId || 'shop',
       invoiceId: req.params.id,
       amount,
       amountPaise,
       method,
+      financialAccountId,
       allocations,
       details,
       notes,

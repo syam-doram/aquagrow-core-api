@@ -16,6 +16,7 @@ import {
   recalculatePurchaseOrderPayableState,
   recalculateSupplierPayableState,
 } from './supplierPayableService.js';
+import { postFinancialTransaction } from './cashBankService.js';
 
 /**
  * Creates a draft Supplier Return after validating supplier, batches, returnability, and available quantities.
@@ -214,6 +215,7 @@ export async function approveAndExecuteSupplierReturn(params: {
   creditNoteDate?: string | Date;
   refundAmount?: number;
   refundMethod?: 'Cash' | 'UPI' | 'Bank' | 'Cheque' | 'Credit Adjustment';
+  financialAccountId?: string;
   approvedBy: string;
 }) {
   const tenantId = params.tenantId || 'shop';
@@ -363,6 +365,37 @@ export async function approveAndExecuteSupplierReturn(params: {
     if (ret.status === 'SETTLED') ret.settledAt = new Date();
     await ret.save({ session });
 
+    if (
+      ret.settlementMode === 'cash_refund' &&
+      refundPaise > 0 &&
+      ['Cash', 'UPI', 'Bank'].includes(String(params.refundMethod || 'Cash'))
+    ) {
+      const supDoc: any = await Supplier.findById(ret.supplierId).select('name').session(session);
+      await postFinancialTransaction(
+        {
+          tenantId,
+          transactionDate: ret.creditNoteDate || new Date(),
+          postingDate: new Date(),
+          sourceModule: 'SUPPLIER_REFUND',
+          sourceId: String(ret._id),
+          sourceNumber: ret.returnNumber,
+          sourceEventKey: 'supplier_return:cash_refund',
+          financialAccountId: params.financialAccountId,
+          direction: 'MONEY_IN',
+          amountPaise: refundPaise,
+          paymentMethod: (params.refundMethod || 'Cash') as 'Cash' | 'UPI' | 'Bank',
+          referenceNumber: ret.creditNoteNumber,
+          counterpartyType: 'SUPPLIER',
+          counterpartyId: String(ret.supplierId),
+          counterpartyName: supDoc?.name || 'Supplier Refund',
+          notes: `Supplier Return ${ret.returnNumber} cash/bank refund`,
+          recordedBy: params.approvedBy,
+          verifiedBy: params.approvedBy,
+        },
+        session
+      );
+    }
+
     await logAudit({
       tenantId,
       action: 'SUPPLIER_RETURN_APPROVE',
@@ -387,6 +420,7 @@ export async function settleConsignmentStock(params: {
   items: Array<{ batchId: string; settleQty?: number; unitPayoutPaise?: number; unitPayout?: number }>;
   recordImmediatePayment?: boolean;
   paymentMethod?: 'Cash' | 'UPI' | 'Bank' | 'Cheque';
+  financialAccountId?: string;
   referenceNumber?: string;
   notes?: string;
   idempotencyKey?: string;
@@ -479,6 +513,7 @@ export async function settleConsignmentStock(params: {
             amountPaise: totalPayablePaise,
             amount: fromPaise(totalPayablePaise),
             method: params.paymentMethod || 'Bank',
+            ...(params.financialAccountId ? { financialAccountId: params.financialAccountId } : {}),
             referenceNumber: params.referenceNumber,
             notes: `Consignment Settlement ${settlementNumber}`,
             createdBy: params.createdBy,
@@ -487,6 +522,33 @@ export async function settleConsignmentStock(params: {
         { session }
       );
       supplierPaymentId = pmt._id;
+
+      const payMethod = params.paymentMethod || 'Bank';
+      if (payMethod !== 'Cheque') {
+        await postFinancialTransaction(
+          {
+            tenantId,
+            transactionDate: pmt.paidAt || new Date(),
+            postingDate: new Date(),
+            sourceModule: 'CONSIGNMENT_SETTLEMENT',
+            sourceId: String(pmt._id),
+            sourceNumber: paymentNumber,
+            sourceEventKey: 'consignment:payout',
+            financialAccountId: params.financialAccountId,
+            direction: 'MONEY_OUT',
+            amountPaise: totalPayablePaise,
+            paymentMethod: payMethod,
+            referenceNumber: params.referenceNumber,
+            counterpartyType: 'SUPPLIER',
+            counterpartyId: String(supplier._id),
+            counterpartyName: supplier.name,
+            notes: `Consignment Settlement ${settlementNumber} (${paymentNumber})`,
+            recordedBy: params.createdBy,
+            verifiedBy: params.createdBy,
+          },
+          session
+        );
+      }
     } else if (totalPayablePaise > 0) {
       supplier.outstandingPayablePaise = (supplier.outstandingPayablePaise || 0) + totalPayablePaise;
       await supplier.save({ session });
