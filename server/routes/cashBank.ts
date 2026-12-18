@@ -22,7 +22,9 @@ import {
   createInternalAccountTransfer,
   getCashBankDashboardSummary,
   listFinancialTransactions,
+  listReconciliationQueue,
   recordExternalStatementReconciliation,
+  resolveReconciliationQueueItem,
   updateFinancialAccount,
 } from '../services/cashBankService.js';
 import { sendErpError } from '../services/erpErrors.js';
@@ -113,6 +115,8 @@ router.post('/accounts', requirePermission('finance:accounts:manage'), async (re
       openingBalance: req.body?.openingBalance,
       openingBalancePaise: req.body?.openingBalancePaise,
       openingBalanceDate: req.body?.openingBalanceDate,
+      openingBalanceMode: req.body?.openingBalanceMode,
+      openingCutoffDate: req.body?.openingCutoffDate,
       approveOpeningImmediately: Boolean(req.body?.approveOpeningImmediately),
       openingBalanceNotes: req.body?.openingBalanceNotes,
       bankName: req.body?.bankName,
@@ -172,6 +176,8 @@ router.post('/accounts/:id/approve-opening', requirePermission('finance:accounts
       openingBalance: req.body?.openingBalance,
       openingBalancePaise: req.body?.openingBalancePaise,
       openingBalanceDate: req.body?.openingBalanceDate,
+      openingBalanceMode: req.body?.openingBalanceMode,
+      openingCutoffDate: req.body?.openingCutoffDate,
       reason: req.body?.reason,
       actorId: req.user.id,
       actorName: req.user.name || req.user.email,
@@ -328,6 +334,40 @@ router.post('/entries', requirePermission('finance:entries:manage'), async (req:
     res.status(result._idempotent ? 200 : 201).json(result);
   } catch (err) {
     sendErpError(res, err, '[finance/entries POST]');
+  }
+});
+
+// ── GET /reconciliation-queue — historical unmapped & anomaly review queue ───
+router.get('/reconciliation-queue', requireAnyPermission(...READ_PERMS), async (req: any, res) => {
+  try {
+    const result = await listReconciliationQueue({
+      tenantId: req.user?.tenantId || 'shop',
+      status: req.query.status as string | undefined,
+      category: req.query.category as string | undefined,
+      page: req.query.page ? Number(req.query.page) : undefined,
+      limit: req.query.limit ? Number(req.query.limit) : undefined,
+    });
+    res.json(result);
+  } catch (err) {
+    sendErpError(res, err, '[finance/reconciliation-queue GET]');
+  }
+});
+
+// ── POST /reconciliation-queue/:id/resolve — map/post/pre-cutoff/dismiss ─────
+router.post('/reconciliation-queue/:id/resolve', requirePermission('finance:accounts:manage'), async (req: any, res) => {
+  try {
+    const item = await resolveReconciliationQueueItem({
+      tenantId: req.user?.tenantId || 'shop',
+      itemId: req.params.id,
+      action: req.body?.action,
+      financialAccountId: req.body?.financialAccountId,
+      reason: req.body?.reason,
+      actorId: req.user.id,
+      actorName: req.user.name || req.user.email,
+    });
+    res.json({ item });
+  } catch (err) {
+    sendErpError(res, err, '[finance/reconciliation-queue resolve POST]');
   }
 });
 

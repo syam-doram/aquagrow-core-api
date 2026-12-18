@@ -46,6 +46,12 @@ const FinancialAccountSchema = new mongoose.Schema(
     openingBalancePaise: { type: Number, default: 0 },
     openingBalance: { type: Number, default: 0 },
     openingBalanceDate: { type: String, trim: true }, // YYYY-MM-DD IST
+    openingBalanceMode: {
+      type: String,
+      enum: ['UNCONFIGURED', 'CUTOFF_DATE', 'FULL_HISTORICAL_BACKFILL'],
+      default: 'UNCONFIGURED',
+    },
+    openingCutoffDate: { type: String, trim: true }, // YYYY-MM-DD IST when openingBalanceMode === 'CUTOFF_DATE'
     openingBalanceApproved: { type: Boolean, default: false },
     openingBalanceApprovedBy: { type: String },
     openingBalanceApprovedByName: { type: String, trim: true },

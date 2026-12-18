@@ -958,8 +958,11 @@ const DayCloseSchema = new mongoose.Schema({
   denominations: [{
     noteValuePaise: { type: Number, required: true, min: 1 },
     label: { type: String, trim: true },
+    denominationPaise: { type: Number, min: 1 },
+    denominationLabel: { type: String, trim: true },
     count: { type: Number, required: true, min: 0 },
     subtotalPaise: { type: Number, required: true, min: 0 },
+    totalPaise: { type: Number, min: 0 },
   }],
   denominationsTotalPaise: { type: Number, default: 0, min: 0 },
   cashVarianceReason: { type: String, trim: true },

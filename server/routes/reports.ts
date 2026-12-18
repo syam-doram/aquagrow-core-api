@@ -258,6 +258,8 @@ router.get('/expenses', requireAnyAdmin, requireFinancialAccess, requirePermissi
 
     const expenses = await PurchaseExpense.find({
       expenseDate: { $gte: from, $lte: to },
+      status: { $ne: 'REVERSED' },
+      excludedFromLogisticsCost: { $ne: true },
     }).populate('purchaseOrderId', 'poNumber supplierName');
 
     const byCategoryPaise: Record<string, { totalPaise: number; count: number }> = {};
