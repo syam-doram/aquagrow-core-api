@@ -702,13 +702,14 @@ router.post('/', requirePermission('sales:create'), async (req: any, res) => {
 // ── POST /:id/payments — record payment against invoice ───────────────────────
 router.post('/:id/payments', requirePermission('sales:create'), async (req: any, res) => {
   try {
-    const { amount, amountPaise, method, allocations, details, notes, idempotencyKey } = req.body;
+    const { amount, amountPaise, method, financialAccountId, allocations, details, notes, idempotencyKey } = req.body;
     const result = await recordPaymentOrCreditCollection({
       tenantId: req.user.tenantId || 'shop',
       invoiceId: req.params.id,
       amount,
       amountPaise,
       method,
+      financialAccountId,
       allocations,
       details,
       notes,
@@ -724,12 +725,13 @@ router.post('/:id/payments', requirePermission('sales:create'), async (req: any,
 // ── POST /:id/returns — atomic sales return with batch restoration ────────────
 router.post('/:id/returns', requireAnyAdmin, requirePermission('sales:return'), async (req: any, res) => {
   try {
-    const { items, refundMethod, reason, idempotencyKey } = req.body;
+    const { items, refundMethod, financialAccountId, reason, idempotencyKey } = req.body;
     const { saleReturn, _idempotent } = await createSaleReturn({
       tenantId: req.user.tenantId || 'shop',
       invoiceId: req.params.id,
       items,
       refundMethod,
+      financialAccountId,
       reason,
       idempotencyKey: idempotencyKey || req.headers['idempotency-key'],
       createdBy: req.user.id,

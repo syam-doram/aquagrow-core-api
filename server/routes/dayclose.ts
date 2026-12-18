@@ -3,15 +3,31 @@
  * Mounted at /api/dayclose and /api/shop/dayclose
  */
 import express from 'express';
+import mongoose from 'mongoose';
 import { DayClose, Invoice, Payment, Product, Batch } from '../db.js';
 import { SaleReturn } from '../models/saleReturn.js';
 import { StockMovement } from '../models/stockMovement.js';
-import { authenticate, requireAnyAdmin, requirePermission } from '../middleware/auth.js';
+import { SupplierPayment } from '../models/supplierPayment.js';
+import { PurchaseExpense } from '../models/purchaseExpense.js';
+import { FinancialAccount } from '../models/financialAccount.js';
+import { FinancialTransaction } from '../models/financialTransaction.js';
+import {
+  authenticate,
+  requireAnyAdmin,
+  requireAnyPermission,
+  requirePermission,
+} from '../middleware/auth.js';
 import { withTransaction } from '../utils/transaction.js';
 import { logAudit } from '../utils/auditLog.js';
 import { fromPaise, toPaise, toPaiseOptional } from '../utils/money.js';
+import { isFinancialAuthorized } from '../utils/serializer.js';
 import { getIstDateKey } from '../services/sequenceService.js';
+import { adjustFinancialAccountBalance } from '../services/cashBankService.js';
 import { sendErpError } from '../services/erpErrors.js';
+
+function isModelQueryable(model: any, method: string = 'find'): boolean {
+  return mongoose.connection.readyState === 1 || Boolean(model?.[method]?.mock);
+}
 
 const router = express.Router();
 router.use(authenticate);
@@ -35,12 +51,56 @@ export async function computeDailyCashSummary(dateKey: string) {
   const start = new Date(new Date(`${dateKey}T00:00:00.000Z`).getTime() - IST_OFFSET_MS);
   const end = new Date(start.getTime() + 24 * 60 * 60 * 1000);
 
-  const [invoices, payments, returns, cashGeneral, cashSalary] = await Promise.all([
+  const [
+    invoices,
+    payments,
+    returns,
+    cashGeneral,
+    cashSalary,
+    supplierPayments,
+    purchaseExpenses,
+    cashRegisterTxs,
+    priorApprovedClosing,
+    cashCounterAccount,
+  ] = await Promise.all([
     Invoice.find({ createdAt: { $gte: start, $lt: end }, status: { $ne: 'cancelled' } }).lean(),
     Payment.find({ createdAt: { $gte: start, $lt: end } }).lean(),
     SaleReturn.find({ createdAt: { $gte: start, $lt: end }, refundStatus: { $ne: 'rejected' } }).lean(),
     getApprovedCashGeneralExpensesForDay(dateKey),
     getApprovedCashSalaryOutflowsForDay(dateKey),
+    isModelQueryable(SupplierPayment, 'find')
+      ? SupplierPayment.find({
+          method: 'Cash',
+          verificationStatus: { $in: ['VERIFIED', 'REVERSED'] },
+          paidAt: { $gte: start, $lt: end },
+        })
+          .select('paymentNumber amountPaise method paidAt verificationStatus')
+          .lean()
+      : Promise.resolve([]),
+    isModelQueryable(PurchaseExpense, 'find')
+      ? PurchaseExpense.find({ status: { $ne: 'REVERSED' } })
+          .select('expenseNumber expenseType expenseDate paymentMethod paymentStatus paidAmountPaise totalAmountPaise expensePayments')
+          .lean()
+      : Promise.resolve([]),
+    isModelQueryable(FinancialTransaction, 'find')
+      ? FinancialTransaction.find({
+          transactionDateKey: dateKey,
+          verificationStatus: { $in: ['POSTED', 'REVERSED'] },
+        })
+          .sort({ transactionDate: 1, createdAt: 1 })
+          .lean()
+      : Promise.resolve([]),
+    isModelQueryable(DayClose, 'findOne')
+      ? DayClose.findOne({ dateKey: { $lt: dateKey }, isApproved: true })
+          .sort({ dateKey: -1 })
+          .select('dateKey actualCashBalancePaise')
+          .lean()
+      : Promise.resolve(null),
+    isModelQueryable(FinancialAccount, 'findOne')
+      ? FinancialAccount.findOne({ accountType: 'CASH_COUNTER', isActive: { $ne: false } })
+          .sort({ isDefaultCashCounter: -1, createdAt: 1 })
+          .lean()
+      : Promise.resolve(null),
   ]);
 
   let salesTotalPaise = 0;
@@ -55,6 +115,15 @@ export async function computeDailyCashSummary(dateKey: string) {
   let bankSalesPaise = 0;
   let creditRecoveriesPaise = 0;
   let cashCreditRecoveriesPaise = 0;
+  const cashCounterTransactions: Array<{
+    date: string;
+    category: string;
+    voucherRef: string;
+    direction: 'IN' | 'OUT';
+    amountPaise: number;
+    description: string;
+    sensitiveSupplierDetailsRedacted?: boolean;
+  }> = [];
 
   for (const pmt of payments as any[]) {
     const isRecovery = pmt.paymentType === 'credit_recovery' || !pmt.invoiceId;
@@ -69,10 +138,33 @@ export async function computeDailyCashSummary(dateKey: string) {
     for (const s of slices) {
       const sp = Number(s.amountPaise ?? toPaise(s.amount || 0));
       if (isRecovery) {
-        if (s.method === 'Cash') cashCreditRecoveriesPaise += sp;
+        if (s.method === 'Cash') {
+          cashCreditRecoveriesPaise += sp;
+          if (sp > 0) {
+            cashCounterTransactions.push({
+              date: pmt.createdAt ? new Date(pmt.createdAt).toISOString() : start.toISOString(),
+              category: 'CREDIT_RECOVERY',
+              voucherRef: pmt.receiptNumber || String(pmt._id || ''),
+              direction: 'IN',
+              amountPaise: sp,
+              description: 'Farmer credit cash recovery',
+            });
+          }
+        }
       } else {
-        if (s.method === 'Cash') cashSalesPaise += sp;
-        else if (s.method === 'UPI') upiSalesPaise += sp;
+        if (s.method === 'Cash') {
+          cashSalesPaise += sp;
+          if (sp > 0) {
+            cashCounterTransactions.push({
+              date: pmt.createdAt ? new Date(pmt.createdAt).toISOString() : start.toISOString(),
+              category: 'CASH_SALE',
+              voucherRef: pmt.receiptNumber || String(pmt.invoiceId || pmt._id || ''),
+              direction: 'IN',
+              amountPaise: sp,
+              description: 'Counter cash sale receipt',
+            });
+          }
+        } else if (s.method === 'UPI') upiSalesPaise += sp;
         else if (s.method === 'Bank') bankSalesPaise += sp;
       }
     }
@@ -81,9 +173,204 @@ export async function computeDailyCashSummary(dateKey: string) {
   let cashRefundsPaise = 0;
   for (const ret of returns as any[]) {
     if (ret.refundMethod === 'Cash') {
-      cashRefundsPaise += Number(ret.totalRefundPaise ?? toPaise(ret.totalRefund || 0));
+      const retP = Number(ret.totalRefundPaise ?? toPaise(ret.totalRefund || 0));
+      cashRefundsPaise += retP;
+      if (retP > 0) {
+        cashCounterTransactions.push({
+          date: ret.createdAt ? new Date(ret.createdAt).toISOString() : start.toISOString(),
+          category: 'SALE_REFUND',
+          voucherRef: ret.returnNumber || String(ret._id || ''),
+          direction: 'OUT',
+          amountPaise: retP,
+          description: 'Cash sale refund',
+        });
+      }
     }
   }
+
+  for (const g of cashGeneral.items || []) {
+    if (g.amountPaise > 0) {
+      cashCounterTransactions.push({
+        date: start.toISOString(),
+        category: 'OPERATING_EXPENSE',
+        voucherRef: g.expenseNumber || String(g.expenseId || ''),
+        direction: 'OUT',
+        amountPaise: Number(g.amountPaise || 0),
+        description: `${g.categoryName || g.categoryKey || 'Shop Expense'}: ${g.title || ''}`.trim(),
+      });
+    }
+  }
+  for (const adv of cashSalary.advances || []) {
+    if (adv.amountPaise > 0) {
+      cashCounterTransactions.push({
+        date: start.toISOString(),
+        category: 'PAYROLL_ADVANCE',
+        voucherRef: adv.advanceNumber || String(adv.advanceId || ''),
+        direction: 'OUT',
+        amountPaise: Number(adv.amountPaise || 0),
+        description: 'Cash staff advance',
+      });
+    }
+  }
+  for (const pay of cashSalary.payments || []) {
+    if (pay.amountPaise > 0) {
+      cashCounterTransactions.push({
+        date: start.toISOString(),
+        category: 'PAYROLL_SALARY',
+        voucherRef: pay.paymentNumber || String(pay.paymentId || ''),
+        direction: 'OUT',
+        amountPaise: Number(pay.amountPaise || 0),
+        description: 'Cash staff salary payout',
+      });
+    }
+  }
+
+  let supplierCashPaymentsPaise = 0;
+  for (const sp of supplierPayments as any[]) {
+    const amtP = Number(sp.amountPaise || 0);
+    if (amtP > 0) {
+      supplierCashPaymentsPaise += amtP;
+      cashCounterTransactions.push({
+        date: sp.paidAt ? new Date(sp.paidAt).toISOString() : start.toISOString(),
+        category: 'SUPPLIER_PAYMENT',
+        voucherRef: sp.paymentNumber || String(sp._id || ''),
+        direction: 'OUT',
+        amountPaise: amtP,
+        description: 'Authorized supplier cash payout voucher',
+        sensitiveSupplierDetailsRedacted: true,
+      });
+    }
+  }
+
+  let procurementCashExpensesPaise = 0;
+  for (const pe of purchaseExpenses as any[]) {
+    const epList = Array.isArray(pe.expensePayments) ? pe.expensePayments : [];
+    if (epList.length > 0) {
+      for (const ep of epList) {
+        const epDate = ep.paidAt ? new Date(ep.paidAt) : null;
+        if (
+          ep.method === 'Cash' &&
+          ep.status === 'POSTED' &&
+          epDate &&
+          epDate >= start &&
+          epDate < end
+        ) {
+          const amtP = Number(ep.amountPaise || 0);
+          procurementCashExpensesPaise += amtP;
+          if (amtP > 0) {
+            cashCounterTransactions.push({
+              date: epDate.toISOString(),
+              category: 'PROCUREMENT_EXPENSE',
+              voucherRef: pe.expenseNumber || String(pe._id || ''),
+              direction: 'OUT',
+              amountPaise: amtP,
+              description: `Cash procurement ${pe.expenseType || 'expense'} voucher`,
+            });
+          }
+        }
+      }
+    } else if (
+      pe.paymentMethod === 'Cash' &&
+      (pe.paymentStatus === 'paid' || pe.paymentStatus === 'partial') &&
+      pe.expenseDate
+    ) {
+      const expDate = new Date(pe.expenseDate);
+      if (expDate >= start && expDate < end) {
+        const amtP = Number(pe.paidAmountPaise ?? pe.totalAmountPaise ?? 0);
+        procurementCashExpensesPaise += amtP;
+        if (amtP > 0) {
+          cashCounterTransactions.push({
+            date: expDate.toISOString(),
+            category: 'PROCUREMENT_EXPENSE',
+            voucherRef: pe.expenseNumber || String(pe._id || ''),
+            direction: 'OUT',
+            amountPaise: amtP,
+            description: `Cash procurement ${pe.expenseType || 'expense'} voucher`,
+          });
+        }
+      }
+    }
+  }
+
+  const COVERED_NON_REVERSAL_SOURCES = new Set([
+    'SALE_PAYMENT',
+    'FARMER_CREDIT_RECOVERY',
+    'SALE_REFUND',
+    'OPERATING_EXPENSE',
+    'PAYROLL_SALARY',
+    'PAYROLL_ADVANCE',
+    'SUPPLIER_PAYMENT',
+    'SUPPLIER_ADVANCE',
+    'PROCUREMENT_EXPENSE',
+  ]);
+  let cashTransfersReceivedPaise = 0;
+  let cashTransfersSentPaise = 0;
+  let otherCashReceiptsPaise = 0;
+  let otherCashPaymentsPaise = 0;
+
+  for (const tx of cashRegisterTxs as any[]) {
+    if (tx.accountType !== 'CASH_COUNTER') continue;
+    const amtP = Number(tx.amountPaise || 0);
+    if (amtP <= 0) continue;
+
+    if (tx.sourceModule === 'INTERNAL_TRANSFER' && !tx.isReversal) {
+      if (tx.direction === 'MONEY_IN') cashTransfersReceivedPaise += amtP;
+      else cashTransfersSentPaise += amtP;
+      cashCounterTransactions.push({
+        date: tx.transactionDate ? new Date(tx.transactionDate).toISOString() : start.toISOString(),
+        category: 'INTERNAL_TRANSFER',
+        voucherRef: tx.transactionRef || String(tx._id || ''),
+        direction: tx.direction === 'MONEY_IN' ? 'IN' : 'OUT',
+        amountPaise: amtP,
+        description:
+          tx.direction === 'MONEY_IN'
+            ? 'Cash counter replenishment / bank withdrawal'
+            : 'Cash counter deposit / transfer to bank',
+      });
+      continue;
+    }
+
+    if (tx.isReversal || !COVERED_NON_REVERSAL_SOURCES.has(tx.sourceModule)) {
+      if (tx.direction === 'MONEY_IN') otherCashReceiptsPaise += amtP;
+      else otherCashPaymentsPaise += amtP;
+      cashCounterTransactions.push({
+        date: tx.transactionDate ? new Date(tx.transactionDate).toISOString() : start.toISOString(),
+        category: tx.isReversal ? 'CASH_REVERSAL' : tx.sourceModule || 'OTHER_CASH',
+        voucherRef: tx.transactionRef || String(tx._id || ''),
+        direction: tx.direction === 'MONEY_IN' ? 'IN' : 'OUT',
+        amountPaise: amtP,
+        description: tx.isReversal
+          ? 'Cash voucher reversal adjustment'
+          : tx.notes || tx.sourceModule || 'Cash counter entry',
+        sensitiveSupplierDetailsRedacted:
+          tx.counterpartyType === 'SUPPLIER' || String(tx.sourceModule || '').startsWith('SUPPLIER_'),
+      });
+    }
+  }
+
+  const priorClose: any = priorApprovedClosing;
+  const approvedAccountOpeningPaise =
+    (cashCounterAccount as any)?.openingBalanceApproved === true
+      ? Number((cashCounterAccount as any).openingBalancePaise || 0)
+      : 0;
+  const suggestedOpeningCashPaise = priorClose
+    ? Number(priorClose.actualCashBalancePaise || 0)
+    : approvedAccountOpeningPaise;
+
+  const totalCashInflowsPaise =
+    cashSalesPaise +
+    cashCreditRecoveriesPaise +
+    cashTransfersReceivedPaise +
+    otherCashReceiptsPaise;
+  const totalCashOutflowsPaise =
+    cashRefundsPaise +
+    cashGeneral.totalPaise +
+    cashSalary.totalPaise +
+    supplierCashPaymentsPaise +
+    procurementCashExpensesPaise +
+    cashTransfersSentPaise +
+    otherCashPaymentsPaise;
+  const netExpectedCashDeltaPaise = totalCashInflowsPaise - totalCashOutflowsPaise;
 
   return {
     dateKey,
@@ -105,6 +392,21 @@ export async function computeDailyCashSummary(dateKey: string) {
       advances: cashSalary.advances,
       payments: cashSalary.payments,
     },
+    supplierCashPaymentsPaise,
+    procurementCashExpensesPaise,
+    cashTransfersReceivedPaise,
+    cashTransfersSentPaise,
+    otherCashReceiptsPaise,
+    otherCashPaymentsPaise,
+    suggestedOpeningCashPaise,
+    priorClosingDateKey: priorClose?.dateKey || null,
+    cashCounterAccountId: (cashCounterAccount as any)?._id ? String((cashCounterAccount as any)._id) : null,
+    cashCounterAccountName: (cashCounterAccount as any)?.accountName || 'Shop Cash Counter',
+    totalCashInflowsPaise,
+    totalCashOutflowsPaise,
+    netExpectedCashDeltaPaise,
+    expectedClosingWithSuggestedOpeningPaise: suggestedOpeningCashPaise + netExpectedCashDeltaPaise,
+    cashCounterTransactions,
   };
 }
 
@@ -149,13 +451,66 @@ async function normalize(doc: any) {
   return obj;
 }
 
-// ── GET /preview — authoritative server-computed daily cash/credit summary ────
-router.get('/preview', requirePermission('dayclose:submit'), async (req, res) => {
+// ── GET /preview — authoritative server-computed daily cash/credit summary (role-redacted for staff) ────
+router.get('/preview', requirePermission('dayclose:submit'), async (req: any, res) => {
   try {
     const dateKey = String(req.query.date || getIstDateKey(new Date())).slice(0, 10);
     const summary = await computeDailyCashSummary(dateKey);
+    const financialAuthorized = isFinancialAuthorized(req.user?.role);
+
+    if (!financialAuthorized) {
+      const authorizedCashOutflowsPaise =
+        summary.generalCashExpensesPaise +
+        summary.salaryCashPayoutsPaise +
+        summary.supplierCashPaymentsPaise +
+        summary.procurementCashExpensesPaise +
+        summary.otherCashPaymentsPaise;
+
+      return res.json({
+        dateKey: summary.dateKey,
+        financialRedacted: true,
+        billCount: summary.billCount,
+        cashSalesPaise: summary.cashSalesPaise,
+        cashSales: fromPaise(summary.cashSalesPaise),
+        cashCreditRecoveriesPaise: summary.cashCreditRecoveriesPaise,
+        cashCreditRecoveries: fromPaise(summary.cashCreditRecoveriesPaise),
+        cashRefundsPaise: summary.cashRefundsPaise,
+        cashRefunds: fromPaise(summary.cashRefundsPaise),
+        generalCashExpensesPaise: summary.generalCashExpensesPaise,
+        generalCashExpenses: fromPaise(summary.generalCashExpensesPaise),
+        salaryCashPayoutsPaise: summary.salaryCashPayoutsPaise,
+        salaryCashPayouts: fromPaise(summary.salaryCashPayoutsPaise),
+        authorizedCashOutflowsPaise,
+        authorizedCashOutflows: fromPaise(authorizedCashOutflowsPaise),
+        cashTransfersReceivedPaise: summary.cashTransfersReceivedPaise,
+        cashTransfersReceived: fromPaise(summary.cashTransfersReceivedPaise),
+        cashTransfersSentPaise: summary.cashTransfersSentPaise,
+        cashTransfersSent: fromPaise(summary.cashTransfersSentPaise),
+        otherCashReceiptsPaise: summary.otherCashReceiptsPaise,
+        otherCashReceipts: fromPaise(summary.otherCashReceiptsPaise),
+        suggestedOpeningCashPaise: summary.suggestedOpeningCashPaise,
+        suggestedOpeningCash: fromPaise(summary.suggestedOpeningCashPaise),
+        priorClosingDateKey: summary.priorClosingDateKey,
+        cashCounterAccountName: summary.cashCounterAccountName,
+        totalCashInflowsPaise: summary.totalCashInflowsPaise,
+        totalCashOutflowsPaise: summary.totalCashOutflowsPaise,
+        netExpectedCashDeltaPaise: summary.netExpectedCashDeltaPaise,
+        expectedClosingWithSuggestedOpeningPaise: summary.expectedClosingWithSuggestedOpeningPaise,
+        expectedClosingWithSuggestedOpening: fromPaise(summary.expectedClosingWithSuggestedOpeningPaise),
+        cashCounterTransactions: summary.cashCounterTransactions.map((tx) => ({
+          date: tx.date,
+          category: tx.category,
+          voucherRef: tx.voucherRef,
+          direction: tx.direction,
+          amountPaise: tx.amountPaise,
+          description: tx.sensitiveSupplierDetailsRedacted ? 'Authorized cash counter voucher' : tx.description,
+        })),
+      });
+    }
+
     res.json({
       ...summary,
+      financialRedacted: false,
       salesTotal: fromPaise(summary.salesTotalPaise),
       cashSales: fromPaise(summary.cashSalesPaise),
       upiSales: fromPaise(summary.upiSalesPaise),
@@ -166,6 +521,14 @@ router.get('/preview', requirePermission('dayclose:submit'), async (req, res) =>
       cashRefunds: fromPaise(summary.cashRefundsPaise),
       generalCashExpenses: fromPaise(summary.generalCashExpensesPaise),
       salaryCashPayouts: fromPaise(summary.salaryCashPayoutsPaise),
+      supplierCashPayments: fromPaise(summary.supplierCashPaymentsPaise),
+      procurementCashExpenses: fromPaise(summary.procurementCashExpensesPaise),
+      cashTransfersReceived: fromPaise(summary.cashTransfersReceivedPaise),
+      cashTransfersSent: fromPaise(summary.cashTransfersSentPaise),
+      otherCashReceipts: fromPaise(summary.otherCashReceiptsPaise),
+      otherCashPayments: fromPaise(summary.otherCashPaymentsPaise),
+      suggestedOpeningCash: fromPaise(summary.suggestedOpeningCashPaise),
+      expectedClosingWithSuggestedOpening: fromPaise(summary.expectedClosingWithSuggestedOpeningPaise),
     });
   } catch (err) {
     sendErpError(res, err, '[dayclose/preview]');
@@ -239,7 +602,10 @@ router.post('/', requirePermission('dayclose:submit'), async (req: any, res) => 
     }
 
     const cashSummary = await computeDailyCashSummary(dateKey);
-    const openCashP = openingCashPaise != null ? Math.max(0, Math.round(Number(openingCashPaise))) : toPaiseOptional(openingCash) ?? 0;
+    const openCashP =
+      openingCashPaise != null
+        ? Math.max(0, Math.round(Number(openingCashPaise)))
+        : toPaiseOptional(openingCash) ?? cashSummary.suggestedOpeningCashPaise ?? 0;
     const normExpenses = Array.isArray(dailyExpenses)
       ? dailyExpenses.map((e: any) => ({
           category: e.category ? String(e.category).trim() : 'misc',
@@ -254,19 +620,44 @@ router.post('/', requirePermission('dayclose:submit'), async (req: any, res) => 
       .filter((e: any) => e.paidFromCash && e.source !== 'general_expense' && e.source !== 'payroll')
       .reduce((s, e) => s + e.amountPaise, 0);
 
+    const rawDenoms = Array.isArray(req.body?.denominations) ? req.body.denominations : [];
+    const normDenominations = rawDenoms
+      .map((d: any) => {
+        const denomP = Math.max(0, Math.round(Number(d.denominationPaise ?? toPaise(d.denomination ?? 0))));
+        const cnt = Math.max(0, Math.round(Number(d.count || 0)));
+        return {
+          denominationPaise: denomP,
+          denominationLabel: String(d.denominationLabel || `₹${fromPaise(denomP)}`).trim(),
+          count: cnt,
+          totalPaise: denomP * cnt,
+        };
+      })
+      .filter((d: any) => d.denominationPaise > 0);
+    const denominationsTotalPaise = normDenominations.reduce((s: number, d: any) => s + d.totalPaise, 0);
+
     const expectedCashP =
       openCashP +
-      cashSummary.cashSalesPaise +
-      cashSummary.cashCreditRecoveriesPaise -
-      cashSummary.cashRefundsPaise -
-      cashExpensesP -
-      cashSummary.generalCashExpensesPaise -
-      cashSummary.salaryCashPayoutsPaise;
+      cashSummary.netExpectedCashDeltaPaise -
+      cashExpensesP;
+
     const actualCashP =
       actualCashBalancePaise != null
         ? Math.max(0, Math.round(Number(actualCashBalancePaise)))
-        : toPaiseOptional(actualCashBalance) ?? expectedCashP;
+        : toPaiseOptional(actualCashBalance) ??
+          (normDenominations.length > 0 ? denominationsTotalPaise : expectedCashP);
     const cashVarP = actualCashP - expectedCashP;
+    const cashVarianceReason = String(req.body?.cashVarianceReason || '').trim();
+    const strictVarianceCheck =
+      req.body?.enforceVarianceReason === true ||
+      Array.isArray(req.body?.denominations) ||
+      req.body?.actualCashBalancePaise !== undefined ||
+      req.body?.cashVarianceReason !== undefined;
+    if (cashVarP !== 0 && strictVarianceCheck && !cashVarianceReason) {
+      return res.status(400).json({
+        error: 'Mandatory cash variance reason is required when actual counted cash differs from expected cash balance',
+        code: 'CASH_VARIANCE_REASON_REQUIRED',
+      });
+    }
 
     const variances: Record<string, number> = {};
     for (const [productId, actualQty] of Object.entries(physicalCount)) {
@@ -298,6 +689,16 @@ router.post('/', requirePermission('dayclose:submit'), async (req: any, res) => 
       existing.expectedCashBalancePaise = expectedCashP;
       existing.generalCashExpensesPaise = cashSummary.generalCashExpensesPaise;
       existing.salaryCashPayoutsPaise = cashSummary.salaryCashPayoutsPaise;
+      existing.supplierCashPaymentsPaise = cashSummary.supplierCashPaymentsPaise;
+      existing.procurementCashExpensesPaise = cashSummary.procurementCashExpensesPaise;
+      existing.cashTransfersReceivedPaise = cashSummary.cashTransfersReceivedPaise;
+      existing.cashTransfersSentPaise = cashSummary.cashTransfersSentPaise;
+      existing.otherCashReceiptsPaise = cashSummary.otherCashReceiptsPaise;
+      existing.otherCashPaymentsPaise = cashSummary.otherCashPaymentsPaise;
+      existing.financialAccountId = req.body?.financialAccountId || cashSummary.cashCounterAccountId || existing.financialAccountId;
+      existing.denominations = normDenominations;
+      existing.denominationsTotalPaise = denominationsTotalPaise;
+      existing.cashVarianceReason = cashVarianceReason;
       existing.actualCashBalancePaise = actualCashP;
       existing.cashVariancePaise = cashVarP;
       existing.staffNotes = staffNotes ?? existing.staffNotes;
@@ -340,6 +741,18 @@ router.post('/', requirePermission('dayclose:submit'), async (req: any, res) => 
       authorizedExpensesPaise: totalExpensesP,
       generalCashExpensesPaise: cashSummary.generalCashExpensesPaise,
       salaryCashPayoutsPaise: cashSummary.salaryCashPayoutsPaise,
+      supplierCashPaymentsPaise: cashSummary.supplierCashPaymentsPaise,
+      procurementCashExpensesPaise: cashSummary.procurementCashExpensesPaise,
+      cashTransfersReceivedPaise: cashSummary.cashTransfersReceivedPaise,
+      cashTransfersSentPaise: cashSummary.cashTransfersSentPaise,
+      otherCashReceiptsPaise: cashSummary.otherCashReceiptsPaise,
+      otherCashPaymentsPaise: cashSummary.otherCashPaymentsPaise,
+      ...(req.body?.financialAccountId || cashSummary.cashCounterAccountId
+        ? { financialAccountId: req.body?.financialAccountId || cashSummary.cashCounterAccountId }
+        : {}),
+      denominations: normDenominations,
+      denominationsTotalPaise,
+      cashVarianceReason,
       dailyExpenses: normExpenses,
       expectedCashBalancePaise: expectedCashP,
       actualCashBalancePaise: actualCashP,
@@ -382,7 +795,36 @@ router.put('/:id/approve', requireAnyAdmin, requirePermission('dayclose:approve'
       doc.isApproved = true;
       doc.isRejected = false;
       doc.approvedBy = req.user.id;
+      doc.approvedAt = new Date();
       doc.ownerNotes = req.body.ownerNotes ?? '';
+      doc.snapshotLockedAt = doc.approvedAt;
+      doc.snapshotData = {
+        dateKey: doc.dateKey,
+        openingCashPaise: doc.openingCashPaise ?? 0,
+        salesTotalPaise: doc.salesTotalPaise ?? 0,
+        cashTotalPaise: doc.cashTotalPaise ?? 0,
+        upiTotalPaise: doc.upiTotalPaise ?? 0,
+        bankTotalPaise: doc.bankTotalPaise ?? 0,
+        creditTotalPaise: doc.creditTotalPaise ?? 0,
+        creditRecoveriesPaise: doc.creditRecoveriesPaise ?? 0,
+        cashCreditRecoveriesPaise: doc.cashCreditRecoveriesPaise ?? 0,
+        cashRefundsPaise: doc.cashRefundsPaise ?? 0,
+        generalCashExpensesPaise: doc.generalCashExpensesPaise ?? 0,
+        salaryCashPayoutsPaise: doc.salaryCashPayoutsPaise ?? 0,
+        supplierCashPaymentsPaise: doc.supplierCashPaymentsPaise ?? 0,
+        procurementCashExpensesPaise: doc.procurementCashExpensesPaise ?? 0,
+        cashTransfersReceivedPaise: doc.cashTransfersReceivedPaise ?? 0,
+        cashTransfersSentPaise: doc.cashTransfersSentPaise ?? 0,
+        otherCashReceiptsPaise: doc.otherCashReceiptsPaise ?? 0,
+        otherCashPaymentsPaise: doc.otherCashPaymentsPaise ?? 0,
+        authorizedExpensesPaise: doc.authorizedExpensesPaise ?? 0,
+        expectedCashBalancePaise: doc.expectedCashBalancePaise ?? 0,
+        actualCashBalancePaise: doc.actualCashBalancePaise ?? 0,
+        cashVariancePaise: doc.cashVariancePaise ?? 0,
+        cashVarianceReason: doc.cashVarianceReason || '',
+        denominations: doc.denominations || [],
+        frozenAt: doc.approvedAt,
+      };
 
       if (req.body.applyStockAdjustment === true && !doc.adjustmentApplied) {
         const variancesMap = toPlainNumberRecord(doc.variances);
@@ -483,7 +925,7 @@ router.put('/:id/reject', requireAnyAdmin, requirePermission('dayclose:approve')
 });
 
 // ── POST /:id/reopen — Admin reopens closed/rejected DayClose with audit reason ─
-router.post('/:id/reopen', requireAnyAdmin, requirePermission('dayclose:approve'), async (req: any, res) => {
+router.post('/:id/reopen', requireAnyAdmin, requireAnyPermission('dayclose:reopen', 'dayclose:approve'), async (req: any, res) => {
   try {
     const reason = String(req.body?.reason || '').trim();
     if (!reason) return res.status(400).json({ error: 'Mandatory reason is required to reopen day close' });
@@ -517,6 +959,82 @@ router.post('/:id/reopen', requireAnyAdmin, requirePermission('dayclose:approve'
     res.json(await normalize(doc));
   } catch (err) {
     sendErpError(res, err, '[dayclose reopen]');
+  }
+});
+
+// ── POST /:id/adjustment — Audited post-approval adjustment without silent overwrite ─
+router.post('/:id/adjustment', requireAnyAdmin, requireAnyPermission('dayclose:reopen', 'dayclose:approve'), async (req: any, res) => {
+  try {
+    const reason = String(req.body?.reason || '').trim();
+    if (!reason) {
+      return res.status(400).json({ error: 'Mandatory adjustment reason is required' });
+    }
+    const newActualP =
+      req.body?.newActualCashBalancePaise != null
+        ? Math.max(0, Math.round(Number(req.body.newActualCashBalancePaise)))
+        : toPaiseOptional(req.body?.newActualCashBalance);
+    if (newActualP == null) {
+      return res.status(400).json({ error: 'newActualCashBalance or newActualCashBalancePaise is required' });
+    }
+
+    const doc: any = await DayClose.findById(req.params.id);
+    if (!doc) return res.status(404).json({ error: 'Day close not found' });
+
+    const before = doc.toObject();
+    const prevActualP = Number(doc.actualCashBalancePaise ?? doc.expectedCashBalancePaise ?? 0);
+    const prevVarP = Number(doc.cashVariancePaise ?? 0);
+    const expectedP = Number(doc.expectedCashBalancePaise ?? 0);
+    const newVarP = newActualP - expectedP;
+
+    let postedAdjustmentTransactionRef: string | undefined;
+    if (req.body?.postCashAccountAdjustment === true && doc.financialAccountId && prevActualP !== newActualP) {
+      const delta = newActualP - prevActualP;
+      const adjRes = await adjustFinancialAccountBalance({
+        tenantId: req.user?.tenantId || 'shop',
+        accountId: String(doc.financialAccountId),
+        direction: delta >= 0 ? 'MONEY_IN' : 'MONEY_OUT',
+        amountPaise: Math.abs(delta),
+        reason: `DayClose adjustment (${doc.dateKey}): ${reason}`,
+        adjustmentDate: doc.dateKey,
+        actorId: req.user.id,
+        actorName: req.user.name || req.user.email,
+      });
+      postedAdjustmentTransactionRef = adjRes?.transaction?.transactionRef;
+    }
+
+    doc.adjustmentHistory = doc.adjustmentHistory || [];
+    doc.adjustmentHistory.push({
+      adjustedBy: req.user.id,
+      adjustedByName: req.user.name || req.user.email || '',
+      adjustedAt: new Date(),
+      reason,
+      previousActualCashBalancePaise: prevActualP,
+      newActualCashBalancePaise: newActualP,
+      previousVariancePaise: prevVarP,
+      newVariancePaise: newVarP,
+      postedAdjustmentTransactionRef,
+    });
+    doc.actualCashBalancePaise = newActualP;
+    doc.cashVariancePaise = newVarP;
+    doc.cashVarianceReason = doc.cashVarianceReason
+      ? `${doc.cashVarianceReason} | Adjustment: ${reason}`
+      : reason;
+    await doc.save();
+
+    await logAudit({
+      tenantId: req.user.tenantId || 'shop',
+      action: 'DAYCLOSE_ADJUSTMENT',
+      userId: req.user.id,
+      collection: 'daycloses',
+      documentId: doc._id,
+      before,
+      after: doc.toObject(),
+      reason,
+    });
+
+    res.json(await normalize(doc));
+  } catch (err) {
+    sendErpError(res, err, '[dayclose adjustment]');
   }
 });
 

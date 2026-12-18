@@ -16,6 +16,10 @@ import {
   parseIstDateRange,
 } from './sequenceService.js';
 import { ErpError } from './erpErrors.js';
+import {
+  postFinancialTransaction,
+  reverseFinancialTransactionsBySource,
+} from './cashBankService.js';
 
 const DEFAULT_CAT_MAP = new Map<string, { key: string; label: string; description: string; isSystem: boolean }>(
   DEFAULT_SHOP_EXPENSE_CATEGORIES.map((c) => [c.key, { ...c }])
@@ -102,6 +106,8 @@ export async function createGeneralExpense(params: {
   amount?: number;
   amountPaise?: number;
   paymentMethod?: 'Cash' | 'UPI' | 'Bank' | 'Cheque';
+  financialAccountId?: string;
+  chequeCleared?: boolean;
   paymentStatus?: 'paid' | 'partial' | 'unpaid';
   paidAmount?: number;
   paidAmountPaise?: number;
@@ -119,6 +125,8 @@ export async function createGeneralExpense(params: {
     categoryKey,
     description,
     paymentMethod = 'Cash',
+    financialAccountId,
+    chequeCleared,
     paymentStatus = 'paid',
     paidTo,
     receiptReference,
@@ -168,6 +176,11 @@ export async function createGeneralExpense(params: {
     const expenseNumber = await nextSequenceNumber('EXP', { tenantId, dateScope: 'day', session });
     const now = new Date();
 
+    const balanceP = Math.max(0, amtP - paidP);
+    const derivedPayStatus: 'paid' | 'partial' | 'unpaid' =
+      balanceP === 0 ? 'paid' : paidP > 0 ? 'partial' : 'unpaid';
+    const initEntryId = paidP > 0 ? `GEXP-PAY-${expenseNumber}-01` : undefined;
+
     const [created] = await ShopGeneralExpense.create(
       [
         {
@@ -182,8 +195,29 @@ export async function createGeneralExpense(params: {
           amount: fromPaise(amtP),
           paidAmountPaise: paidP,
           paidAmount: fromPaise(paidP),
+          balancePaise: balanceP,
           paymentMethod,
-          paymentStatus,
+          paymentStatus: derivedPayStatus,
+          ...(financialAccountId ? { financialAccountId } : {}),
+          ...(initEntryId
+            ? {
+                expensePayments: [
+                  {
+                    paymentEntryId: initEntryId,
+                    amountPaise: paidP,
+                    amount: fromPaise(paidP),
+                    paymentMethod,
+                    ...(financialAccountId ? { financialAccountId } : {}),
+                    referenceNumber: receiptReference?.trim(),
+                    paidAt: dt,
+                    dateKey,
+                    paidBy: createdBy,
+                    notes: notes?.trim(),
+                    status: 'POSTED',
+                  },
+                ],
+              }
+            : { expensePayments: [] }),
           paidTo: cleanPaidTo,
           receiptReference: receiptReference?.trim(),
           notes: notes?.trim(),
@@ -199,6 +233,39 @@ export async function createGeneralExpense(params: {
       ],
       { session }
     );
+
+    if (
+      approveImmediately &&
+      paidP > 0 &&
+      initEntryId &&
+      (['Cash', 'UPI', 'Bank'].includes(paymentMethod) || (paymentMethod === 'Cheque' && chequeCleared === true))
+    ) {
+      await postFinancialTransaction(
+        {
+          tenantId,
+          transactionDate: dt,
+          postingDate: now,
+          sourceModule: 'OPERATING_EXPENSE',
+          sourceId: String(created._id),
+          sourceNumber: expenseNumber,
+          sourceEventKey: initEntryId,
+          financialAccountId,
+          direction: 'MONEY_OUT',
+          amountPaise: paidP,
+          paymentMethod,
+          referenceNumber: receiptReference,
+          counterpartyType: 'TRANSPORTER_OR_VENDOR',
+          counterpartyName: cleanPaidTo,
+          notes: `${cat.label}: ${cleanDesc}`,
+          recordedBy: createdBy,
+          recordedByName: createdByName,
+          verifiedBy: createdBy,
+          verifiedByName: createdByName,
+          verifiedAt: now,
+        },
+        session
+      );
+    }
 
     await logAudit({
       tenantId,
@@ -244,6 +311,38 @@ export async function approveGeneralExpense(params: {
       newPaise: exp.amountPaise,
     });
     await exp.save({ session });
+
+    const paidP = Number(exp.paidAmountPaise || 0);
+    if (paidP > 0 && ['Cash', 'UPI', 'Bank'].includes(String(exp.paymentMethod || 'Cash'))) {
+      const eventKey =
+        Array.isArray(exp.expensePayments) && exp.expensePayments[0]?.paymentEntryId
+          ? exp.expensePayments[0].paymentEntryId
+          : `GEXP-PAY-${exp.expenseNumber}-01`;
+      await postFinancialTransaction(
+        {
+          tenantId,
+          transactionDate: exp.expenseDate || now,
+          postingDate: now,
+          sourceModule: 'OPERATING_EXPENSE',
+          sourceId: String(exp._id),
+          sourceNumber: exp.expenseNumber,
+          sourceEventKey: eventKey,
+          financialAccountId: exp.financialAccountId ? String(exp.financialAccountId) : undefined,
+          direction: 'MONEY_OUT',
+          amountPaise: paidP,
+          paymentMethod: exp.paymentMethod,
+          referenceNumber: exp.receiptReference,
+          counterpartyType: 'TRANSPORTER_OR_VENDOR',
+          counterpartyName: exp.paidTo,
+          notes: `${exp.categoryLabel}: ${exp.description}`,
+          recordedBy: exp.createdBy,
+          recordedByName: exp.createdByName,
+          verifiedBy: approvedBy,
+          verifiedAt: now,
+        },
+        session
+      );
+    }
 
     await logAudit({
       tenantId,
@@ -416,6 +515,48 @@ export async function reverseOrAdjustGeneralExpense(params: {
     }
 
     await orig.save({ session });
+    await reverseFinancialTransactionsBySource({
+      tenantId,
+      sourceId: String(orig._id),
+      sourceModule: 'OPERATING_EXPENSE',
+      reason: cleanReason,
+      reversedBy: actedBy,
+      reversedByName: actedByName,
+      session,
+    });
+    if (
+      adjustedExpense &&
+      Number(adjustedExpense.paidAmountPaise || 0) > 0 &&
+      ['Cash', 'UPI', 'Bank'].includes(String(adjustedExpense.paymentMethod || 'Cash'))
+    ) {
+      await postFinancialTransaction(
+        {
+          tenantId,
+          transactionDate: adjustedExpense.expenseDate || now,
+          postingDate: now,
+          sourceModule: 'OPERATING_EXPENSE',
+          sourceId: String(adjustedExpense._id),
+          sourceNumber: adjustedExpense.expenseNumber,
+          sourceEventKey: `GEXP-ADJ-${adjustedExpense.expenseNumber}`,
+          financialAccountId: adjustedExpense.financialAccountId
+            ? String(adjustedExpense.financialAccountId)
+            : undefined,
+          direction: 'MONEY_OUT',
+          amountPaise: adjustedExpense.paidAmountPaise,
+          paymentMethod: adjustedExpense.paymentMethod,
+          referenceNumber: adjustedExpense.receiptReference,
+          counterpartyType: 'TRANSPORTER_OR_VENDOR',
+          counterpartyName: adjustedExpense.paidTo,
+          notes: adjustedExpense.notes,
+          recordedBy: actedBy,
+          recordedByName: actedByName,
+          verifiedBy: actedBy,
+          verifiedByName: actedByName,
+          verifiedAt: now,
+        },
+        session
+      );
+    }
 
     await logAudit({
       tenantId,
@@ -434,19 +575,170 @@ export async function reverseOrAdjustGeneralExpense(params: {
   });
 }
 
-/** Returns approved cash general expenses for an IST dateKey cleanly for DayClose cash reconciliation. */
+/** Records a follow-up partial or full payment against an approved unpaid/partial operating expense. */
+export async function recordGeneralExpensePayment(params: {
+  tenantId?: string;
+  expenseId: string;
+  amount?: number;
+  amountPaise?: number;
+  paymentMethod?: 'Cash' | 'UPI' | 'Bank' | 'Cheque';
+  financialAccountId?: string;
+  chequeCleared?: boolean;
+  paymentDate?: string | Date;
+  referenceNumber?: string;
+  notes?: string;
+  idempotencyKey?: string;
+  paidBy: string;
+  paidByName?: string;
+}) {
+  const {
+    tenantId = 'shop',
+    expenseId,
+    paymentMethod = 'Cash',
+    financialAccountId,
+    chequeCleared,
+    paymentDate,
+    referenceNumber,
+    notes,
+    idempotencyKey,
+    paidBy,
+    paidByName,
+  } = params;
+  const cleanKey = idempotencyKey ? String(idempotencyKey).trim() : undefined;
+  const payP = params.amountPaise != null ? Math.round(Number(params.amountPaise)) : toPaiseOptional(params.amount) ?? 0;
+  if (!Number.isFinite(payP) || payP <= 0) {
+    throw new ErpError(400, 'INVALID_PAYMENT_AMOUNT', 'Positive expense payment amount is required');
+  }
+
+  return withTransaction(async (session) => {
+    const exp: any = await ShopGeneralExpense.findById(expenseId).session(session);
+    if (!exp || exp.tenantId !== tenantId) throw new ErpError(404, 'EXPENSE_NOT_FOUND', 'General expense not found');
+    if (exp.approvalStatus !== 'approved') {
+      throw new ErpError(409, 'EXPENSE_NOT_APPROVED', `Expense must be approved before recording payment (status: ${exp.approvalStatus})`);
+    }
+    if (cleanKey && Array.isArray(exp.expensePayments)) {
+      const existing = exp.expensePayments.find((ep: any) => ep.paymentEntryId === cleanKey);
+      if (existing) return { expense: exp, _idempotent: true };
+    }
+
+    const totalP = Number(exp.amountPaise || 0);
+    const prevPaidP = Number(exp.paidAmountPaise || 0);
+    const balBefore = Math.max(0, totalP - prevPaidP);
+    if (payP > balBefore) {
+      throw new ErpError(409, 'EXPENSE_OVERPAYMENT', `Payment ₹${fromPaise(payP)} exceeds unpaid expense balance ₹${fromPaise(balBefore)}.`);
+    }
+
+    const before = exp.toObject();
+    const dt = paymentDate ? new Date(paymentDate) : new Date();
+    const payDateKey =
+      typeof paymentDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(paymentDate.trim())
+        ? paymentDate.trim()
+        : getIstDateKey(dt);
+    const nextIdx = (Array.isArray(exp.expensePayments) ? exp.expensePayments.length : 0) + 1;
+    const entryId = cleanKey || `GEXP-PAY-${exp.expenseNumber}-${String(nextIdx).padStart(2, '0')}`;
+
+    exp.expensePayments = exp.expensePayments || [];
+    exp.expensePayments.push({
+      paymentEntryId: entryId,
+      amountPaise: payP,
+      amount: fromPaise(payP),
+      paymentMethod,
+      ...(financialAccountId ? { financialAccountId } : {}),
+      referenceNumber: referenceNumber?.trim(),
+      paidAt: dt,
+      dateKey: payDateKey,
+      paidBy,
+      notes: notes?.trim(),
+      status: 'POSTED',
+    });
+
+    const nextPaidP = prevPaidP + payP;
+    const nextBalP = Math.max(0, totalP - nextPaidP);
+    exp.paidAmountPaise = nextPaidP;
+    exp.paidAmount = fromPaise(nextPaidP);
+    exp.balancePaise = nextBalP;
+    exp.paymentStatus = nextBalP === 0 ? 'paid' : 'partial';
+    exp.paymentMethod = paymentMethod;
+    if (financialAccountId) exp.financialAccountId = financialAccountId;
+    await exp.save({ session });
+
+    if (['Cash', 'UPI', 'Bank'].includes(paymentMethod) || (paymentMethod === 'Cheque' && chequeCleared === true)) {
+      await postFinancialTransaction(
+        {
+          tenantId,
+          transactionDate: dt,
+          postingDate: new Date(),
+          sourceModule: 'OPERATING_EXPENSE',
+          sourceId: String(exp._id),
+          sourceNumber: exp.expenseNumber,
+          sourceEventKey: entryId,
+          financialAccountId,
+          direction: 'MONEY_OUT',
+          amountPaise: payP,
+          paymentMethod,
+          referenceNumber,
+          counterpartyType: 'TRANSPORTER_OR_VENDOR',
+          counterpartyName: exp.paidTo,
+          notes: notes || `${exp.categoryLabel} settlement (${exp.expenseNumber})`,
+          recordedBy: paidBy,
+          recordedByName: paidByName,
+          verifiedBy: paidBy,
+          verifiedByName: paidByName,
+        },
+        session
+      );
+    }
+
+    await logAudit({
+      tenantId,
+      action: 'SHOP_EXPENSE_PAYMENT',
+      userId: paidBy,
+      collection: 'shopgeneralexpenses',
+      documentId: exp._id,
+      before,
+      after: exp.toObject(),
+      reason: notes?.trim(),
+      session,
+    });
+
+    return { expense: exp, _idempotent: false };
+  });
+}
+
+/** Returns approved cash general expenses paid on an IST dateKey cleanly for DayClose cash reconciliation. */
 export async function getApprovedCashGeneralExpensesForDay(dateKey: string) {
   const rows: any[] = await ShopGeneralExpense.find({
-    dateKey,
     approvalStatus: 'approved',
-    paymentMethod: 'Cash',
-    paymentStatus: { $in: ['paid', 'partial'] },
+    $or: [
+      { dateKey, paymentMethod: 'Cash', paymentStatus: { $in: ['paid', 'partial'] } },
+      { 'expensePayments.dateKey': dateKey, 'expensePayments.paymentMethod': 'Cash' },
+    ],
   })
-    .select('expenseNumber categoryKey categoryLabel description paidAmountPaise amountPaise paidTo receiptReference')
+    .select('expenseNumber dateKey categoryKey categoryLabel description paidAmountPaise amountPaise paidTo receiptReference paymentMethod expensePayments')
     .lean();
 
-  const totalPaise = rows.reduce((s, r) => s + Number(r.paidAmountPaise ?? r.amountPaise ?? 0), 0);
-  return { totalPaise, count: rows.length, items: rows };
+  let totalPaise = 0;
+  const items: any[] = [];
+  for (const r of rows) {
+    const subPays: any[] = Array.isArray(r.expensePayments) ? r.expensePayments : [];
+    if (subPays.length > 0) {
+      const cashOnDayP = subPays
+        .filter((ep) => ep.status === 'POSTED' && ep.paymentMethod === 'Cash' && (ep.dateKey || r.dateKey) === dateKey)
+        .reduce((s, ep) => s + Number(ep.amountPaise || 0), 0);
+      if (cashOnDayP > 0) {
+        totalPaise += cashOnDayP;
+        items.push({ ...r, paidAmountPaise: cashOnDayP });
+      }
+    } else if (r.dateKey === dateKey && r.paymentMethod === 'Cash') {
+      const p = Number(r.paidAmountPaise ?? r.amountPaise ?? 0);
+      if (p > 0) {
+        totalPaise += p;
+        items.push(r);
+      }
+    }
+  }
+
+  return { totalPaise, count: items.length, items };
 }
 
 /** Builds date-wise, category-wise, and monthly general operating expense analytics (without PO/payroll duplication). */
@@ -476,35 +768,53 @@ export async function buildGeneralExpenseReport(params: {
   ]);
 
   let totalApprovedPaise = 0;
+  let totalPaidApprovedPaise = 0;
+  let totalUnpaidRecognizedPaise = 0;
   let totalPendingPaise = 0;
   let totalReversedPaise = 0;
-  const byCategoryMap = new Map<string, { categoryKey: string; categoryLabel: string; totalPaise: number; cashPaise: number; nonCashPaise: number; count: number }>();
-  const byDateMap = new Map<string, { dateKey: string; totalPaise: number; cashPaise: number; count: number }>();
+  const byCategoryMap = new Map<string, { categoryKey: string; categoryLabel: string; totalPaise: number; paidPaise: number; unpaidPaise: number; cashPaise: number; nonCashPaise: number; count: number }>();
+  const byDateMap = new Map<string, { dateKey: string; totalPaise: number; paidPaise: number; cashPaise: number; count: number }>();
 
   for (const exp of expenses as any[]) {
     if (exp.approvalStatus === 'pending') totalPendingPaise += Number(exp.amountPaise || 0);
     else if (exp.approvalStatus === 'reversed') totalReversedPaise += Number(exp.amountPaise || 0);
     else if (exp.approvalStatus === 'approved') {
       const amtP = Number(exp.amountPaise || 0);
-      const cashP = exp.paymentMethod === 'Cash' ? Number(exp.paidAmountPaise ?? amtP) : 0;
+      const paidP = Math.min(amtP, Number(exp.paidAmountPaise ?? (exp.paymentStatus === 'unpaid' ? 0 : amtP)));
+      const unpaidP = Math.max(0, amtP - paidP);
+      const cashP =
+        Array.isArray(exp.expensePayments) && exp.expensePayments.length > 0
+          ? exp.expensePayments
+              .filter((ep: any) => ep.status === 'POSTED' && ep.paymentMethod === 'Cash')
+              .reduce((s: number, ep: any) => s + Number(ep.amountPaise || 0), 0)
+          : exp.paymentMethod === 'Cash'
+            ? paidP
+            : 0;
       totalApprovedPaise += amtP;
+      totalPaidApprovedPaise += paidP;
+      totalUnpaidRecognizedPaise += unpaidP;
 
       const catCur = byCategoryMap.get(exp.categoryKey) || {
         categoryKey: exp.categoryKey,
         categoryLabel: exp.categoryLabel,
         totalPaise: 0,
+        paidPaise: 0,
+        unpaidPaise: 0,
         cashPaise: 0,
         nonCashPaise: 0,
         count: 0,
       };
       catCur.totalPaise += amtP;
+      catCur.paidPaise += paidP;
+      catCur.unpaidPaise += unpaidP;
       catCur.cashPaise += cashP;
-      catCur.nonCashPaise += Math.max(0, amtP - cashP);
+      catCur.nonCashPaise += Math.max(0, paidP - cashP);
       catCur.count += 1;
       byCategoryMap.set(exp.categoryKey, catCur);
 
-      const dCur = byDateMap.get(exp.dateKey) || { dateKey: exp.dateKey, totalPaise: 0, cashPaise: 0, count: 0 };
+      const dCur = byDateMap.get(exp.dateKey) || { dateKey: exp.dateKey, totalPaise: 0, paidPaise: 0, cashPaise: 0, count: 0 };
       dCur.totalPaise += amtP;
+      dCur.paidPaise += paidP;
       dCur.cashPaise += cashP;
       dCur.count += 1;
       byDateMap.set(exp.dateKey, dCur);
@@ -526,6 +836,8 @@ export async function buildGeneralExpenseReport(params: {
     to: range.toStr,
     totalApprovedPaise,
     totalApproved: fromPaise(totalApprovedPaise),
+    totalPaidApprovedPaise,
+    totalUnpaidRecognizedPaise,
     totalPendingPaise,
     totalReversedPaise,
     dayClosePettyPaise,
@@ -534,7 +846,7 @@ export async function buildGeneralExpenseReport(params: {
     byDate: [...byDateMap.values()].sort((a, b) => b.dateKey.localeCompare(a.dateKey)),
     items: expenses,
     accountingNote:
-      'General shop operating expenses exclude wholesale PurchaseExpense logistics costs (capitalized into batch landed COGS) and exclude staff salaries (tracked cleanly in Shop Payroll).',
+      'General shop operating expenses separate recognized liability (approved amount) from actual cash/bank payouts (paid amount), exclude PO logistics costs (capitalized in batch COGS), exclude loan principal repayments, and exclude staff salaries tracked in Shop Payroll.',
   };
 }
 

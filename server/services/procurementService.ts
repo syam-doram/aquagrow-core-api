@@ -26,6 +26,7 @@ import { receiveStockIntoBatch } from './inventoryService.js';
 import { getIstDateKey, nextSequenceNumber } from './sequenceService.js';
 import { ErpError } from './erpErrors.js';
 import { recomputeProductProcurementSync } from './procurementSyncService.js';
+import { postFinancialTransaction } from './cashBankService.js';
 import {
   computeDueDateFromAnchor,
   inspectPurchaseOrderDependencies,
@@ -1744,6 +1745,7 @@ export async function addPurchaseOrderExpense(params: {
   expenseDate?: string | Date;
   payableParty?: 'THIRD_PARTY' | 'SUPPLIER' | 'SELF';
   paymentMethod?: 'Cash' | 'UPI' | 'Bank' | 'Cheque' | 'Credit' | 'Paid by Supplier';
+  financialAccountId?: string;
   paymentStatus?: 'paid' | 'unpaid' | 'partial';
   paidAmount?: number | string;
   referenceNumber?: string;
@@ -1808,6 +1810,7 @@ export async function addPurchaseOrderExpense(params: {
               amountPaise: paidAmountPaise,
               amount: fromPaise(paidAmountPaise),
               method: normalizedPaymentMethod,
+              ...(params.financialAccountId ? { financialAccountId: params.financialAccountId } : {}),
               referenceNumber: params.referenceNumber,
               paidAt: expDate,
               paidBy: params.createdBy,
@@ -1851,6 +1854,7 @@ export async function addPurchaseOrderExpense(params: {
           balancePaise,
           expenseDate: expDate,
           paymentMethod: normalizedPaymentMethod,
+          ...(params.financialAccountId ? { financialAccountId: params.financialAccountId } : {}),
           paymentStatus: derivedPaymentStatus,
           expensePayments: initialPayments,
           referenceNumber: params.referenceNumber,
@@ -1865,6 +1869,39 @@ export async function addPurchaseOrderExpense(params: {
       ],
       { session }
     );
+
+    if (
+      initialPayments.length > 0 &&
+      paidAmountPaise > 0 &&
+      ['Cash', 'UPI', 'Bank'].includes(normalizedPaymentMethod)
+    ) {
+      await postFinancialTransaction(
+        {
+          tenantId: params.tenantId || 'shop',
+          transactionDate: expDate,
+          postingDate: new Date(),
+          sourceModule: 'PROCUREMENT_EXPENSE',
+          sourceId: String(expense._id),
+          sourceNumber: `${po.poNumber} (${params.category})`,
+          sourceEventKey: initialPayments[0].paymentEntryId,
+          financialAccountId: params.financialAccountId,
+          direction: 'MONEY_OUT',
+          amountPaise: paidAmountPaise,
+          paymentMethod: normalizedPaymentMethod as 'Cash' | 'UPI' | 'Bank',
+          referenceNumber: params.referenceNumber,
+          counterpartyType: resolvedPayableParty === 'SUPPLIER' ? 'SUPPLIER' : 'TRANSPORTER_OR_VENDOR',
+          counterpartyId: resolvedPayableParty === 'SUPPLIER' ? String(po.supplierId) : undefined,
+          counterpartyName:
+            params.paidBy ||
+            safeVehicleDetails?.driverName ||
+            (resolvedPayableParty === 'SUPPLIER' ? po.supplierName : 'Logistics / Transport'),
+          notes: params.notes || `${po.poNumber} ${params.category} expense payment`,
+          recordedBy: params.createdBy,
+          verifiedBy: params.createdBy,
+        },
+        session
+      );
+    }
 
     if (resolvedPayableParty === 'SUPPLIER') {
       await recalculatePurchaseOrderPayableState(po, session);

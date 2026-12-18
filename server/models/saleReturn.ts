@@ -36,6 +36,8 @@ const SaleReturnSchema = new mongoose.Schema(
     totalRefund:           { type: Number, required: true, min: 0 },
     totalRefundPaise:      { type: Number, min: 0 },
     refundMethod:          { type: String, enum: ['Cash', 'Credit Adjustment', 'UPI', 'Bank'], default: 'Credit Adjustment' },
+    financialAccountId:    { type: mongoose.Schema.Types.ObjectId, ref: 'FinancialAccount' },
+    financialAccountName:  { type: String, trim: true },
     refundStatus:          { type: String, enum: ['pending_approval', 'processed', 'rejected'], default: 'processed' },
     requiresAdminApproval: { type: Boolean, default: false },
     approvedBy:            { type: String },

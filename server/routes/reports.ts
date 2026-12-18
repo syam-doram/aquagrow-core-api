@@ -3,7 +3,17 @@
  * Mounted at /api/shop/reports and /api/reports
  */
 import express from 'express';
+import mongoose from 'mongoose';
 import { AdminUser, Batch, Invoice, Payment, Product } from '../db.js';
+import { FinancialTransaction } from '../models/financialTransaction.js';
+import {
+  buildAccountOrBookReport,
+  buildCanonicalFarmerOutstandingReport,
+  buildCanonicalSupplierOutstandingReport,
+  buildDayClosingsReport,
+  buildOperatingExpenseReportCanonical,
+  buildReceiptsAndPaymentsReport,
+} from '../services/financialReportsService.js';
 import { AdminUser as StaffUser } from '../models/adminUser.js';
 import { PurchaseOrder } from '../models/purchaseOrder.js';
 import { GoodsReceipt } from '../models/goodsReceipt.js';
@@ -16,6 +26,7 @@ import { HarvestSettlement } from '../models/harvestSettlement.js';
 import {
   authenticate,
   requireAnyAdmin,
+  requireAnyPermission,
   requireFinancialAccess,
   requirePermission,
 } from '../middleware/auth.js';
@@ -318,6 +329,8 @@ router.get('/profit', requireAnyAdmin, requireFinancialAccess, requirePermission
     let totalRevenuePaise = 0;
     let totalOutputGstPaise = 0;
     let totalCostOfGoodsPaise = 0;
+    let incompleteCostCount = 0;
+    const incompleteInvoiceNumbers: string[] = [];
 
     for (const inv of invoices) {
       const invBilledP = (inv as any).totalAmountPaise ?? toPaise(inv.totalAmount || 0);
@@ -330,25 +343,42 @@ router.get('/profit', requireAnyAdmin, requireFinancialAccess, requirePermission
 
       let lineCostSum = 0;
       let hasLineCosts = false;
+      let invMissingCost = Boolean((inv as any).hasMissingCostBatches);
       for (const it of inv.items || []) {
         const prod = it.productId as any;
+        if ((it as any).hasMissingCostSnapshot) {
+          invMissingCost = true;
+        }
         if ((it as any).costExclGstSnapshotPaise != null) {
-          lineCostSum += Number((it as any).costExclGstSnapshotPaise);
+          const c = Number((it as any).costExclGstSnapshotPaise);
+          lineCostSum += c;
           hasLineCosts = true;
+          if (c <= 0 && (it.baseQuantity ?? it.quantity ?? 0) > 0) invMissingCost = true;
         } else if ((it as any).costSnapshotPaise != null) {
-          lineCostSum += Number((it as any).costSnapshotPaise);
+          const c = Number((it as any).costSnapshotPaise);
+          lineCostSum += c;
           hasLineCosts = true;
+          if (c <= 0 && (it.baseQuantity ?? it.quantity ?? 0) > 0) invMissingCost = true;
         } else if (prod) {
           const qty = it.baseQuantity ?? it.quantity ?? 0;
           const unitCostPaise = prod?.landedCostPerUnitPaise ?? prod?.purchaseRatePaise ?? toPaise(prod?.purchaseRate || 0);
+          if (!unitCostPaise && qty > 0) invMissingCost = true;
           lineCostSum += multiplyRatePaiseByQty(unitCostPaise, qty);
           hasLineCosts = true;
+        } else if ((it.baseQuantity ?? it.quantity ?? 0) > 0) {
+          invMissingCost = true;
         }
       }
       if (hasLineCosts) {
         totalCostOfGoodsPaise += lineCostSum;
       } else if ((inv as any).costOfGoodsPaise != null) {
         totalCostOfGoodsPaise += Number((inv as any).costOfGoodsPaise);
+      } else if (invNetRevP > 0) {
+        invMissingCost = true;
+      }
+      if (invMissingCost) {
+        incompleteCostCount += 1;
+        if ((inv as any).invoiceNumber) incompleteInvoiceNumbers.push((inv as any).invoiceNumber);
       }
     }
 
@@ -368,6 +398,14 @@ router.get('/profit', requireAnyAdmin, requireFinancialAccess, requirePermission
       totalCostOfGoodsPaise,
       grossProfitPaise,
       grossMarginPercent,
+      incompleteCostCount,
+      incompleteInvoiceNumbers: incompleteInvoiceNumbers.slice(0, 20),
+      completenessWarning:
+        incompleteCostCount > 0
+          ? `${incompleteCostCount} invoice(s) have missing/unconfirmed COGS batch snapshots; actual gross profit may change after purchase rate reconciliation.`
+          : null,
+      accountingBasisNote:
+        'Net Revenue excludes output GST. COGS reflects landed inventory cost (inclusive of capitalized freight/unloading). Credit recoveries, supplier payments, capital entries, loan principal, and internal transfers are excluded.',
     });
   } catch (err) {
     sendErpError(res, err, '[reports/profit]');
@@ -864,9 +902,10 @@ router.get(
         attendanceRows,
         farmers,
         suppliers,
+        registerTxs,
       ] = await Promise.all([
         Invoice.find({ createdAt: { $gte: range.start, $lte: range.end }, status: { $ne: 'cancelled' } })
-          .populate('items.productId', 'purchaseRatePaise landedCostPerUnitPaise')
+          .populate('items.productId', 'name purchaseRate purchaseRatePaise landedCostPerUnitPaise')
           .lean(),
         SaleReturn.find({ createdAt: { $gte: range.start, $lte: range.end }, refundStatus: { $ne: 'rejected' } }).lean(),
         Payment.find({ createdAt: { $gte: range.start, $lte: range.end } }).lean(),
@@ -877,14 +916,24 @@ router.get(
         }).lean(),
         ShopPayrollPayment.find({ dateKey: { $gte: range.fromStr, $lte: range.toStr } }).lean(),
         ShopAttendance.find({ dateKey: { $gte: range.fromStr, $lte: range.toStr } }).lean(),
-        ShopFarmer.find({ active: { $ne: false } }).select('currentOutstandingPaise creditBalance').lean(),
+        ShopFarmer.find({ isActive: { $ne: false } }).select('totalCredit totalCreditPaise currentOutstandingPaise creditBalance').lean(),
         Supplier.find({ isActive: { $ne: false } }).select('outstandingPayablePaise unallocatedAdvancePaise openPoCommitmentPaise').lean(),
+        mongoose.connection.readyState === 1 || Boolean((FinancialTransaction.find as any)?.mock)
+          ? FinancialTransaction.find({
+              transactionDateKey: { $gte: range.fromStr, $lte: range.toStr },
+              verificationStatus: 'POSTED',
+            })
+              .select('sourceModule direction amountPaise')
+              .lean()
+          : Promise.resolve([]),
       ]);
 
       let grossBilledSalesPaise = 0;
       let outputGstCollectedPaise = 0;
       let grossSalesPaise = 0;
       let cogsPaise = 0;
+      let incompleteCostCount = 0;
+      const incompleteInvoiceNumbers: string[] = [];
       for (const inv of invoices as any[]) {
         const invBilledP = Number(inv.totalAmountPaise ?? toPaise(inv.totalAmount || 0));
         const invGstP = Number(inv.gstTotalPaise ?? 0);
@@ -893,15 +942,28 @@ router.get(
         grossBilledSalesPaise += invBilledP;
         outputGstCollectedPaise += invGstP;
         grossSalesPaise += invNetP;
+        let invMissingCost = Boolean(inv.hasMissingCostBatches);
         for (const it of inv.items || []) {
           const prod = it.productId || {};
-          const unitCostP = prod.landedCostPerUnitPaise ?? prod.purchaseRatePaise ?? 0;
-          cogsPaise +=
-            it.costExclGstSnapshotPaise != null
-              ? Number(it.costExclGstSnapshotPaise)
-              : it.costSnapshotPaise != null
-                ? Number(it.costSnapshotPaise)
-                : multiplyRatePaiseByQty(unitCostP, Number(it.baseQuantity ?? it.quantity ?? 0));
+          const unitCostP = prod.landedCostPerUnitPaise ?? prod.purchaseRatePaise ?? toPaise(prod.purchaseRate || 0);
+          const qty = Number(it.baseQuantity ?? it.quantity ?? 0);
+          if (it.hasMissingCostSnapshot) invMissingCost = true;
+          if (it.costExclGstSnapshotPaise != null) {
+            const c = Number(it.costExclGstSnapshotPaise);
+            cogsPaise += c;
+            if (c <= 0 && qty > 0) invMissingCost = true;
+          } else if (it.costSnapshotPaise != null) {
+            const c = Number(it.costSnapshotPaise);
+            cogsPaise += c;
+            if (c <= 0 && qty > 0) invMissingCost = true;
+          } else {
+            if (!unitCostP && qty > 0) invMissingCost = true;
+            cogsPaise += multiplyRatePaiseByQty(unitCostP, qty);
+          }
+        }
+        if (invMissingCost) {
+          incompleteCostCount += 1;
+          if (inv.invoiceNumber) incompleteInvoiceNumbers.push(inv.invoiceNumber);
         }
       }
 
@@ -937,13 +999,34 @@ router.get(
         0
       );
       const outstandingFarmerCreditPaise = (farmers as any[]).reduce(
-        (s, f) => s + Number(f.currentOutstandingPaise ?? toPaise(f.creditBalance || 0)),
+        (s, f) => s + getFarmerOutstandingPaise(f),
         0
       );
       const outstandingSupplierPayablePaise = (suppliers as any[]).reduce(
         (s, sp) => s + Number(sp.outstandingPayablePaise ?? sp.currentBalancePaise ?? 0),
         0
       );
+
+      let creditRecoveriesExcludedPaise = 0;
+      let supplierPaymentsExcludedPaise = 0;
+      let procurementCapitalizedExcludedPaise = 0;
+      let loanPrincipalRepaymentsExcludedPaise = 0;
+      let loanReceiptsExcludedPaise = 0;
+      let capitalContributionsExcludedPaise = 0;
+      let capitalDrawingsExcludedPaise = 0;
+      let internalTransfersExcludedPaise = 0;
+
+      for (const tx of registerTxs as any[]) {
+        const amt = Number(tx.amountPaise || 0);
+        if (tx.sourceModule === 'FARMER_CREDIT_RECOVERY') creditRecoveriesExcludedPaise += amt;
+        else if (tx.sourceModule === 'SUPPLIER_PAYMENT' || tx.sourceModule === 'SUPPLIER_ADVANCE') supplierPaymentsExcludedPaise += amt;
+        else if (tx.sourceModule === 'PROCUREMENT_EXPENSE') procurementCapitalizedExcludedPaise += amt;
+        else if (tx.sourceModule === 'LOAN_REPAYMENT') loanPrincipalRepaymentsExcludedPaise += amt;
+        else if (tx.sourceModule === 'LOAN_RECEIPT') loanReceiptsExcludedPaise += amt;
+        else if (tx.sourceModule === 'CAPITAL_CONTRIBUTION') capitalContributionsExcludedPaise += amt;
+        else if (tx.sourceModule === 'CAPITAL_DRAWING') capitalDrawingsExcludedPaise += amt;
+        else if (tx.sourceModule === 'INTERNAL_TRANSFER' && tx.direction === 'MONEY_OUT') internalTransfersExcludedPaise += amt;
+      }
 
       let presentDays = 0;
       let absentDays = 0;
@@ -970,12 +1053,32 @@ router.get(
           grossMarginPercent: netRevenuePaise > 0 ? Math.round((grossProfitPaise / netRevenuePaise) * 10000) / 100 : 0,
           markupPercent: cogsPaise > 0 ? Math.round((grossProfitPaise / cogsPaise) * 10000) / 100 : 0,
           generalShopExpensesPaise: expenseReport.totalApprovedPaise,
+          paidGeneralShopExpensesPaise: expenseReport.totalPaidApprovedPaise ?? expenseReport.totalApprovedPaise,
+          unpaidGeneralShopExpensesPaise: expenseReport.totalUnpaidRecognizedPaise ?? 0,
           dayClosePettyExpensesPaise: expenseReport.dayClosePettyPaise,
           accruedStaffPayrollPaise: accruedPayrollPaise,
           totalOperatingExpensesPaise: operatingExpensesPaise,
           operatingProfitEstimatePaise,
           operatingMarginPercent:
             netRevenuePaise > 0 ? Math.round((operatingProfitEstimatePaise / netRevenuePaise) * 10000) / 100 : 0,
+        },
+        completeness: {
+          incompleteCostCount,
+          incompleteInvoiceNumbers: incompleteInvoiceNumbers.slice(0, 20),
+          warning:
+            incompleteCostCount > 0
+              ? `${incompleteCostCount} invoice(s) have incomplete or zero batch COGS snapshots; operating profit excludes missing batch costs.`
+              : null,
+        },
+        excludedNonPnlMovements: {
+          creditRecoveriesPaise: creditRecoveriesExcludedPaise,
+          supplierPaymentsAndAdvancesPaise: supplierPaymentsExcludedPaise,
+          capitalizedProcurementExpensesPaise: procurementCapitalizedExcludedPaise,
+          loanPrincipalRepaymentsPaise: loanPrincipalRepaymentsExcludedPaise,
+          loanReceiptsPaise: loanReceiptsExcludedPaise,
+          capitalContributionsPaise: capitalContributionsExcludedPaise,
+          capitalDrawingsPaise: capitalDrawingsExcludedPaise,
+          internalTransfersPaise: internalTransfersExcludedPaise,
         },
         expensesByCategory: expenseReport.byCategory,
         cashFlowAndBalances: {
@@ -1667,6 +1770,157 @@ router.get(
       res.json(report);
     } catch (err) {
       sendErpError(res, err, '[reports/discount-history]');
+    }
+  }
+);
+
+// ── Phase 5: Cash & Bank Books, Receipts & Payments, Canonical Outstanding & Closing Reports ─
+
+router.get(
+  '/cash-book',
+  requireAnyAdmin,
+  requireFinancialAccess,
+  requirePermission('finance:reports:view'),
+  async (req: any, res) => {
+    try {
+      const data = await buildAccountOrBookReport({
+        tenantId: req.user?.tenantId || 'shop',
+        accountTypes: ['CASH_COUNTER'],
+        from: req.query.from as string | undefined,
+        to: req.query.to as string | undefined,
+        bookTitle: 'Daily Cash Book',
+      });
+      res.json(data);
+    } catch (err) {
+      sendErpError(res, err, '[reports/cash-book]');
+    }
+  }
+);
+
+router.get(
+  '/bank-book',
+  requireAnyAdmin,
+  requireFinancialAccess,
+  requirePermission('finance:reports:view'),
+  async (req: any, res) => {
+    try {
+      const data = await buildAccountOrBookReport({
+        tenantId: req.user?.tenantId || 'shop',
+        accountTypes: ['BANK', 'UPI_CLEARING'],
+        accountId: req.query.accountId as string | undefined,
+        from: req.query.from as string | undefined,
+        to: req.query.to as string | undefined,
+        bookTitle: 'Bank & Settlement Book',
+      });
+      res.json(data);
+    } catch (err) {
+      sendErpError(res, err, '[reports/bank-book]');
+    }
+  }
+);
+
+router.get(
+  '/account-statement',
+  requireAnyAdmin,
+  requireFinancialAccess,
+  requirePermission('finance:reports:view'),
+  async (req: any, res) => {
+    try {
+      const data = await buildAccountOrBookReport({
+        tenantId: req.user?.tenantId || 'shop',
+        accountId: req.query.accountId as string | undefined,
+        from: req.query.from as string | undefined,
+        to: req.query.to as string | undefined,
+        bookTitle: 'Account-wise Transaction Statement',
+      });
+      res.json(data);
+    } catch (err) {
+      sendErpError(res, err, '[reports/account-statement]');
+    }
+  }
+);
+
+router.get(
+  '/receipts-payments',
+  requireAnyAdmin,
+  requireFinancialAccess,
+  requirePermission('finance:reports:view'),
+  async (req: any, res) => {
+    try {
+      const data = await buildReceiptsAndPaymentsReport({
+        tenantId: req.user?.tenantId || 'shop',
+        from: req.query.from as string | undefined,
+        to: req.query.to as string | undefined,
+      });
+      res.json(data);
+    } catch (err) {
+      sendErpError(res, err, '[reports/receipts-payments]');
+    }
+  }
+);
+
+router.get(
+  '/supplier-outstanding',
+  requireAnyAdmin,
+  requireFinancialAccess,
+  requireAnyPermission('purchases:rates:view', 'finance:reports:view'),
+  async (_req, res) => {
+    try {
+      const data = await buildCanonicalSupplierOutstandingReport();
+      res.json(data);
+    } catch (err) {
+      sendErpError(res, err, '[reports/supplier-outstanding]');
+    }
+  }
+);
+
+router.get(
+  '/farmer-outstanding',
+  requireAnyAdmin,
+  requirePermission('finance:reports:view'),
+  async (_req, res) => {
+    try {
+      const data = await buildCanonicalFarmerOutstandingReport();
+      res.json(data);
+    } catch (err) {
+      sendErpError(res, err, '[reports/farmer-outstanding]');
+    }
+  }
+);
+
+router.get(
+  '/operating-expenses',
+  requireAnyAdmin,
+  requireFinancialAccess,
+  requireAnyPermission('finance:reports:view', 'finance:expenses:manage'),
+  async (req, res) => {
+    try {
+      const data = await buildOperatingExpenseReportCanonical({
+        from: req.query.from as string | undefined,
+        to: req.query.to as string | undefined,
+        month: req.query.month as string | undefined,
+        categoryKey: req.query.categoryKey as string | undefined,
+      });
+      res.json(data);
+    } catch (err) {
+      sendErpError(res, err, '[reports/operating-expenses]');
+    }
+  }
+);
+
+router.get(
+  '/day-closings',
+  requireAnyAdmin,
+  requireAnyPermission('dayclose:approve', 'finance:reports:view'),
+  async (req, res) => {
+    try {
+      const data = await buildDayClosingsReport({
+        from: req.query.from as string | undefined,
+        to: req.query.to as string | undefined,
+      });
+      res.json(data);
+    } catch (err) {
+      sendErpError(res, err, '[reports/day-closings]');
     }
   }
 );

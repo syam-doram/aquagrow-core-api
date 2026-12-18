@@ -2,6 +2,24 @@
 // expenseNumber format: EXP-YYYYMMDD-XXXX
 import mongoose from 'mongoose';
 
+const GeneralExpensePaymentSchema = new mongoose.Schema(
+  {
+    paymentEntryId:       { type: String, required: true, trim: true },
+    amountPaise:          { type: Number, required: true, min: 1 },
+    amount:               { type: Number, required: true, min: 0.01 },
+    paymentMethod:        { type: String, enum: ['Cash', 'UPI', 'Bank', 'Cheque'], required: true },
+    financialAccountId:   { type: mongoose.Schema.Types.ObjectId, ref: 'FinancialAccount' },
+    financialAccountName: { type: String, trim: true },
+    referenceNumber:      { type: String, trim: true },
+    paidAt:               { type: Date, default: Date.now },
+    dateKey:              { type: String, trim: true },
+    paidBy:               { type: String, required: true },
+    notes:                { type: String, trim: true },
+    status:               { type: String, enum: ['POSTED', 'REVERSED'], default: 'POSTED' },
+  },
+  { _id: false }
+);
+
 const ExpenseAdjustmentEventSchema = new mongoose.Schema(
   {
     action:         { type: String, enum: ['approved', 'rejected', 'reversed', 'adjusted'], required: true },
@@ -27,8 +45,12 @@ const ShopGeneralExpenseSchema = new mongoose.Schema(
     amount:                { type: Number, required: true, min: 0.01 },
     paidAmountPaise:       { type: Number, default: 0, min: 0 },
     paidAmount:            { type: Number, default: 0, min: 0 },
+    balancePaise:          { type: Number, default: 0, min: 0 },
     paymentMethod:         { type: String, enum: ['Cash', 'UPI', 'Bank', 'Cheque'], default: 'Cash' },
     paymentStatus:         { type: String, enum: ['paid', 'partial', 'unpaid'], default: 'paid' },
+    financialAccountId:    { type: mongoose.Schema.Types.ObjectId, ref: 'FinancialAccount' },
+    financialAccountName:  { type: String, trim: true },
+    expensePayments:       [GeneralExpensePaymentSchema],
     paidTo:                { type: String, required: true, trim: true },
     receiptReference:      { type: String, trim: true },
     notes:                 { type: String, trim: true },

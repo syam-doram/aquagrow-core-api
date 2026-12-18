@@ -1143,6 +1143,7 @@ router.post(
         allowAdvanceOnExcess,
         amount,
         method,
+        financialAccountId,
         referenceNumber,
         chequeNumber,
         chequeDate,
@@ -1166,6 +1167,7 @@ router.post(
         allowAdvanceOnExcess,
         amount,
         method,
+        financialAccountId: canVerifyImmediate ? financialAccountId : undefined,
         referenceNumber,
         chequeNumber,
         chequeDate,
@@ -1253,6 +1255,7 @@ router.post(
         expenseDate,
         payableParty,
         paymentMethod,
+        financialAccountId,
         paymentStatus,
         paidAmount,
         referenceNumber,
@@ -1275,6 +1278,7 @@ router.post(
         expenseDate,
         payableParty,
         paymentMethod,
+        financialAccountId,
         paymentStatus,
         paidAmount,
         referenceNumber,
@@ -1300,13 +1304,15 @@ router.post(
   requirePermission('purchases:expenses'),
   async (req: any, res) => {
     try {
-      const { amount, method, referenceNumber, paidAt, notes, idempotencyKey } = req.body || {};
+      const { amount, method, financialAccountId, chequeCleared, referenceNumber, paidAt, notes, idempotencyKey } = req.body || {};
       const result = await recordPurchaseExpensePayment({
         tenantId: req.user.tenantId || 'shop',
         purchaseOrderId: req.params.id,
         expenseId: req.params.expId,
         amount,
         method: method || 'Cash',
+        financialAccountId,
+        chequeCleared: Boolean(chequeCleared),
         referenceNumber,
         paidAt,
         notes,

@@ -1138,7 +1138,7 @@ router.get('/:id/ledger', requirePermission('finance:ledger:view'), async (req, 
 // ── POST /:id/payments — record credit collection atomically ─────────────────
 router.post('/:id/payments', requirePermission('farmers:credit:manage'), async (req: any, res) => {
   try {
-    const { amount, amountPaise, method, allocations, notes, referenceInvoiceId, cultureId, idempotencyKey } = req.body;
+    const { amount, amountPaise, method, financialAccountId, allocations, notes, referenceInvoiceId, cultureId, idempotencyKey } = req.body;
     const result = await recordPaymentOrCreditCollection({
       tenantId: req.user.tenantId || 'shop',
       farmerId: req.params.id,
@@ -1147,6 +1147,7 @@ router.post('/:id/payments', requirePermission('farmers:credit:manage'), async (
       amount,
       amountPaise,
       method,
+      financialAccountId,
       allocations,
       notes,
       idempotencyKey: idempotencyKey || req.headers['idempotency-key'],
