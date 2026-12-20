@@ -1014,13 +1014,13 @@ const LedgerEntrySchema = new mongoose.Schema({
   farmerId: { type: String, index: true }, // ShopFarmer._id
   cultureId: { type: mongoose.Schema.Types.ObjectId, ref: 'ShopCulture', required: false, index: true },
   entryDate: { type: Date, default: Date.now },
-  type: { type: String, enum: ['Purchase', 'Sale', 'Payment', 'Discount', 'Harvest', 'Adjustment', 'Return', 'OpeningBalance'], required: true },
+  type: { type: String, enum: ['Purchase', 'Sale', 'Payment', 'Discount', 'Harvest', 'Adjustment', 'Return', 'ReturnReversal', 'OpeningBalance', 'CashAdvance', 'CashAdvanceReversal'], required: true },
   direction: { type: String, enum: ['DEBIT', 'CREDIT'], default: 'DEBIT' },
   amount: { type: Number, required: true, min: 0 },
   amountPaise: { type: Number, min: 0 },
   balanceAfter: { type: Number },
   balanceAfterPaise: { type: Number },
-  referenceType: { type: String, enum: ['Invoice', 'Payment', 'SaleReturn', 'PurchaseOrder', 'HarvestSettlement', 'DiscountNote', 'Adjustment', 'Other'] },
+  referenceType: { type: String, enum: ['Invoice', 'Payment', 'SaleReturn', 'PurchaseOrder', 'HarvestSettlement', 'DiscountNote', 'Adjustment', 'FarmerCashAdvance', 'Other'] },
   referenceId: { type: mongoose.Schema.Types.ObjectId },
   relatedId: { type: mongoose.Schema.Types.ObjectId }, // backwards-compatible link
   reason: { type: String },
@@ -1084,8 +1084,19 @@ const HarvestDraftSchema = new mongoose.Schema({
     enum: ['CREATED', 'IN_PROGRESS', 'SUBMITTED_FOR_REVIEW', 'CORRECTION_REQUIRED', 'APPROVED', 'CANCELLED'],
     index: true,
   },
-  farmerId: { type: String, required: true, index: true }, // ShopFarmer._id
+  farmerType: {
+    type: String,
+    enum: ['SHOP_FARMER', 'OUTSIDE_FARMER'],
+    default: 'SHOP_FARMER',
+    index: true,
+  },
+  farmerId: { type: String, required: false, index: true }, // ShopFarmer._id (optional for Outside Farmers)
   farmerName: { type: String },
+  externalFarmerId: { type: mongoose.Schema.Types.ObjectId, ref: 'ExternalHarvestCustomer', index: true },
+  externalFarmerCode: { type: String, trim: true, uppercase: true },
+  externalFarmerName: { type: String, trim: true },
+  externalFarmerMobile: { type: String, trim: true },
+  externalFarmerVillage: { type: String, trim: true },
   pondId: { type: String, required: false }, // Optional: pond-level tracking not mandatory in Shop ERP
   harvestLocation: { type: String, trim: true },
   species: { type: String, trim: true, default: 'Vannamei' },

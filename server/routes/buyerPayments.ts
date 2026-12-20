@@ -124,6 +124,7 @@ router.post('/', requirePermission('buyer_payments:create'), async (req: any, re
       receivingParty: req.body?.receivingParty,
       receivingAccountRef: req.body?.receivingAccountRef,
       farmerId: req.body?.farmerId,
+      externalFarmerId: req.body?.externalFarmerId,
       paymentDate: req.body?.paymentDate,
       amount: req.body?.amount,
       amountPaise: req.body?.amountPaise,

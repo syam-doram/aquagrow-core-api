@@ -44,6 +44,10 @@ import {
   receiveStockIntoBatch,
 } from '../services/inventoryService.js';
 import {
+  listQuarantinedInventory,
+  writeOffQuarantinedItem,
+} from '../services/saleReturnWorkflowService.js';
+import {
   buildDailyStockReport,
   buildEnhancedStockMovementsLedger,
   reviewPhysicalStockVerification,
@@ -735,5 +739,42 @@ router.get('/reconcile', requireAnyAdmin, requirePermission('dayclose:approve'),
     sendErpError(res, err, '[inventory reconcile GET]');
   }
 });
+
+// ── GET /quarantine & POST /quarantine/:id/write-off — Non-saleable return quarantine ─
+router.get('/quarantine', requirePermission('products:view'), async (req: any, res) => {
+  try {
+    const items = await listQuarantinedInventory({
+      status: req.query.status ? String(req.query.status) : undefined,
+      productId: req.query.productId ? String(req.query.productId) : undefined,
+      userRole: req.user?.role,
+    });
+    res.json(items);
+  } catch (err) {
+    sendErpError(res, err, '[inventory quarantine GET]');
+  }
+});
+
+router.post(
+  '/quarantine/:id/write-off',
+  requireAnyAdmin,
+  requireFinancialAccess,
+  requirePermission('inventory:quarantine:writeoff'),
+  async (req: any, res) => {
+    try {
+      const qDoc = await writeOffQuarantinedItem({
+        tenantId: req.user.tenantId || 'shop',
+        quarantineId: req.params.id,
+        disposalMethod: req.body?.disposalMethod || 'SPOILAGE_WRITEOFF',
+        notes: req.body?.notes || req.body?.reason,
+        actorId: req.user.id,
+        actorName: req.user.name || req.user.email || req.user.id,
+        actorRole: req.user.role,
+      });
+      res.status(200).json({ quarantine: qDoc });
+    } catch (err) {
+      sendErpError(res, err, '[inventory quarantine write-off POST]');
+    }
+  }
+);
 
 export default router;

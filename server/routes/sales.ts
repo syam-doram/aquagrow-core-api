@@ -9,8 +9,8 @@ import { CompanyMaster } from '../models/companyMaster.js';
 import { ShopFarmer } from '../models/shopFarmer.js';
 import { ShopCulture } from '../models/culture.js';
 import { WhatsAppService } from '../services/whatsappService.js';
-import { authenticate, requireAnyAdmin, requirePermission } from '../middleware/auth.js';
-import { serializeInvoice, serializeInvoices } from '../utils/serializer.js';
+import { authenticate, requireAnyAdmin, requireFinancialAccess, requirePermission } from '../middleware/auth.js';
+import { isFinancialAuthorized, serializeInvoice, serializeInvoices } from '../utils/serializer.js';
 import { fromPaise, toPaise } from '../utils/money.js';
 import {
   buildInvoicePrintContract,
@@ -19,6 +19,13 @@ import {
   createSaleReturn,
   recordPaymentOrCreditCollection,
 } from '../services/billingService.js';
+import {
+  createSaleReturnRequest,
+  inspectAndApproveSaleReturn,
+  listReturnEligibleInvoices,
+  rejectSaleReturnRequest,
+  reverseApprovedSaleReturn,
+} from '../services/saleReturnWorkflowService.js';
 import { previewBillingDraft } from '../services/discountService.js';
 import { generateInvoicePdfBuffer } from '../services/invoicePdfService.js';
 import { logAudit } from '../utils/auditLog.js';
@@ -373,28 +380,131 @@ router.get('/daily/:date', requirePermission('sales:view'), async (req: any, res
   }
 });
 
-// ── GET /returns & /returns/:returnId/credit-note — MUST precede /:id ─────────
-router.get('/returns', requirePermission('sales:view'), async (req, res) => {
+// ── GET /return-eligible, /returns & /returns/:returnId/credit-note — MUST precede /:id ─
+router.get('/return-eligible', requirePermission('sales:view'), async (req: any, res) => {
+  try {
+    const items = await listReturnEligibleInvoices({
+      farmerId: req.query.farmerId ? String(req.query.farmerId) : undefined,
+      cultureId: req.query.cultureId ? String(req.query.cultureId) : undefined,
+      invoiceId: req.query.invoiceId ? String(req.query.invoiceId) : undefined,
+      userRole: req.user?.role,
+    });
+    res.json(items);
+  } catch (err) {
+    sendErpError(res, err, '[sales/return-eligible GET]');
+  }
+});
+
+router.get('/returns', requirePermission('sales:view'), async (req: any, res) => {
   try {
     const filter: any = {};
     if (req.query.invoiceId) filter.invoiceId = req.query.invoiceId;
     if (req.query.farmerId) filter.farmerId = req.query.farmerId;
+    if (req.query.cultureId) filter.cultureId = req.query.cultureId;
+    if (req.query.approvalStatus) filter.approvalStatus = req.query.approvalStatus;
     const returns = await SaleReturn.find(filter)
-      .populate('invoiceId', 'invoiceNumber createdAt')
+      .populate('invoiceId', 'invoiceNumber createdAt billingMode paymentMode')
       .sort({ createdAt: -1 })
-      .limit(Math.min(500, Number(req.query.limit) || 100));
-    res.json(returns);
+      .limit(Math.min(500, Number(req.query.limit) || 100))
+      .lean();
+    const isFin = isFinancialAuthorized(req.user?.role);
+    const out = isFin
+      ? returns
+      : (returns as any[]).map((r) => ({
+          ...r,
+          items: (r.items || []).map((it: any) => {
+            const { unitCostSnapshotPaise, returnedCostPaise, ...rest } = it;
+            return rest;
+          }),
+        }));
+    res.json(out);
   } catch (err) {
     sendErpError(res, err, '[sales/returns GET]');
   }
 });
 
-router.get('/returns/:returnId/credit-note', requirePermission('sales:view'), async (req, res) => {
+router.post(
+  '/returns/:returnId/approve',
+  requireAnyAdmin,
+  requireFinancialAccess,
+  requirePermission('sales:return:approve'),
+  async (req: any, res) => {
+    try {
+      const { inspectedItems, refundMethod, financialAccountId, inspectionNotes } = req.body || {};
+      const result = await inspectAndApproveSaleReturn({
+        tenantId: req.user.tenantId || 'shop',
+        returnId: req.params.returnId,
+        inspectedItems,
+        refundMethod,
+        financialAccountId,
+        inspectionNotes,
+        actorId: req.user.id,
+        actorName: req.user.name || req.user.email || req.user.id,
+        actorRole: req.user.role,
+      });
+      res.status(200).json(result);
+    } catch (err) {
+      sendErpError(res, err, '[sales/returns approve POST]');
+    }
+  }
+);
+
+router.post(
+  '/returns/:returnId/reject',
+  requireAnyAdmin,
+  requireFinancialAccess,
+  requirePermission('sales:return:approve'),
+  async (req: any, res) => {
+    try {
+      const saleReturn = await rejectSaleReturnRequest({
+        tenantId: req.user.tenantId || 'shop',
+        returnId: req.params.returnId,
+        reason: req.body?.reason,
+        actorId: req.user.id,
+        actorRole: req.user.role,
+      });
+      res.status(200).json({ saleReturn });
+    } catch (err) {
+      sendErpError(res, err, '[sales/returns reject POST]');
+    }
+  }
+);
+
+router.post(
+  '/returns/:returnId/reverse',
+  requireAnyAdmin,
+  requireFinancialAccess,
+  requirePermission('sales:return:approve'),
+  async (req: any, res) => {
+    try {
+      const result = await reverseApprovedSaleReturn({
+        tenantId: req.user.tenantId || 'shop',
+        returnId: req.params.returnId,
+        reason: req.body?.reason,
+        actorId: req.user.id,
+        actorName: req.user.name || req.user.email || req.user.id,
+        actorRole: req.user.role,
+      });
+      res.status(200).json(result);
+    } catch (err) {
+      sendErpError(res, err, '[sales/returns reverse POST]');
+    }
+  }
+);
+
+router.get('/returns/:returnId/credit-note', requirePermission('sales:view'), async (req: any, res) => {
   try {
     const ret: any = await SaleReturn.findById(req.params.returnId)
       .populate('invoiceId', 'invoiceNumber createdAt totalAmountPaise')
       .lean();
     if (!ret) return res.status(404).json({ error: 'Sales return not found' });
+    const isFin = isFinancialAuthorized(req.user?.role);
+    const items = isFin
+      ? ret.items
+      : (ret.items || []).map((it: any) => {
+          const { unitCostSnapshotPaise, returnedCostPaise, ...rest } = it;
+          return rest;
+        });
     res.json({
       documentType: 'SALES_RETURN_CREDIT_NOTE',
       generatedAt: new Date().toISOString(),
@@ -403,12 +513,17 @@ router.get('/returns/:returnId/credit-note', requirePermission('sales:view'), as
       invoiceNumber: ret.invoiceId?.invoiceNumber,
       farmerId: ret.farmerId,
       refundMethod: ret.refundMethod,
+      approvalStatus: ret.approvalStatus || 'APPROVED',
       refundStatus: ret.refundStatus || 'processed',
+      settlementHandling: ret.settlementHandling,
+      excessRefundPaise: ret.excessRefundPaise ?? 0,
+      cultureCompletedAtReturn: Boolean(ret.cultureCompletedAtReturn),
+      returnDate: ret.returnDate || ret.createdAt,
       subtotalRefundPaise: ret.subtotalRefundPaise ?? ret.totalRefundPaise,
       gstAdjustmentPaise: ret.gstAdjustmentPaise ?? 0,
       totalRefundPaise: ret.totalRefundPaise,
       totalRefund: ret.totalRefund,
-      items: ret.items,
+      items,
       reason: ret.reason,
       createdAt: ret.createdAt,
     });
@@ -719,6 +834,28 @@ router.post('/:id/payments', requirePermission('sales:create'), async (req: any,
     res.status(result._idempotent ? 200 : 201).json(result);
   } catch (err) {
     sendErpError(res, err, '[sales payments POST]');
+  }
+});
+
+// ── POST /:id/return-requests — Stage 1 Staff return request (PENDING_APPROVAL) ─
+router.post('/:id/return-requests', requirePermission('sales:return:request'), async (req: any, res) => {
+  try {
+    const { items, refundMethod, returnDate, reason, idempotencyKey } = req.body || {};
+    const { saleReturn, _idempotent } = await createSaleReturnRequest({
+      tenantId: req.user.tenantId || 'shop',
+      invoiceId: req.params.id,
+      items,
+      refundMethod,
+      returnDate,
+      reason,
+      idempotencyKey: idempotencyKey || req.headers['idempotency-key'],
+      actorId: req.user.id,
+      actorName: req.user.name || req.user.email || req.user.id,
+      actorRole: req.user.role,
+    });
+    res.status(_idempotent ? 200 : 201).json({ saleReturn, _idempotent });
+  } catch (err) {
+    sendErpError(res, err, '[sales return-requests POST]');
   }
 });
 

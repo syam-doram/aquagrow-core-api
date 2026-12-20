@@ -63,13 +63,11 @@ function hasNonEmptyBankInput(bank: any): boolean {
 // ── GET /check-duplicates — live duplicate detection (MUST precede /:id) ──────
 router.get('/check-duplicates', requireAnyAdmin, requirePermission('buyers:view'), async (req: any, res) => {
   try {
-    const tenantId = req.user?.tenantId || 'shop';
     const normPrimary = normalizeBuyerPhone(req.query.mobileNumber);
     const normAlt = normalizeBuyerPhone(req.query.alternateMobileNumber);
     const gstin = req.query.gstin ? String(req.query.gstin).trim().toUpperCase() : undefined;
 
     const result = await detectBuyerDuplicates({
-      tenantId,
       excludeId: req.query.excludeId ? String(req.query.excludeId) : undefined,
       buyerName: req.query.buyerName ? String(req.query.buyerName) : undefined,
       companyName: req.query.companyName ? String(req.query.companyName) : undefined,
@@ -91,10 +89,10 @@ router.get('/check-duplicates', requireAnyAdmin, requirePermission('buyers:view'
 });
 
 // ── GET / — list buyers with search, filters, summary KPIs & pagination ───────
+// Shared shop master: query across canonical Shop ERP buyers regardless of staff branch tenantId.
 router.get('/', requirePermission('buyers:view'), async (req: any, res) => {
   try {
-    const tenantId = req.user?.tenantId || 'shop';
-    const filter: any = { tenantId };
+    const filter: any = {};
 
     if (req.query.isActive === 'true') filter.isActive = true;
     else if (req.query.isActive === 'false') filter.isActive = false;
@@ -123,7 +121,7 @@ router.get('/', requirePermission('buyers:view'), async (req: any, res) => {
     }
 
     const page = Math.max(1, Number(req.query.page) || 1);
-    const limit = Math.min(200, Math.max(1, Number(req.query.limit) || 25));
+    const limit = Math.min(500, Math.max(1, Number(req.query.limit) || 25));
 
     const [buyers, filteredTotal, totalBuyers, activeBuyers, inactiveBuyers] = await Promise.all([
       Buyer.find(filter)
@@ -131,9 +129,9 @@ router.get('/', requirePermission('buyers:view'), async (req: any, res) => {
         .skip((page - 1) * limit)
         .limit(limit),
       Buyer.countDocuments(filter),
-      Buyer.countDocuments({ tenantId }),
-      Buyer.countDocuments({ tenantId, isActive: true }),
-      Buyer.countDocuments({ tenantId, isActive: false }),
+      Buyer.countDocuments({}),
+      Buyer.countDocuments({ isActive: true }),
+      Buyer.countDocuments({ isActive: false }),
     ]);
 
     const allowFinance = canManageBuyerFinance(req);
@@ -416,7 +414,7 @@ router.post('/', requireAnyAdmin, requirePermission('buyers:create'), async (req
           }))
       : [];
 
-    const buyerCode = await allocateUniqueBuyerCode(tenantId);
+    const buyerCode = await allocateUniqueBuyerCode('shop');
 
     const created = await Buyer.create({
       tenantId,

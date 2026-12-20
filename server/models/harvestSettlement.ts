@@ -17,8 +17,14 @@ const HarvestSettlementSchema = new mongoose.Schema(
     settlementNumber:               { type: String, required: true, unique: true }, // HARV-YYYYMMDD-XXXX
     settlementType:                 { type: String, enum: ['partial', 'final'], default: 'partial' },
     shopAuthorizedToHandleProceeds: { type: Boolean, default: true },
-    farmerId:                       { type: mongoose.Schema.Types.ObjectId, ref: 'ShopFarmer', required: true, index: true },
+    farmerType:                     { type: String, enum: ['SHOP_FARMER', 'OUTSIDE_FARMER'], default: 'SHOP_FARMER', index: true },
+    farmerId:                       { type: mongoose.Schema.Types.ObjectId, ref: 'ShopFarmer', required: false, index: true },
     farmerName:                     { type: String, required: true, trim: true },
+    externalFarmerId:               { type: mongoose.Schema.Types.ObjectId, ref: 'ExternalHarvestCustomer', index: true },
+    externalFarmerCode:             { type: String, trim: true, uppercase: true },
+    externalFarmerName:             { type: String, trim: true },
+    externalFarmerMobile:           { type: String, trim: true },
+    externalFarmerVillage:          { type: String, trim: true },
     cultureId:                      { type: mongoose.Schema.Types.ObjectId, ref: 'ShopCulture', index: true },
     harvestDraftId:                 { type: mongoose.Schema.Types.ObjectId, ref: 'HarvestDraft', unique: true, sparse: true },
     operationalStatus:              {
@@ -105,6 +111,7 @@ const HarvestSettlementSchema = new mongoose.Schema(
     settlementPaymentStatus:        { type: String, enum: ['pending', 'partial', 'paid', 'credit_adjusted'], default: 'paid' },
     verifiedPaidToKakatiyaPaise:    { type: Number, min: 0, default: 0 },
     verifiedPaidDirectToFarmerPaise:{ type: Number, min: 0, default: 0 },
+    verifiedKakatiyaPayoutPaise:    { type: Number, min: 0, default: 0 },
     verifiedCommissionPaidPaise:    { type: Number, min: 0, default: 0 },
     verifiedRecoveryEarmarkedPaise: { type: Number, min: 0, default: 0 },
     verifiedTotalPaidPaise:         { type: Number, min: 0, default: 0 },

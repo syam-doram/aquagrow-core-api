@@ -645,7 +645,13 @@ async function resolveAndValidateAllocations(params: {
       ...(draft?._id ? { harvestDraftId: draft._id } : {}),
       harvestReference: harvRef,
       buyerAllocationId: buyerAlloc.allocationId,
-      farmerId: new mongoose.Types.ObjectId(String(canonical.farmerId?._id || canonical.farmerId)),
+      ...(canonical.farmerId ? { farmerId: new mongoose.Types.ObjectId(String(canonical.farmerId?._id || canonical.farmerId)) } : {}),
+      ...(canonical.externalFarmerId
+        ? {
+            externalFarmerId: new mongoose.Types.ObjectId(String(canonical.externalFarmerId?._id || canonical.externalFarmerId)),
+            externalFarmerName: canonical.externalFarmerName || canonical.farmerName,
+          }
+        : {}),
       ...(canonical.cultureId ? { cultureId: new mongoose.Types.ObjectId(String(canonical.cultureId?._id || canonical.cultureId)) } : {}),
       purpose,
       allocatedAmountPaise: amtPaise,
@@ -680,6 +686,7 @@ export async function recordBuyerPayment(params: {
   receivingParty: BuyerPaymentReceivingParty;
   receivingAccountRef?: string;
   farmerId?: string;
+  externalFarmerId?: string;
   paymentDate?: string | Date;
   amount?: number;
   amountPaise?: number;
@@ -781,6 +788,21 @@ export async function recordBuyerPayment(params: {
       session,
     });
 
+    const resolvedExtIds = [...new Set(reqAllocsRes.items.map((it: any) => (it.externalFarmerId ? String(it.externalFarmerId) : '')).filter(Boolean))];
+    const resolvedFarmerIds = [...new Set(reqAllocsRes.items.map((it: any) => (it.farmerId ? String(it.farmerId) : '')).filter(Boolean))];
+    const topFarmerId =
+      params.farmerId && mongoose.Types.ObjectId.isValid(params.farmerId)
+        ? params.farmerId
+        : resolvedFarmerIds.length === 1
+          ? resolvedFarmerIds[0]
+          : undefined;
+    const topExternalFarmerId =
+      params.externalFarmerId && mongoose.Types.ObjectId.isValid(params.externalFarmerId)
+        ? params.externalFarmerId
+        : resolvedExtIds.length === 1
+          ? resolvedExtIds[0]
+          : undefined;
+
     const proof = params.proofEvidence || {};
     const proofType = VALID_PROOF_TYPES.has(String(proof.proofType || '').toUpperCase())
       ? String(proof.proofType).toUpperCase()
@@ -811,7 +833,8 @@ export async function recordBuyerPayment(params: {
       ...(maskedPayerAcct ? { payerAccountRef: maskedPayerAcct } : {}),
       receivingParty,
       ...(cleanText(params.receivingAccountRef) ? { receivingAccountRef: cleanText(params.receivingAccountRef) } : {}),
-      ...(params.farmerId && mongoose.Types.ObjectId.isValid(params.farmerId) ? { farmerId: params.farmerId } : {}),
+      ...(topFarmerId ? { farmerId: topFarmerId } : {}),
+      ...(topExternalFarmerId ? { externalFarmerId: topExternalFarmerId } : {}),
       paymentDate: Number.isNaN(payDate.getTime()) ? new Date() : payDate,
       amountPaise,
       amount: fromPaise(amountPaise),
@@ -1460,9 +1483,13 @@ export async function listBuyerPaymentReceivables(params: {
         settlementType: s.settlementType || 'partial',
         harvestDate: s.actualHarvestDate || s.harvestDate,
         cultureStatus: cObj?.status,
-        farmerId: fObj?._id ? String(fObj._id) : String(s.farmerId),
-        farmerName: fObj?.name || s.farmerName,
-        farmerCode: fObj?.farmerCode,
+        farmerType: s.farmerType || (fObj || s.farmerId ? 'SHOP_FARMER' : 'OUTSIDE_FARMER'),
+        farmerId: fObj?._id ? String(fObj._id) : s.farmerId ? String(s.farmerId) : undefined,
+        farmerName: fObj?.name || s.externalFarmerName || s.farmerName,
+        farmerCode: fObj?.farmerCode || s.externalFarmerCode,
+        ...(s.externalFarmerId ? { externalFarmerId: String(s.externalFarmerId) } : {}),
+        ...(s.externalFarmerMobile ? { externalFarmerMobile: s.externalFarmerMobile } : {}),
+        ...(s.externalFarmerVillage ? { externalFarmerVillage: s.externalFarmerVillage } : {}),
         cultureId: cObj?._id ? String(cObj._id) : s.cultureId ? String(s.cultureId) : undefined,
         cultureCode: cObj?.cultureId,
         buyerAllocationId: a.allocationId,

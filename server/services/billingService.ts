@@ -38,7 +38,7 @@ import {
   requireShopFarmer,
   validateFarmerCreditEligibility,
 } from './farmerCreditService.js';
-import { nextSequenceNumber } from './sequenceService.js';
+import { nextSequenceNumber, getIstDateKey } from './sequenceService.js';
 import { ErpError } from './erpErrors.js';
 import { postFinancialTransaction } from './cashBankService.js';
 
@@ -1246,7 +1246,11 @@ export async function createSaleReturn(params: {
     }
 
     // Track prior returned qty per productId to block duplicate over-returns
-    const priorReturns: any[] = await SaleReturn.find({ invoiceId: invoice._id }).session(session);
+    const priorReturns: any[] = await SaleReturn.find({
+      invoiceId: invoice._id,
+      approvalStatus: { $nin: ['REJECTED', 'REVERSED'] },
+      refundStatus: { $ne: 'rejected' },
+    }).session(session);
     const alreadyReturnedByProduct = new Map<string, number>();
     const alreadyReturnedAmountsByProduct = new Map<string, { taxablePaise: number; gstPaise: number; totalPaise: number }>();
     for (const pr of priorReturns) {
@@ -1349,11 +1353,13 @@ export async function createSaleReturn(params: {
       totalRefundPaise += effectiveLinePricing.totalPaise;
 
       const rawCondition = item.condition === 'expired' ? 'expired' : item.condition === 'damaged' ? 'damaged' : 'resalable';
+      const conditionGrade =
+        rawCondition === 'resalable' ? 'SEALED_SALEABLE' : rawCondition === 'expired' ? 'EXPIRED' : 'DAMAGED';
       const stockCondition: 'resalable' | 'damaged' = rawCondition === 'resalable' ? 'resalable' : 'damaged';
       const baseFactor = invItem.baseQuantity && invItem.quantity ? invItem.baseQuantity / invItem.quantity : 1;
       const baseReturnQty = Math.round(qty * baseFactor * 1_000_000) / 1_000_000;
 
-      await restoreStockToBatches({
+      const restored = await restoreStockToBatches({
         tenantId,
         productId: invItem.productId,
         quantityBase: baseReturnQty,
@@ -1367,6 +1373,13 @@ export async function createSaleReturn(params: {
         notes: `Return ${returnNumber} (${rawCondition})`,
         session,
       });
+
+      const invCostOrigP = Number(invItem.costExclGstSnapshotPaise ?? invItem.costSnapshotPaise ?? 0);
+      const returnedCostPaise =
+        invCostOrigP > 0 && invQty > 0
+          ? divideBigIntHalfAway(BigInt(invCostOrigP) * BigInt(Math.round(qty * 1_000_000)), BigInt(Math.max(1, Math.round(invQty * 1_000_000))))
+          : 0;
+      const firstRestored = (restored as any)?.restoredSlices?.[0];
 
       alreadyReturnedByProduct.set(String(invItem.productId), previouslyReturned + qty);
 
@@ -1385,13 +1398,22 @@ export async function createSaleReturn(params: {
         refundAmount: fromPaise(effectiveLinePricing.totalPaise),
         refundAmountPaise: effectiveLinePricing.totalPaise,
         batchId: item.batchId || invItem.batchId,
+        ...(firstRestored?.batchId ? { returnedBatchId: firstRestored.batchId } : {}),
+        ...(firstRestored?.batchNumber || invItem.batchNumber ? { batchNumber: firstRestored?.batchNumber || invItem.batchNumber } : {}),
         condition: rawCondition,
+        conditionGrade,
+        stockDisposition: stockCondition === 'resalable' ? 'RESTOCK_ORIGINAL_BATCH' : 'QUARANTINED_NON_SALEABLE',
+        returnedCostPaise,
       });
     }
 
     const isWalkInInv = invoice.customerType === 'walk_in' || invoice.farmerId === 'WALK_IN';
     const farmer: any = !isWalkInInv ? await ShopFarmer.findById(invoice.farmerId).session(session) : null;
     let nextBalancePaise = farmer ? getFarmerOutstandingPaise(farmer) : 0;
+
+    const prevBalanceForExcess = farmer ? getFarmerOutstandingPaise(farmer) : 0;
+    const excessRefundPaise = refundMethod === 'Credit Adjustment' && farmer ? Math.max(0, totalRefundPaise - prevBalanceForExcess) : 0;
+    let completedCultureRet = false;
 
     if (refundMethod === 'Credit Adjustment' && farmer) {
       nextBalancePaise = Math.max(0, nextBalancePaise - totalRefundPaise);
@@ -1413,6 +1435,12 @@ export async function createSaleReturn(params: {
       const culture: any = await ShopCulture.findById(invoice.cultureId).session(session);
       if (culture) {
         culture.totalReturnsPaise = (culture.totalReturnsPaise ?? 0) + totalRefundPaise;
+        culture.lastReturnAdjustedAt = new Date();
+        if (culture.status !== 'active') {
+          completedCultureRet = true;
+          culture.statementRevision = Number(culture.statementRevision || 0) + 1;
+          culture.lastStatementRevisionAt = new Date();
+        }
         await culture.save({ session });
       }
     }
@@ -1461,7 +1489,22 @@ export async function createSaleReturn(params: {
           totalRefundPaise,
           refundMethod,
           ...(financialAccountId ? { financialAccountId } : {}),
+          returnDate: new Date(),
+          dateKey: getIstDateKey(),
+          approvalStatus: 'APPROVED',
           refundStatus: 'processed',
+          excessRefundPaise,
+          cultureCompletedAtReturn: completedCultureRet,
+          settlementHandling:
+            refundMethod === 'Credit Adjustment'
+              ? excessRefundPaise > 0
+                ? 'POST_RECOVERY_EXCESS_PAYABLE'
+                : 'REDUCE_CULTURE_DEBT'
+              : refundMethod === 'Cash'
+                ? 'CASH_REFUND'
+                : refundMethod === 'UPI'
+                  ? 'UPI_REFUND'
+                  : 'BANK_REFUND',
           approvedBy: approvedBy || createdBy,
           approvedAt: new Date(),
           reason,

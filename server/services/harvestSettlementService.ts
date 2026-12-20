@@ -9,6 +9,7 @@ import { fromPaise, multiplyRatePaiseByQty, toPaise, toPaiseOptional } from '../
 import { withTransaction } from '../utils/transaction.js';
 import { logAudit } from '../utils/auditLog.js';
 import { getFarmerOutstandingPaise, requireShopFarmer } from './farmerCreditService.js';
+import { resolveOrRegisterExternalHarvestCustomer } from './externalHarvestCustomerService.js';
 import { nextSequenceNumber } from './sequenceService.js';
 import { ErpError } from './erpErrors.js';
 
@@ -18,8 +19,14 @@ export type BuyerSource = 'registered_master' | 'external_farmer_buyer' | 'legac
 
 export interface CreateHarvestSettlementParams {
   tenantId?: string;
-  farmerId: string;
+  farmerType?: 'SHOP_FARMER' | 'OUTSIDE_FARMER';
+  farmerId?: string;
   cultureId?: string;
+  allowWithoutCulture?: boolean;
+  externalFarmerId?: string;
+  externalFarmerName?: string;
+  externalFarmerMobile?: string;
+  externalFarmerVillage?: string;
   harvestDraftId?: string;
   settlementType?: 'partial' | 'final';
   harvestArrangementType?: HarvestArrangementType;
@@ -410,12 +417,17 @@ export async function createHarvestSettlement(params: CreateHarvestSettlementPar
     ? params.shopAuthorizedToHandleProceeds === true
     : params.shopAuthorizedToHandleProceeds !== false;
 
-  if (!params.farmerId || !params.weightKg || Number(params.weightKg) <= 0) {
-    throw new ErpError(400, 'INVALID_SETTLEMENT', 'farmerId and positive weightKg are required.');
-  }
+  const requestedFarmerType: 'SHOP_FARMER' | 'OUTSIDE_FARMER' =
+    params.farmerType === 'OUTSIDE_FARMER' ||
+    (!params.farmerId && Boolean(params.externalFarmerId || cleanOptionalText(params.externalFarmerName)))
+      ? 'OUTSIDE_FARMER'
+      : 'SHOP_FARMER';
 
-  if (params.requireCultureId && !params.cultureId) {
-    throw new ErpError(400, 'CULTURE_REQUIRED', 'Every new harvest must link to a valid farmer culture cycle.');
+  if (!params.weightKg || Number(params.weightKg) <= 0) {
+    throw new ErpError(400, 'INVALID_SETTLEMENT', 'Positive weightKg is required.');
+  }
+  if (requestedFarmerType === 'SHOP_FARMER' && !params.farmerId) {
+    throw new ErpError(400, 'INVALID_SETTLEMENT', 'farmerId and positive weightKg are required.');
   }
 
   if (arrangementType === 'KAKATIYA_ARRANGED' && !params.buyerId) {
@@ -468,24 +480,71 @@ export async function createHarvestSettlement(params: CreateHarvestSettlementPar
       if (existing) return { settlement: existing, _idempotent: true };
     }
 
-    const farmer = await requireShopFarmer(params.farmerId, session);
-
+    let farmer: any = null;
+    let outsideCustomer: any = null;
     let culture: any = null;
-    if (params.cultureId) {
-      if (!mongoose.Types.ObjectId.isValid(params.cultureId)) {
-        throw new ErpError(400, 'INVALID_CULTURE_ID', 'Invalid cultureId format.');
-      }
-      culture = await ShopCulture.findById(params.cultureId).session(session);
-      if (!culture) throw new ErpError(404, 'CULTURE_NOT_FOUND', 'Shop culture cycle not found.');
-      if (String(culture.farmerId) !== String(farmer._id)) {
-        throw new ErpError(400, 'CULTURE_FARMER_MISMATCH', 'Culture cycle does not belong to selected farmer.');
-      }
-      if (['closed', 'completed', 'cancelled'].includes(culture.status)) {
+
+    if (requestedFarmerType === 'OUTSIDE_FARMER') {
+      const extRes = await resolveOrRegisterExternalHarvestCustomer({
+        tenantId,
+        externalFarmerId: params.externalFarmerId,
+        name: params.externalFarmerName,
+        mobileNumber: params.externalFarmerMobile,
+        village: params.externalFarmerVillage,
+        notes: params.notes,
+        actorId: params.createdBy,
+        actorName: params.createdByName,
+        session,
+      });
+      outsideCustomer = extRes.customer;
+      farmer = extRes.linkedShopFarmer;
+      if (!farmer && params.paymentArrangement === 'CREDIT_RECOVERY_ONLY') {
         throw new ErpError(
-          409,
-          'CULTURE_CLOSED',
-          `Culture cycle ${culture.cultureId} is ${culture.status} and cannot accept new harvest entries. Existing drafts/settlements can still be reviewed or corrected.`
+          400,
+          'OUTSIDE_FARMER_NO_CREDIT_RECOVERY',
+          'Credit recovery arrangement is not applicable for outside farmer harvests without a shop credit account.'
         );
+      }
+      if (farmer && params.cultureId) {
+        if (!mongoose.Types.ObjectId.isValid(params.cultureId)) {
+          throw new ErpError(400, 'INVALID_CULTURE_ID', 'Invalid cultureId format.');
+        }
+        culture = await ShopCulture.findById(params.cultureId).session(session);
+        if (!culture || String(culture.farmerId) !== String(farmer._id)) {
+          throw new ErpError(400, 'CULTURE_FARMER_MISMATCH', 'Culture cycle does not belong to selected farmer.');
+        }
+      }
+    } else {
+      farmer = await requireShopFarmer(params.farmerId!, session);
+
+      if (params.cultureId) {
+        if (!mongoose.Types.ObjectId.isValid(params.cultureId)) {
+          throw new ErpError(400, 'INVALID_CULTURE_ID', 'Invalid cultureId format.');
+        }
+        culture = await ShopCulture.findById(params.cultureId).session(session);
+        if (!culture) throw new ErpError(404, 'CULTURE_NOT_FOUND', 'Shop culture cycle not found.');
+        if (String(culture.farmerId) !== String(farmer._id)) {
+          throw new ErpError(400, 'CULTURE_FARMER_MISMATCH', 'Culture cycle does not belong to selected farmer.');
+        }
+        if (['closed', 'completed', 'cancelled'].includes(culture.status)) {
+          throw new ErpError(
+            409,
+            'CULTURE_CLOSED',
+            `Culture cycle ${culture.cultureId} is ${culture.status} and cannot accept new harvest entries. Existing drafts/settlements can still be reviewed or corrected.`
+          );
+        }
+      } else if (params.requireCultureId) {
+        if (!params.allowWithoutCulture) {
+          throw new ErpError(400, 'CULTURE_REQUIRED', 'Every new harvest must link to a valid farmer culture cycle.');
+        }
+        const activeCultures =
+          mongoose.connection.readyState === 1 || (ShopCulture.find as any)?.mock
+            ? await ShopCulture.find({ farmerId: farmer._id, status: 'active' }).select('_id').session(session).lean()
+            : [];
+        const hasCreditOrCulture = activeCultures.length > 0 || farmer.creditStatus === 'approved' || getFarmerOutstandingPaise(farmer) > 0;
+        if (hasCreditOrCulture) {
+          throw new ErpError(400, 'CULTURE_REQUIRED', 'Every new harvest must link to a valid farmer culture cycle.');
+        }
       }
     }
 
@@ -510,20 +569,25 @@ export async function createHarvestSettlement(params: CreateHarvestSettlementPar
     }
 
     const grossValuePaise = multiplyRatePaiseByQty(ratePerKgPaise, Number(params.weightKg));
-    const currentFarmerCreditPaise = getFarmerOutstandingPaise(farmer);
+    const currentFarmerCreditPaise = farmer ? getFarmerOutstandingPaise(farmer) : 0;
 
     // Compute informational category breakdown, previous repayments, and approved returns (never double-counted!)
-    const scopeFilter: any = { farmerId: String(farmer._id) };
-    if (culture) scopeFilter.cultureId = culture._id;
+    let scopeInvoices: any[] = [];
+    let scopePayments: any[] = [];
+    let scopeReturns: any[] = [];
+    if (farmer) {
+      const scopeFilter: any = { farmerId: String(farmer._id) };
+      if (culture) scopeFilter.cultureId = culture._id;
 
-    const [scopeInvoices, scopePayments, scopeReturns] = await Promise.all([
-      Invoice.find({ ...scopeFilter, status: { $ne: 'cancelled' } })
-        .populate('items.productId', 'category')
-        .session(session)
-        .lean(),
-      Payment.find(scopeFilter).session(session).lean(),
-      SaleReturn.find(scopeFilter).session(session).lean(),
-    ]);
+      [scopeInvoices, scopePayments, scopeReturns] = await Promise.all([
+        Invoice.find({ ...scopeFilter, status: { $ne: 'cancelled' } })
+          .populate('items.productId', 'category')
+          .session(session)
+          .lean(),
+        Payment.find(scopeFilter).session(session).lean(),
+        SaleReturn.find(scopeFilter).session(session).lean(),
+      ]);
+    }
 
     let medicineTotalPaise = 0;
     let feedTotalPaise = 0;
@@ -657,8 +721,17 @@ export async function createHarvestSettlement(params: CreateHarvestSettlementPar
               }
             : {}),
           shopAuthorizedToHandleProceeds: shopAuthorized,
-          farmerId: farmer._id,
-          farmerName: farmer.name,
+          farmerType: farmer ? 'SHOP_FARMER' : 'OUTSIDE_FARMER',
+          ...(farmer ? { farmerId: farmer._id, farmerName: farmer.name } : { farmerName: outsideCustomer?.name || 'Outside Farmer' }),
+          ...(outsideCustomer
+            ? {
+                externalFarmerId: outsideCustomer._id,
+                externalFarmerCode: outsideCustomer.customerCode,
+                externalFarmerName: outsideCustomer.name,
+                externalFarmerMobile: outsideCustomer.mobileNumber,
+                externalFarmerVillage: outsideCustomer.village,
+              }
+            : {}),
           cultureId: culture?._id,
           harvestDraftId: draft?._id,
           pondId: params.pondId || draft?.pondId || culture?.pondId,
@@ -794,10 +867,11 @@ export async function recalculateHarvestDraft(params: RecalculateHarvestDraftPar
     }
 
     const before = settlement.toObject();
-    const farmer = await requireShopFarmer(params.farmerId || String(settlement.farmerId), session);
+    const isOutsideOnly = settlement.farmerType === 'OUTSIDE_FARMER' && !settlement.farmerId;
+    const farmer = !isOutsideOnly && settlement.farmerId ? await requireShopFarmer(params.farmerId || String(settlement.farmerId), session) : null;
     const nextCultureId = params.cultureId !== undefined ? params.cultureId : settlement.cultureId;
     let culture: any = null;
-    if (nextCultureId) {
+    if (nextCultureId && farmer) {
       if (!mongoose.Types.ObjectId.isValid(String(nextCultureId))) {
         throw new ErpError(400, 'INVALID_CULTURE_ID', 'Invalid cultureId format.');
       }
@@ -878,7 +952,7 @@ export async function recalculateHarvestDraft(params: RecalculateHarvestDraftPar
       : undefined;
 
     const grossValuePaise = multiplyRatePaiseByQty(ratePerKgPaise, nextWeightKg);
-    const currentFarmerCreditPaise = getFarmerOutstandingPaise(farmer);
+    const currentFarmerCreditPaise = farmer ? getFarmerOutstandingPaise(farmer) : 0;
 
     const normalizedExpenses =
       params.authorizedExpenses !== undefined
@@ -964,8 +1038,12 @@ export async function recalculateHarvestDraft(params: RecalculateHarvestDraftPar
     if (params.shopAuthorizedToHandleProceeds !== undefined) {
       settlement.shopAuthorizedToHandleProceeds = Boolean(params.shopAuthorizedToHandleProceeds);
     }
-    settlement.farmerId = farmer._id;
-    settlement.farmerName = farmer.name;
+    if (farmer) {
+      settlement.farmerId = farmer._id;
+      settlement.farmerName = farmer.name;
+    } else {
+      settlement.farmerName = settlement.externalFarmerName || settlement.farmerName || 'Outside Farmer';
+    }
     if (culture) settlement.cultureId = culture._id;
     if (params.harvestDate) settlement.harvestDate = new Date(params.harvestDate);
     if (params.species !== undefined) settlement.species = params.species;
@@ -1178,6 +1256,13 @@ export async function approveAndSettleHarvest(params: {
     }
 
     const before = settlement.toObject();
+    if (!settlement.farmerId) {
+      throw new ErpError(
+        409,
+        'OUTSIDE_FARMER_NO_CREDIT_SETTLEMENT',
+        'Outside farmer harvests have no Shop Farmer credit ledger; record buyer payments and direct payouts instead.'
+      );
+    }
     const farmer = await requireShopFarmer(String(settlement.farmerId), session);
     const culture = settlement.cultureId ? await ShopCulture.findById(settlement.cultureId).session(session) : null;
     const draft = settlement.harvestDraftId ? await HarvestDraft.findById(settlement.harvestDraftId).session(session) : null;

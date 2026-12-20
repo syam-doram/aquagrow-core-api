@@ -428,4 +428,53 @@ test('Phase 1 Buyer Master: schema, code gen, validation, duplicate detection, s
 
   // External mobile token strictly blocked
   assert.equal((await callApi(farmerToken, 'GET', '/api/shop/buyers')).status, 403);
+
+  // 10. Phase A regression: Staff users with branch tenantId (e.g. "Juvvaladinne") can list active canonical "shop" buyers without leaking confidential finance fields
+  const branchManagerToken = signAccess({
+    sub: 'mgr-1',
+    id: 'mgr-1',
+    role: 'shop_manager',
+    tenantId: 'Juvvaladinne',
+    userType: 'staff',
+  });
+  const branchStockToken = signAccess({
+    sub: 'stk-1',
+    id: 'stk-1',
+    role: 'stock_staff',
+    tenantId: 'Juvvaladinne',
+    userType: 'staff',
+  });
+
+  await callApi(salesAdminToken, 'PATCH', `/api/shop/buyers/${b2Id}/status`, {
+    isActive: false,
+    reason: 'Seasonal check for isActive=true filter',
+  });
+
+  for (const branchTok of [branchManagerToken, branchStockToken]) {
+    const branchActiveList = await callApi(branchTok, 'GET', '/api/shop/buyers?isActive=true&limit=200');
+    assert.equal(branchActiveList.status, 200);
+    assert.equal(branchActiveList.data.items.length, 1);
+    assert.equal(branchActiveList.data.items[0].buyerName, 'Sri Sai Marine Exports');
+    assert.equal(branchActiveList.data.items[0].isActive, true);
+    assert.equal(branchActiveList.data.summary.totalBuyers, 2);
+    assert.equal(branchActiveList.data.summary.activeBuyers, 1);
+    assert.equal(branchActiveList.data.summary.inactiveBuyers, 1);
+    assert.equal(branchActiveList.data.items[0].financeRestricted, true);
+    assert.equal(branchActiveList.data.items[0].defaultCommissionPercent, undefined);
+    assert.equal(branchActiveList.data.items[0].paymentDueDays, undefined);
+    assert.equal(branchActiveList.data.items[0].bankDetails, undefined);
+    assert.equal(branchActiveList.data.items[0].gstin, undefined);
+  }
+
+  // Branch admin duplicate check still catches canonical "shop" buyer phone
+  const branchSalesAdminToken = signAccess({
+    sub: 'sales-juv-1',
+    id: 'sales-juv-1',
+    role: 'sales_admin',
+    tenantId: 'Juvvaladinne',
+    userType: 'admin',
+  });
+  const branchDupRes = await callApi(branchSalesAdminToken, 'GET', '/api/shop/buyers/check-duplicates?mobileNumber=9876543210');
+  assert.equal(branchDupRes.status, 200);
+  assert.equal(branchDupRes.data.hasHardConflict, true);
 });
