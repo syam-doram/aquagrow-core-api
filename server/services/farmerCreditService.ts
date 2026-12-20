@@ -735,7 +735,7 @@ export async function buildFarmerLedgerAndCreditStatement(params: {
   if (allEntries.length > 0) {
     rawRows = (allEntries as any[]).map((e) => {
       const amtPaise = Number(e.amountPaise ?? toPaise(e.amount || 0));
-      const isDebit = e.direction ? e.direction === 'DEBIT' : ['Sale', 'Purchase', 'OpeningBalance'].includes(e.type);
+      const isDebit = e.direction ? e.direction === 'DEBIT' : ['Sale', 'Purchase', 'OpeningBalance', 'CashAdvance'].includes(e.type);
       return {
         _id: e._id,
         type: e.type,

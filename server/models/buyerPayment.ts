@@ -48,7 +48,9 @@ const BuyerPaymentAllocationItemSchema = new mongoose.Schema(
     harvestDraftId: { type: mongoose.Schema.Types.ObjectId, ref: 'HarvestDraft' },
     harvestReference: { type: String, required: true, trim: true }, // HARV-YYYYMMDD-XXXX
     buyerAllocationId: { type: String, required: true, trim: true }, // BAL-01
-    farmerId: { type: mongoose.Schema.Types.ObjectId, ref: 'ShopFarmer', required: true },
+    farmerId: { type: mongoose.Schema.Types.ObjectId, ref: 'ShopFarmer', required: false },
+    externalFarmerId: { type: mongoose.Schema.Types.ObjectId, ref: 'ExternalHarvestCustomer' },
+    externalFarmerName: { type: String, trim: true },
     cultureId: { type: mongoose.Schema.Types.ObjectId, ref: 'ShopCulture' },
     purpose: {
       type: String,
@@ -118,6 +120,7 @@ const BuyerPaymentSchema = new mongoose.Schema(
     },
     receivingAccountRef: { type: String, trim: true },
     farmerId: { type: mongoose.Schema.Types.ObjectId, ref: 'ShopFarmer', index: true }, // Helpful when receivingParty='FARMER' or single-farmer receipt
+    externalFarmerId: { type: mongoose.Schema.Types.ObjectId, ref: 'ExternalHarvestCustomer', index: true },
     paymentDate: { type: Date, required: true, default: Date.now, index: true },
     amountPaise: { type: Number, required: true, min: 1 },
     amount: { type: Number, required: true, min: 0.01 },

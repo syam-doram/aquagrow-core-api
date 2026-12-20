@@ -703,6 +703,7 @@ export async function restoreStockToBatches(params: RestoreStockParams) {
     remainingToRestore = 0;
   }
 
+  const restoredSlices: any[] = [];
   for (const slice of targetSlices) {
     const incPatch: Record<string, number> = { availableQuantity: slice.qty, quantity: slice.qty };
     if (reason === 'sale_return' || reason === 'sale_cancel') {
@@ -722,6 +723,14 @@ export async function restoreStockToBatches(params: RestoreStockParams) {
         updatedBatch.status = 'active';
       }
       await updatedBatch.save({ session });
+      restoredSlices.push({
+        batchId: updatedBatch._id,
+        batchNumber: updatedBatch.batchNumber,
+        quantity: slice.qty,
+        manufactureDate: updatedBatch.manufactureDate,
+        expiryDate: updatedBatch.expiryDate,
+        unitCostPaise: updatedBatch.landedCostPaise ?? updatedBatch.unitCostPaise ?? updatedBatch.purchaseRatePaise,
+      });
     }
 
     const prevBal = runningStock;
@@ -781,7 +790,7 @@ export async function restoreStockToBatches(params: RestoreStockParams) {
     { session, new: true }
   );
 
-  return { restoredQuantity: quantityBase, damagedQuantity: 0, product: updatedProduct };
+  return { restoredQuantity: quantityBase, damagedQuantity: 0, restoredSlices, product: updatedProduct };
 }
 
 /**

@@ -13,6 +13,11 @@ import { HarvestSettlement } from '../models/harvestSettlement.js';
 import { authenticate, requireAnyAdmin, requireAnyPermission, requirePermission } from '../middleware/auth.js';
 import { requireShopFarmer } from '../services/farmerCreditService.js';
 import {
+  linkExternalCustomerToShopFarmer,
+  listExternalHarvestCustomers,
+  resolveOrRegisterExternalHarvestCustomer,
+} from '../services/externalHarvestCustomerService.js';
+import {
   approveAndSettleHarvest,
   createHarvestSettlement,
   recalculateHarvestDraft,
@@ -70,7 +75,9 @@ router.get('/operations', requirePermission('harvests:view'), async (req: any, r
     const result = await listOperationalHarvests({
       statusGroup: req.query.statusGroup ? String(req.query.statusGroup) : undefined,
       operationalStatus: req.query.operationalStatus ? String(req.query.operationalStatus) : undefined,
+      farmerType: req.query.farmerType ? String(req.query.farmerType) : undefined,
       farmerId: req.query.farmerId ? String(req.query.farmerId) : undefined,
+      externalFarmerId: req.query.externalFarmerId ? String(req.query.externalFarmerId) : undefined,
       cultureId: req.query.cultureId ? String(req.query.cultureId) : undefined,
       settlementType: req.query.settlementType ? String(req.query.settlementType) : undefined,
       assignedStaffId: req.query.assignedStaffId ? String(req.query.assignedStaffId) : undefined,
@@ -85,6 +92,76 @@ router.get('/operations', requirePermission('harvests:view'), async (req: any, r
     sendErpError(res, err, '[harvests/operations GET]');
   }
 });
+
+// ── Phase B: Outside Farmer Harvest Customers (MUST precede /:id) ─────────────
+
+router.get('/outside-customers', requirePermission('harvests:view'), async (req: any, res) => {
+  try {
+    const items = await listExternalHarvestCustomers({
+      q: req.query.q ? String(req.query.q) : undefined,
+      linked: req.query.linked === 'linked' || req.query.linked === 'unlinked' ? req.query.linked : 'all',
+      limit: req.query.limit ? Number(req.query.limit) : 100,
+    });
+    res.json({ items, total: items.length });
+  } catch (err) {
+    sendErpError(res, err, '[harvests/outside-customers GET]');
+  }
+});
+
+router.post('/outside-customers', requireAnyPermission('harvests:create', 'harvests:submit'), async (req: any, res) => {
+  try {
+    const out = await resolveOrRegisterExternalHarvestCustomer({
+      tenantId: req.user?.tenantId || 'shop',
+      name: req.body?.name,
+      mobileNumber: req.body?.mobileNumber,
+      village: req.body?.village,
+      address: req.body?.address,
+      notes: req.body?.notes,
+      actorId: req.user.id,
+      actorName: req.user?.name || req.user?.email || req.user.id,
+    });
+    res.status(out.created ? 201 : 200).json(out);
+  } catch (err) {
+    sendErpError(res, err, '[harvests/outside-customers POST]');
+  }
+});
+
+router.get('/outside-customers/:id/history', requirePermission('harvests:view'), async (req: any, res) => {
+  try {
+    const items = await listExternalHarvestCustomers({ limit: 200 });
+    const customer = items.find((c: any) => String(c._id) === String(req.params.id));
+    if (!customer) {
+      return res.status(404).json({ error: 'Outside farmer customer not found', code: 'EXTERNAL_FARMER_NOT_FOUND' });
+    }
+    const harvestsRes = await listOperationalHarvests({
+      externalFarmerId: String(req.params.id),
+      userRole: req.user?.role,
+    });
+    res.json({ customer, ...harvestsRes });
+  } catch (err) {
+    sendErpError(res, err, '[harvests/outside-customers history GET]');
+  }
+});
+
+router.post(
+  '/outside-customers/:id/link-farmer',
+  requireAnyAdmin,
+  requirePermission('farmers:edit'),
+  async (req: any, res) => {
+    try {
+      const result = await linkExternalCustomerToShopFarmer({
+        externalFarmerId: req.params.id,
+        shopFarmerId: req.body?.shopFarmerId,
+        createShopFarmer: req.body?.createShopFarmer,
+        actorId: req.user.id,
+        actorName: req.user?.name || req.user?.email || req.user.id,
+      });
+      res.status(result._idempotent ? 200 : 201).json(result);
+    } catch (err) {
+      sendErpError(res, err, '[harvests/outside-customers link-farmer POST]');
+    }
+  }
+);
 
 router.get('/operations/:id', requirePermission('harvests:view'), async (req: any, res) => {
   try {
@@ -253,7 +330,11 @@ router.post('/operations/:id/cancel', requirePermission('harvests:cancel'), asyn
 router.get('/settlements', requireAnyAdmin, requirePermission('harvests:review'), async (req: any, res) => {
   try {
     const filter: any = {};
+    if (req.query.farmerType && ['SHOP_FARMER', 'OUTSIDE_FARMER'].includes(String(req.query.farmerType))) {
+      filter.farmerType = req.query.farmerType;
+    }
     if (req.query.farmerId) filter.farmerId = req.query.farmerId;
+    if (req.query.externalFarmerId) filter.externalFarmerId = req.query.externalFarmerId;
     if (req.query.cultureId) filter.cultureId = req.query.cultureId;
     if (req.query.status) filter.status = req.query.status;
     if (req.query.buyerId) {

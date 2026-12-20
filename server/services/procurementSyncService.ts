@@ -347,8 +347,13 @@ export async function recomputeProductProcurementSync(params: {
   product.latestPurchaseDiscountPercent = latest.discountPercent ?? 0;
   product.latestPurchaseDiscountPaise = latest.discountPaise ?? 0;
 
-  product.latestReceivedMrpPaise = latest.receivedMrpPaise ?? undefined;
-  product.latestReceivedMrp = latest.receivedMrpPaise != null ? fromPaise(latest.receivedMrpPaise) : undefined;
+  const latestReceivedMrpObs = [...observations]
+    .reverse()
+    .find((o) => o.receivedMrpPaise != null && o.receivedMrpPaise > 0);
+  product.latestReceivedMrpPaise =
+    latest.receivedMrpPaise ?? latestReceivedMrpObs?.receivedMrpPaise ?? undefined;
+  product.latestReceivedMrp =
+    product.latestReceivedMrpPaise != null ? fromPaise(product.latestReceivedMrpPaise) : undefined;
 
   product.latestAllocatedExpensePerPackagePaise = latest.allocatedExpensePerPackagePaise ?? 0;
   product.latestBatchLandedCostPerPackagePaise = latest.landedCostPerPkgPaise ?? undefined;

@@ -145,7 +145,7 @@ export interface DuplicateMatchItem {
 }
 
 export async function detectBuyerDuplicates(params: {
-  tenantId: string;
+  tenantId?: string;
   excludeId?: string;
   buyerName?: string;
   companyName?: string;
@@ -158,7 +158,6 @@ export async function detectBuyerDuplicates(params: {
   potentialDuplicates: DuplicateMatchItem[];
 }> {
   const {
-    tenantId,
     excludeId,
     buyerName,
     companyName,
@@ -168,7 +167,8 @@ export async function detectBuyerDuplicates(params: {
     gstin,
   } = params;
 
-  const baseFilter: any = { tenantId };
+  // Buyers are shared across the single Kakatiya Aqua Needs shop master even when staff accounts carry branch tenantId tags.
+  const baseFilter: any = {};
   if (excludeId) baseFilter._id = { $ne: excludeId };
 
   const orClauses: any[] = [];

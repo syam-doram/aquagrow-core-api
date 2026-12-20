@@ -11,6 +11,7 @@ import {
 } from '../models/financialTransaction.js';
 import { SupplierPayment } from '../models/supplierPayment.js';
 import { ShopGeneralExpense } from '../models/shopGeneralExpense.js';
+import { FinancialReconciliationItem } from '../models/financialReconciliationItem.js';
 import { fromPaise, toPaiseOptional } from '../utils/money.js';
 import { logAudit } from '../utils/auditLog.js';
 import { withTransaction } from '../utils/transaction.js';
@@ -515,6 +516,8 @@ export async function createFinancialAccount(params: {
   openingBalance?: number;
   openingBalancePaise?: number;
   openingBalanceDate?: string;
+  openingBalanceMode?: 'UNCONFIGURED' | 'CUTOFF_DATE' | 'FULL_HISTORICAL_BACKFILL';
+  openingCutoffDate?: string;
   approveOpeningImmediately?: boolean;
   openingBalanceNotes?: string;
   bankName?: string;
@@ -600,6 +603,13 @@ export async function createFinancialAccount(params: {
     const now = new Date();
     const openDate = (params.openingBalanceDate || getIstDateKey(now)).slice(0, 10);
     const approvedOpening = openP === 0 ? Boolean(params.approveOpeningImmediately) : true;
+    const openingMode = approvedOpening
+      ? params.openingBalanceMode === 'FULL_HISTORICAL_BACKFILL'
+        ? 'FULL_HISTORICAL_BACKFILL'
+        : 'CUTOFF_DATE'
+      : 'UNCONFIGURED';
+    const openingCutoffDate =
+      openingMode === 'CUTOFF_DATE' ? (params.openingCutoffDate || openDate).slice(0, 10) : undefined;
     const maskedAcc = maskBankAccountNumber(params.maskedAccountNumber || params.accountNumber);
 
     const [account] = await FinancialAccount.create(
@@ -618,6 +628,8 @@ export async function createFinancialAccount(params: {
           openingBalancePaise: openP,
           openingBalance: fromPaise(openP),
           openingBalanceDate: openDate,
+          openingBalanceMode: openingMode,
+          ...(openingCutoffDate ? { openingCutoffDate } : {}),
           openingBalanceApproved: approvedOpening,
           ...(approvedOpening
             ? {
@@ -792,6 +804,8 @@ export async function approveAccountOpeningBalance(params: {
   openingBalance?: number;
   openingBalancePaise?: number;
   openingBalanceDate?: string;
+  openingBalanceMode?: 'CUTOFF_DATE' | 'FULL_HISTORICAL_BACKFILL';
+  openingCutoffDate?: string;
   reason: string;
   actorId: string;
   actorName?: string;
@@ -816,10 +830,25 @@ export async function approveAccountOpeningBalance(params: {
     const prevOpenP = Number(acc.openingBalancePaise || 0);
     const diffP = openP - prevOpenP;
     const now = new Date();
+    const openDate = (params.openingBalanceDate || acc.openingBalanceDate || getIstDateKey(now)).slice(0, 10);
+    const mode =
+      params.openingBalanceMode === 'FULL_HISTORICAL_BACKFILL'
+        ? 'FULL_HISTORICAL_BACKFILL'
+        : params.openingBalanceMode === 'CUTOFF_DATE'
+          ? 'CUTOFF_DATE'
+          : acc.openingBalanceMode === 'FULL_HISTORICAL_BACKFILL'
+            ? 'FULL_HISTORICAL_BACKFILL'
+            : 'CUTOFF_DATE';
+    const cutoffDate =
+      mode === 'CUTOFF_DATE'
+        ? (params.openingCutoffDate || openDate).slice(0, 10)
+        : undefined;
 
     acc.openingBalancePaise = openP;
     acc.openingBalance = fromPaise(openP);
-    acc.openingBalanceDate = (params.openingBalanceDate || acc.openingBalanceDate || getIstDateKey(now)).slice(0, 10);
+    acc.openingBalanceDate = openDate;
+    acc.openingBalanceMode = mode;
+    acc.openingCutoffDate = cutoffDate;
     acc.openingBalanceApproved = true;
     acc.openingBalanceApprovedBy = params.actorId;
     acc.openingBalanceApprovedByName = params.actorName;
@@ -1264,7 +1293,10 @@ export async function createCapitalOrLoanEntry(params: {
 export async function getCashBankDashboardSummary(tenantId = 'shop') {
   const todayKey = getIstDateKey();
 
-  const [accounts, todayTxs, pendingSupPays, unclearedCheques, pendingExpenses] = await Promise.all([
+  const canQueryRecon =
+    mongoose.connection.readyState === 1 || Boolean((FinancialReconciliationItem.find as any)?.mock);
+
+  const [accounts, todayTxs, pendingSupPays, unclearedCheques, pendingExpenses, pendingReconItems] = await Promise.all([
     FinancialAccount.find({ tenantId }).sort({ accountType: 1, accountName: 1 }).lean(),
     FinancialTransaction.find({
       tenantId,
@@ -1286,6 +1318,11 @@ export async function getCashBankDashboardSummary(tenantId = 'shop') {
     ShopGeneralExpense.find({ tenantId, approvalStatus: 'pending' })
       .select('amountPaise paidAmountPaise')
       .lean(),
+    canQueryRecon
+      ? FinancialReconciliationItem.find({ tenantId, status: 'RECONCILIATION_REQUIRED' })
+          .select('amountPaise direction category')
+          .lean()
+      : Promise.resolve([]),
   ]);
 
   let cashInHandPaise = 0;
@@ -1323,6 +1360,13 @@ export async function getCashBankDashboardSummary(tenantId = 'shop') {
   const pendingSupPaise = (pendingSupPays as any[]).reduce((s, p) => s + Number(p.amountPaise || 0), 0);
   const pendingExpPaise = (pendingExpenses as any[]).reduce((s, e) => s + Number(e.amountPaise || 0), 0);
   const unclearedChequesPaise = (unclearedCheques as any[]).reduce((s, c) => s + Number(c.amountPaise || 0), 0);
+  const reconQueuePaise = (pendingReconItems as any[]).reduce(
+    (s, r) => s + (r.direction === 'MONEY_IN' || r.direction === 'MONEY_OUT' ? Number(r.amountPaise || 0) : 0),
+    0
+  );
+  const unconfiguredOpeningAccountsCount = (accounts as any[]).filter(
+    (a) => a.isActive !== false && a.openingBalanceApproved !== true
+  ).length;
 
   return {
     asOfDateKey: todayKey,
@@ -1342,6 +1386,28 @@ export async function getCashBankDashboardSummary(tenantId = 'shop') {
       pendingVerificationPaise: pendingSupPaise + pendingExpPaise,
       unclearedChequeCount: unclearedCheques.length,
       unclearedChequesPaise,
+      reconciliationQueueCount: pendingReconItems.length,
+      reconciliationQueuePaise: reconQueuePaise,
+      unconfiguredOpeningAccountsCount,
+    },
+    kpis: {
+      cashInHandPaise,
+      bankBalancePaise: bankBookBalancePaise,
+      bankBookBalancePaise,
+      upiClearingBalancePaise,
+      otherBookBalancePaise,
+      totalAvailableFundsPaise: totalAvailableBookFundsPaise,
+      totalAvailableBookFundsPaise,
+      todaysReceiptsPaise: todayReceiptsPaise,
+      todaysPaymentsPaise: todayPaymentsPaise,
+      todayInternalTransfersPaise,
+      pendingVerificationCount: pendingSupPays.length + pendingExpenses.length,
+      pendingVerificationPaise: pendingSupPaise + pendingExpPaise,
+      unclearedChequesCount: unclearedCheques.length,
+      unclearedChequesPaise,
+      reconciliationQueueCount: pendingReconItems.length,
+      reconciliationQueuePaise: reconQueuePaise,
+      unconfiguredOpeningAccountsCount,
     },
     accounts: (accounts as any[]).map((a) => ({
       ...a,
@@ -1434,4 +1500,246 @@ export async function listFinancialTransactions(params: {
       totalPages: Math.max(1, Math.ceil(total / limit)),
     },
   };
+}
+
+const VALID_TX_SOURCE_MODULES = new Set<string>([
+  'SALE_PAYMENT',
+  'FARMER_CREDIT_RECOVERY',
+  'SALE_REFUND',
+  'SUPPLIER_PAYMENT',
+  'SUPPLIER_ADVANCE',
+  'SUPPLIER_REFUND',
+  'CONSIGNMENT_SETTLEMENT',
+  'PROCUREMENT_EXPENSE',
+  'OPERATING_EXPENSE',
+  'PAYROLL_SALARY',
+  'PAYROLL_ADVANCE',
+  'CAPITAL_CONTRIBUTION',
+  'CAPITAL_DRAWING',
+  'LOAN_RECEIPT',
+  'LOAN_REPAYMENT',
+  'INTERNAL_TRANSFER',
+  'OPENING_BALANCE',
+  'BALANCE_ADJUSTMENT',
+  'BUYER_PAYMENT_HOOK',
+]);
+
+export async function listReconciliationQueue(params: {
+  tenantId?: string;
+  status?: string;
+  category?: string;
+  page?: number;
+  limit?: number;
+}) {
+  const tenantId = params.tenantId || 'shop';
+  const filter: any = { tenantId };
+  if (params.status) filter.status = params.status;
+  if (params.category) filter.category = params.category;
+
+  const page = Math.max(1, Number(params.page) || 1);
+  const limit = Math.min(200, Math.max(1, Number(params.limit) || 50));
+  const skip = (page - 1) * limit;
+
+  const [items, total, allCounts] = await Promise.all([
+    FinancialReconciliationItem.find(filter)
+      .sort({ status: 1, transactionDateKey: -1, createdAt: -1 })
+      .skip(skip)
+      .limit(limit)
+      .lean(),
+    FinancialReconciliationItem.countDocuments(filter),
+    FinancialReconciliationItem.aggregate([
+      { $match: { tenantId } },
+      {
+        $group: {
+          _id: '$status',
+          count: { $sum: 1 },
+          monetaryPaise: {
+            $sum: {
+              $cond: [
+                { $in: ['$direction', ['MONEY_IN', 'MONEY_OUT']] },
+                { $ifNull: ['$amountPaise', 0] },
+                0,
+              ],
+            },
+          },
+        },
+      },
+    ]),
+  ]);
+
+  const countsByStatus: Record<string, { count: number; monetaryPaise: number }> = {
+    RECONCILIATION_REQUIRED: { count: 0, monetaryPaise: 0 },
+    POSTED_TO_ACCOUNT: { count: 0, monetaryPaise: 0 },
+    MARKED_PRE_CUTOFF: { count: 0, monetaryPaise: 0 },
+    DISMISSED_AUDITED: { count: 0, monetaryPaise: 0 },
+  };
+  for (const row of allCounts as any[]) {
+    if (row?._id) {
+      countsByStatus[row._id] = {
+        count: Number(row.count || 0),
+        monetaryPaise: Number(row.monetaryPaise || 0),
+      };
+    }
+  }
+
+  return {
+    items,
+    countsByStatus,
+    pagination: {
+      page,
+      limit,
+      total,
+      totalPages: Math.max(1, Math.ceil(total / limit)),
+    },
+  };
+}
+
+export async function resolveReconciliationQueueItem(params: {
+  tenantId?: string;
+  itemId: string;
+  action: 'POST_TO_ACCOUNT' | 'MARK_PRE_CUTOFF' | 'DISMISS_AUDITED';
+  financialAccountId?: string;
+  reason: string;
+  actorId: string;
+  actorName?: string;
+}) {
+  const tenantId = params.tenantId || 'shop';
+  const cleanReason = String(params.reason || '').trim();
+  if (!cleanReason) {
+    throw new ErpError(400, 'REASON_REQUIRED', 'Mandatory audit reason is required to resolve reconciliation item');
+  }
+  if (!mongoose.Types.ObjectId.isValid(params.itemId)) {
+    throw new ErpError(400, 'INVALID_RECONCILIATION_ID', 'Invalid reconciliation item ID');
+  }
+
+  return withTransaction(async (session) => {
+    const item: any = await FinancialReconciliationItem.findById(params.itemId).session(session);
+    if (!item || item.tenantId !== tenantId) {
+      throw new ErpError(404, 'RECONCILIATION_ITEM_NOT_FOUND', 'Reconciliation queue item not found');
+    }
+    if (item.status !== 'RECONCILIATION_REQUIRED') {
+      throw new ErpError(
+        409,
+        'RECONCILIATION_ALREADY_RESOLVED',
+        `Reconciliation item ${item.sourceNumber || item.queueKey} is already ${item.status}`
+      );
+    }
+
+    const before = item.toObject();
+    const now = new Date();
+
+    if (params.action === 'POST_TO_ACCOUNT') {
+      if (!['MONEY_IN', 'MONEY_OUT'].includes(String(item.direction)) || Number(item.amountPaise || 0) <= 0) {
+        throw new ErpError(
+          400,
+          'NON_MONETARY_RECONCILIATION_ITEM',
+          'Only monetary reconciliation items can be posted to a Cash/Bank account'
+        );
+      }
+      if (!params.financialAccountId || !mongoose.Types.ObjectId.isValid(params.financialAccountId)) {
+        throw new ErpError(400, 'ACCOUNT_REQUIRED', 'Select a valid active FinancialAccount to post this movement');
+      }
+      const acc: any = await FinancialAccount.findById(params.financialAccountId).session(session).lean();
+      if (!acc || acc.tenantId !== tenantId || acc.isActive === false) {
+        throw new ErpError(404, 'ACCOUNT_NOT_FOUND', 'Target financial account not found or inactive');
+      }
+      if (
+        acc.openingBalanceApproved &&
+        acc.openingBalanceMode === 'CUTOFF_DATE' &&
+        acc.openingCutoffDate &&
+        item.transactionDateKey &&
+        item.transactionDateKey < acc.openingCutoffDate
+      ) {
+        throw new ErpError(
+          409,
+          'PRE_CUTOFF_DOUBLE_COUNT_BLOCKED',
+          `Transaction date ${item.transactionDateKey} precedes opening cutoff ${acc.openingCutoffDate}. Use MARK_PRE_CUTOFF to prevent double-counting or switch account to FULL_HISTORICAL_BACKFILL.`
+        );
+      }
+
+      const sourceModule: MoneyMovementSource = VALID_TX_SOURCE_MODULES.has(item.sourceModule)
+        ? (item.sourceModule as MoneyMovementSource)
+        : 'BALANCE_ADJUSTMENT';
+
+      const posted = await postFinancialTransaction(
+        {
+          tenantId,
+          transactionDate: item.transactionDate || now,
+          sourceModule,
+          sourceId: item.sourceId,
+          sourceNumber: item.sourceNumber,
+          sourceEventKey: item.evidence?.sourceEventKey || `recon:${String(item._id)}`,
+          financialAccountId: String(acc._id),
+          direction: item.direction,
+          amountPaise: Number(item.amountPaise),
+          paymentMethod: (item.paymentMethod as any) || (acc.accountType === 'CASH_COUNTER' ? 'Cash' : 'UPI'),
+          referenceNumber: item.evidence?.referenceNumber,
+          utrNumber: item.evidence?.utrNumber,
+          counterpartyType: (item.evidence?.counterpartyType as FinancialCounterpartyType) || 'OTHER',
+          counterpartyId: item.counterpartyId,
+          counterpartyName: item.counterpartyName,
+          notes: `${item.summary} — Owner Reconciled: ${cleanReason}`,
+          recordedBy: params.actorId,
+          recordedByName: params.actorName,
+          verifiedBy: params.actorId,
+          verifiedByName: params.actorName,
+          verifiedAt: now,
+          idempotencyKey: `recon-post-${String(item._id)}`,
+        },
+        session
+      );
+
+      item.status = 'POSTED_TO_ACCOUNT';
+      item.resolvedAccountId = posted.transaction?.accountId;
+      item.resolvedAccountName = posted.transaction?.accountName;
+      item.resolvedTransactionId = posted.transaction?._id;
+      item.resolvedTransactionRef = posted.transaction?.transactionRef;
+      item.resolutionNotes = cleanReason;
+      item.resolvedBy = params.actorId;
+      item.resolvedByName = params.actorName;
+      item.resolvedAt = now;
+    } else if (params.action === 'MARK_PRE_CUTOFF') {
+      item.status = 'MARKED_PRE_CUTOFF';
+      item.resolutionNotes = cleanReason;
+      item.resolvedBy = params.actorId;
+      item.resolvedByName = params.actorName;
+      item.resolvedAt = now;
+    } else if (params.action === 'DISMISS_AUDITED') {
+      item.status = 'DISMISSED_AUDITED';
+      item.resolutionNotes = cleanReason;
+      item.resolvedBy = params.actorId;
+      item.resolvedByName = params.actorName;
+      item.resolvedAt = now;
+    } else {
+      throw new ErpError(400, 'INVALID_ACTION', `Unsupported reconciliation action: ${params.action}`);
+    }
+
+    item.auditHistory = item.auditHistory || [];
+    item.auditHistory.push({
+      action: params.action,
+      actorId: params.actorId,
+      actorName: params.actorName,
+      at: now,
+      reason: cleanReason,
+      metadata: {
+        resolvedAccountId: item.resolvedAccountId ? String(item.resolvedAccountId) : undefined,
+        resolvedTransactionRef: item.resolvedTransactionRef,
+      },
+    });
+    await item.save({ session });
+
+    await logAudit({
+      tenantId,
+      action: 'FINANCE_RECONCILIATION_RESOLVE',
+      userId: params.actorId,
+      collection: 'financialreconciliationitems',
+      documentId: item._id,
+      before,
+      after: item.toObject(),
+      reason: cleanReason,
+      session,
+    });
+
+    return item;
+  });
 }

@@ -623,13 +623,21 @@ router.post('/', requirePermission('dayclose:submit'), async (req: any, res) => 
     const rawDenoms = Array.isArray(req.body?.denominations) ? req.body.denominations : [];
     const normDenominations = rawDenoms
       .map((d: any) => {
-        const denomP = Math.max(0, Math.round(Number(d.denominationPaise ?? toPaise(d.denomination ?? 0))));
+        const denomP = Math.max(
+          0,
+          Math.round(Number(d.denominationPaise ?? d.noteValuePaise ?? toPaise(d.denomination ?? d.noteValue ?? 0)))
+        );
         const cnt = Math.max(0, Math.round(Number(d.count || 0)));
+        const lbl = String(d.denominationLabel || d.label || `₹${fromPaise(denomP)}`).trim();
+        const subP = denomP * cnt;
         return {
+          noteValuePaise: denomP,
+          label: lbl,
           denominationPaise: denomP,
-          denominationLabel: String(d.denominationLabel || `₹${fromPaise(denomP)}`).trim(),
+          denominationLabel: lbl,
           count: cnt,
-          totalPaise: denomP * cnt,
+          subtotalPaise: subP,
+          totalPaise: subP,
         };
       })
       .filter((d: any) => d.denominationPaise > 0);

@@ -35,6 +35,9 @@ const ShopCultureSchema = new mongoose.Schema(
     totalReturnsPaise:        { type: Number, default: 0, min: 0 },
     totalDiscountPaise:       { type: Number, default: 0 },
     totalHarvestSettledPaise: { type: Number, default: 0 },
+    statementRevision:        { type: Number, default: 0, min: 0 },
+    lastStatementRevisionAt:  { type: Date },
+    lastReturnAdjustedAt:     { type: Date },
     createdBy:               { type: String },
   },
   { timestamps: true, collection: 'shopculturecycles' }

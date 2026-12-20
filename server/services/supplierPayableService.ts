@@ -164,7 +164,10 @@ export function computePoPayableBreakdownPure(input: {
   );
 
   const activeExpenses = (input.activeExpenses || []).filter(
-    (e) => String(e.purchaseOrderId) === poId && e.status !== 'REVERSED'
+    (e) =>
+      String(e.purchaseOrderId) === poId &&
+      e.status !== 'REVERSED' &&
+      e.excludedFromLogisticsCost !== true
   );
 
   let supplierReimbursableExpensePaise = 0;

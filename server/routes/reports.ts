@@ -258,6 +258,8 @@ router.get('/expenses', requireAnyAdmin, requireFinancialAccess, requirePermissi
 
     const expenses = await PurchaseExpense.find({
       expenseDate: { $gte: from, $lte: to },
+      status: { $ne: 'REVERSED' },
+      excludedFromLogisticsCost: { $ne: true },
     }).populate('purchaseOrderId', 'poNumber supplierName');
 
     const byCategoryPaise: Record<string, { totalPaise: number; count: number }> = {};
@@ -907,7 +909,11 @@ router.get(
         Invoice.find({ createdAt: { $gte: range.start, $lte: range.end }, status: { $ne: 'cancelled' } })
           .populate('items.productId', 'name purchaseRate purchaseRatePaise landedCostPerUnitPaise')
           .lean(),
-        SaleReturn.find({ createdAt: { $gte: range.start, $lte: range.end }, refundStatus: { $ne: 'rejected' } }).lean(),
+        SaleReturn.find({
+          createdAt: { $gte: range.start, $lte: range.end },
+          approvalStatus: { $nin: ['PENDING_APPROVAL', 'REJECTED', 'REVERSED'] },
+          refundStatus: { $ne: 'rejected' },
+        }).lean(),
         Payment.find({ createdAt: { $gte: range.start, $lte: range.end } }).lean(),
         buildGeneralExpenseReport({ from: range.fromStr, to: range.toStr }),
         ShopPayrollRecord.find({
@@ -967,14 +973,29 @@ router.get(
         }
       }
 
+      let returnsGstPaise = 0;
+      let restockedCogsReversedPaise = 0;
+      let quarantinedReturnCostPaise = 0;
       const returnsPaise = (returns as any[]).reduce((s, r) => {
         const totalRet = Number(r.totalRefundPaise ?? toPaise(r.totalRefund || 0));
         const gstRet = Number(r.gstAdjustmentPaise ?? 0);
         const netRet = r.subtotalRefundPaise != null ? Number(r.subtotalRefundPaise) : Math.max(0, totalRet - gstRet);
+        returnsGstPaise += gstRet;
+        for (const it of r.items || []) {
+          const rCostP = Number(it.returnedCostPaise || 0);
+          if (rCostP <= 0) continue;
+          if (it.stockDisposition === 'QUARANTINED_NON_SALEABLE' || (it.condition && it.condition !== 'resalable')) {
+            quarantinedReturnCostPaise += rCostP;
+          } else {
+            restockedCogsReversedPaise += rCostP;
+          }
+        }
         return s + netRet;
       }, 0);
+      const netOutputGstCollectedPaise = Math.max(0, outputGstCollectedPaise - returnsGstPaise);
+      const netCogsPaise = Math.max(0, cogsPaise - restockedCogsReversedPaise);
       const netRevenuePaise = Math.max(0, grossSalesPaise - returnsPaise);
-      const grossProfitPaise = netRevenuePaise - cogsPaise;
+      const grossProfitPaise = netRevenuePaise - netCogsPaise;
 
       // Operating overhead (general expenses + non-overlapping DayClose petty expenses + accrued salary)
       const accruedPayrollPaise = (payrollRecords as any[]).reduce(
@@ -1008,6 +1029,7 @@ router.get(
       );
 
       let creditRecoveriesExcludedPaise = 0;
+      let farmerCashAdvancesExcludedPaise = 0;
       let supplierPaymentsExcludedPaise = 0;
       let procurementCapitalizedExcludedPaise = 0;
       let loanPrincipalRepaymentsExcludedPaise = 0;
@@ -1019,6 +1041,7 @@ router.get(
       for (const tx of registerTxs as any[]) {
         const amt = Number(tx.amountPaise || 0);
         if (tx.sourceModule === 'FARMER_CREDIT_RECOVERY') creditRecoveriesExcludedPaise += amt;
+        else if (tx.sourceModule === 'FARMER_CASH_ADVANCE') farmerCashAdvancesExcludedPaise += amt;
         else if (tx.sourceModule === 'SUPPLIER_PAYMENT' || tx.sourceModule === 'SUPPLIER_ADVANCE') supplierPaymentsExcludedPaise += amt;
         else if (tx.sourceModule === 'PROCUREMENT_EXPENSE') procurementCapitalizedExcludedPaise += amt;
         else if (tx.sourceModule === 'LOAN_REPAYMENT') loanPrincipalRepaymentsExcludedPaise += amt;
@@ -1044,14 +1067,19 @@ router.get(
         to: range.toStr,
         pnl: {
           grossBilledSalesPaise,
-          outputGstCollectedPaise,
+          outputGstCollectedPaise: netOutputGstCollectedPaise,
+          grossOutputGstPaise: outputGstCollectedPaise,
+          returnsGstAdjustmentPaise: returnsGstPaise,
           grossSalesPaise,
           returnsPaise,
           netRevenuePaise,
-          cogsPaise,
+          cogsPaise: netCogsPaise,
+          grossCogsPaise: cogsPaise,
+          restockedCogsReversedPaise,
+          quarantinedReturnCostPaise,
           grossProfitPaise,
           grossMarginPercent: netRevenuePaise > 0 ? Math.round((grossProfitPaise / netRevenuePaise) * 10000) / 100 : 0,
-          markupPercent: cogsPaise > 0 ? Math.round((grossProfitPaise / cogsPaise) * 10000) / 100 : 0,
+          markupPercent: netCogsPaise > 0 ? Math.round((grossProfitPaise / netCogsPaise) * 10000) / 100 : 0,
           generalShopExpensesPaise: expenseReport.totalApprovedPaise,
           paidGeneralShopExpensesPaise: expenseReport.totalPaidApprovedPaise ?? expenseReport.totalApprovedPaise,
           unpaidGeneralShopExpensesPaise: expenseReport.totalUnpaidRecognizedPaise ?? 0,
@@ -1072,6 +1100,7 @@ router.get(
         },
         excludedNonPnlMovements: {
           creditRecoveriesPaise: creditRecoveriesExcludedPaise,
+          farmerCashAdvancesPaise: farmerCashAdvancesExcludedPaise,
           supplierPaymentsAndAdvancesPaise: supplierPaymentsExcludedPaise,
           capitalizedProcurementExpensesPaise: procurementCapitalizedExcludedPaise,
           loanPrincipalRepaymentsPaise: loanPrincipalRepaymentsExcludedPaise,
